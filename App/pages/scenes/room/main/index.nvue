@@ -4,12 +4,15 @@
     :style="{ height: systemInfo?.windowHeight + 'px', width: systemInfo?.safeArea?.width + 'px' }"
   >
     <RoomView
+      v-if="!isLocalScreenSharing"
       class="room-view"
       :style="{
         marginTop: ((systemInfo?.statusBarHeight || 0) + 53) + 'px',
       }"
       :roomID="roomID"
     />
+
+    <ScreenSharingPlaceholder v-else />
 
     <view
       v-if="roomID.length > 0"
@@ -33,11 +36,7 @@
     </view>
 
     <view v-if="roomID.length > 0" class="bottom-bar">
-      <MembersButton :roomID="roomID" />
-      <MicButton />
-      <CameraButton />
-      <ChatButton :roomID="roomID" :isChatPanelOpen="isChatPanelOpen" @click="isChatPanelOpen = true" />
-      <RecordingButton @request-start="onRequestStartRecording" @request-stop="onRequestStopRecording" />
+      <ToolPanel ref="toolPanelRef" :tools="toolsList" :threshold="5" />
     </view>
 
     <RecordingFloatingView
@@ -94,7 +93,7 @@
   import {
     useRoomState, RoomType,
     useRoomParticipantState, RoomParticipantRole,
-    useDeviceState, AudioOutput,
+    useDeviceState, AudioOutput, DeviceStatus,
   } from '@/uni_modules/tuikit-atomic-x/state';
   import { useLoginState } from '@/uni_modules/tuikit-atomic-x/state/LoginState';
   import { useRoomTips } from '../hooks/useRoomTips';
@@ -108,12 +107,16 @@
   import MembersButton from '../components/MembersButton/index.nvue';
   import MicButton from '../components/MicButton/index.nvue';
   import CameraButton from '../components/CameraButton/index.nvue';
+  import ScreenShareButton from '../components/ScreenShareButton/index.nvue';
+  import ScreenSharingPlaceholder from '../components/ScreenSharingPlaceholder/index.nvue';
   import ChatButton from '../components/ChatButton/index.nvue';
   import ChatPanel from '../components/ChatPanel/index.nvue';
   import RecordingButton from '../components/RecordingButton/index.nvue';
   import RecordingFloatingView from '../components/RecordingFloatingView/index.nvue';
   import RoomEnterPasswordSheet from '../components/RoomEnterPasswordSheet/index.nvue';
-  import RoomDialog from '../components/RoomDialog/index.vue';
+  import RoomDialog from '../components/RoomDialog/index.nvue';
+  import ToolPanel from '../components/ToolPanel/index.nvue';
+  import type { ToolDescriptor } from '../components/ToolPanel/toolDescriptor';
 
   const mode = ref<'create' | 'join'>('create');
   const roomID = ref<string>('');
@@ -152,16 +155,18 @@
 
   const isOwner = computed(() => localParticipant.value?.role === RoomParticipantRole.Owner);
 
+  const isLocalScreenSharing = computed(() => localParticipant.value?.screenShareStatus === DeviceStatus.ON);
+
   const isPasswordSheetVisible = ref(false);
 
-  const recordingDialog = ref({
-    visible: false,
-    mode: 'start' as 'start' | 'stop',
-    title: '',
-    message: '',
-    confirmButton: '',
-  });
+  // ==================== Tool panel ====================
+  // 展开/收起状态由 ToolPanel 内部维护（避免父组件持双状态对齐），父组件只
+  // 控制"从工具面板点聊天按钮后，把面板收起"这一个动作：暴露一个 toolPanelRef。
+  const toolPanelRef = ref<any>(null);
 
+  // toolsList 中要用 onRequestStartRecording / onRequestStopRecording，
+  // 这俩是 function declaration，按 Vue 3 标准应该 hoisted，但 nvue <script setup>
+  // 行为略有差异。这里提前到 toolsList 之前，避免任何「找不到名称」风险。
   function onRequestStartRecording() {
     recordingDialog.value = {
       visible: true,
@@ -181,6 +186,89 @@
       confirmButton: '结束录制',
     };
   }
+
+  /**
+   * toolsList — 房间底部工具描述符
+   *
+   * 用 descriptor + `<component :is>` 模式替代 slot：
+   * - ToolPanel 根据 descriptor.visible 过滤后,可见集合与 threshold 自决是否显示「展开」按钮
+   * - 加新工具/调位置只在主页面改一行
+   * - emit 透传走 listeners.{emitName}
+   *
+   * 关于 visible 字段:
+   * - 这里集中声明"在收起态的可见性"——单一事实来源
+   * - Component 内部的 v-if("visible" computed 等)是实现细节,ToolPanel 不去反推渲染数
+   * - 这里填的 visible 必须与 component 内部 v-if 条件保持一致
+   *   (例如 recording 在这里写 isOwner||isAdmin,在 RecordingButton 内部也是同样条件)
+   */
+  const isAdminOrOwner = computed(() => {
+    const role = localParticipant.value?.role;
+    return role === RoomParticipantRole.Owner || role === RoomParticipantRole.Admin;
+  });
+
+  const toolsList = computed<ToolDescriptor[]>(() => [
+    {
+      name: 'members',
+      component: MembersButton,
+      props: { roomID: roomID.value },
+      visible: true,
+    },
+    {
+      name: 'mic',
+      component: MicButton,
+      visible: true,
+    },
+    {
+      name: 'camera',
+      component: CameraButton,
+      visible: true,
+    },
+    {
+      name: 'screenShare',
+      component: ScreenShareButton,
+      visible: true,
+    },
+    {
+      name: 'chat',
+      component: ChatButton,
+      props: {
+        roomID: roomID.value,
+        isChatPanelOpen: isChatPanelOpen.value,
+      },
+      listeners: {
+        click: handleChatClick,
+      },
+      visible: true,
+    },
+    {
+      name: 'recording',
+      component: RecordingButton,
+      visible: isAdminOrOwner.value,
+      listeners: {
+        'request-start': onRequestStartRecording,
+        'request-stop': onRequestStopRecording,
+      },
+    },
+  ]);
+
+  function handleChatClick(_payload?: { roomID: string }): void {
+    // 从 ToolPanel 展开态点聊天：先打开 ChatPanel，再收起面板
+    // payload 含 roomID 但当前不需要用，忽略即可
+    isChatPanelOpen.value = true;
+    toolPanelRef.value?.collapse();
+  }
+
+  const recordingDialog = ref({
+    visible: false,
+    mode: 'start' as 'start' | 'stop',
+    title: '',
+    message: '',
+    confirmButton: '',
+  });
+
+  // onRequestStartRecording / onRequestStopRecording 已上移到 toolPanelRef 段（避免 hoisting 风险）
+
+
 
   async function onRecordingDialogConfirm() {
     const mode = recordingDialog.value.mode;
@@ -468,9 +556,8 @@
     height: 192rpx;
     background-color: #0F1014;
     flex-direction: row;
-    justify-content: space-around;
     align-items: center;
-    padding: 0 32rpx;
+    justify-content: center;
   }
 
   .recording-floating {

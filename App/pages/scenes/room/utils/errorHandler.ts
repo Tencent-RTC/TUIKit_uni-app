@@ -151,7 +151,17 @@ const ROOM_ERROR_MAP: Record<number, string> = {
 
   // 录制
   [101072]: '录制配置不存在或未启用',
+
+  // 屏幕分享扩展（iOS）
+  [12061]: 'iOS 未配置屏幕分享扩展，无法开启屏幕分享',
 };
+
+/**
+ * iOS 未配置屏幕分享扩展（Info.plist 缺 TUIRoomAppGroup）。
+ * 业务层需要弹 Dialog 强提示，引导补齐 nativeResources/ios/ios-extension.json 配置，
+ * 只弹 Toast 用户容易忽略、且不知道要改什么。
+ */
+export const ERR_SCREEN_SHARE_EXTENSION_NOT_CONFIGURED = 12061;
 
 // 需要用 WARNING 样式展示的错误码（非严格错误，是提示性警告）
 const WARNING_CODES = new Set([

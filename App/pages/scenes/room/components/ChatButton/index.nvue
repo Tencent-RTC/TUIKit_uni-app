@@ -16,7 +16,8 @@
 
 <script setup lang="ts">
   import { ref, computed, watch, onUnmounted } from 'vue';
-  import { useConversationListState, useMessageListState } from '@/uni_modules/tuikit-atomic-x/state';
+  import { useMessageListState } from '@/uni_modules/tuikit-atomic-x/state';
+  import type { MessageEvent, MessageInfo } from '@/uni_modules/tuikit-atomic-x/types/message';
 
   // ==================== Props / Emits ====================
   const props = withDefaults(defineProps<{
@@ -33,13 +34,9 @@
 
   const iconSrc = '/static/images/room/room_chat.png';
 
-  // ==================== 未读数状态（自维护）====================
-  const conversationListState = useConversationListState('room');
   const messageListState = ref<any>(null);
   const unreadCount = ref<number>(0);
-  const lastMessage = ref<any>(null);
-  let lastMessageCount = 0;
-  let isUnreadInitialized = false;
+  let unsubscribeMessage: (() => void) | null = null;
 
   const ensureMessageListState = (): void => {
     const rid = props.roomID ?? '';
@@ -51,73 +48,35 @@
     if (messageListState.value?.conversationID === targetID) {
       return;
     }
-    messageListState.value = useMessageListState({ conversationID: targetID });
-  };
-
-  // 拉服务端真实未读数
-  const fetchUnread = async (): Promise<void> => {
-    const rid = props.roomID ?? '';
-    if (rid.length === 0) return;
-    const targetID = `group_${rid}`;
-    try {
-      const info = await conversationListState.getConversationInfo(targetID);
-      lastMessage.value = info.lastMessage;
-      unreadCount.value = info.unreadCount ?? 0;
-    } catch (error) {
-      console.warn('[ChatButton] getConversationInfo failed:', error);
-      unreadCount.value = 0;
+    // 订阅上一实例前先清理
+    if (unsubscribeMessage != null) {
+      unsubscribeMessage();
+      unsubscribeMessage = null;
     }
+    const mlState = useMessageListState({ conversationID: targetID });
+    messageListState.value = mlState;
+    unsubscribeMessage = mlState.messageListOnEvent((event: MessageEvent) => {
+      if (event.eventType !== 'OnReceiveNewMessage') return;
+      const message: MessageInfo = event.data.message;
+      if (message.isSentBySelf || props.isChatPanelOpen) return;
+      unreadCount.value += 1;
+    });
   };
 
   const initUnread = async (): Promise<void> => {
-    isUnreadInitialized = false;
     if (props.roomID?.length === 0) {
       unreadCount.value = 0;
-      lastMessage.value = null;
-      lastMessageCount = 0;
       messageListState.value = null;
-      isUnreadInitialized = true;
       return;
     }
     ensureMessageListState();
-    await fetchUnread();
-    lastMessageCount = messageListState?.value?.messageList.value?.length ?? 0;
-    isUnreadInitialized = true;
   };
-
-  // 监听 messageList 变化：累加新消息到未读数
-  watch(
-    () => messageListState?.value?.messageList,
-    (newList: Array<any>) => {
-      if (messageListState.value == null) return;
-      if (!isUnreadInitialized) {
-        lastMessageCount = newList?.length ?? 0;
-        return;
-      }
-      if (props.isChatPanelOpen === true) {
-        lastMessageCount = newList?.length ?? 0;
-        return;
-      }
-      const newLastMessage = newList[newList.length - 1];
-      const isSameLastMessage =
-        lastMessage.value != null &&
-        newLastMessage != null &&
-        newLastMessage.msgID === lastMessage.value.msgID;
-      if (newList.length > lastMessageCount && !isSameLastMessage) {
-        unreadCount.value += newList.length - lastMessageCount;
-      }
-      lastMessageCount = newList.length;
-      if (newLastMessage != null) {
-        lastMessage.value = newLastMessage;
-      }
-    }
-  );
 
   watch(
     () => props.isChatPanelOpen,
     (isOpen: boolean) => {
       if (isOpen === false) {
-        fetchUnread();
+        unreadCount.value = 0;
       }
     }
   );
@@ -129,6 +88,10 @@
   );
 
   onUnmounted(() => {
+    if (unsubscribeMessage != null) {
+      unsubscribeMessage();
+      unsubscribeMessage = null;
+    }
     messageListState.value = null;
   });
 
@@ -155,7 +118,6 @@
     justify-content: center;
     /* nvue 默认 overflow: hidden，角标超出父容器会被裁剪，显式 visible */
     overflow: visible;
-    padding: 12rpx;
   }
 
   .bottom-icon-box {
@@ -188,11 +150,11 @@
   /* 未读数角标：右上角绝对定位 */
   .unread-badge {
     position: absolute;
-    top: 0rpx;
-    right: 0rpx;
+    top: 8rpx;
+    right: 10rpx;
     min-width: 32rpx;
     height: 32rpx;
-    padding: 0 8rpx;
+    padding: 0 4rpx;
     border-radius: 16rpx;
     background-color: #FF3B30;
     justify-content: center;
