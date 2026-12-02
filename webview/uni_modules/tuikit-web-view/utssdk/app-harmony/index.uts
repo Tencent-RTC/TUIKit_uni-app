@@ -1,0 +1,56 @@
+import { webview } from '@kit.ArkWeb'
+import { WebViewOptions, PrepareWebView, ReapplyWebView, ReleaseWebView, SetSystemBarsHidden } from '../interface.uts'
+
+// The element may be gone by the page's unload, so release uses the controller kept here.
+const preparedControllers = new Map<string, webview.WebviewController>()
+
+function getController(elementId : string) : webview.WebviewController | null {
+  return uni.getElementById(elementId)?.getHarmonyController() as webview.WebviewController | null
+}
+
+// The framework's ArkWeb web-view already answers onPermissionRequest with the declared CAMERA
+// and MICROPHONE permissions, so the web-view needs no preparing and options are not used.
+// A partial grant calls both success and fail; only fail answers it, so the callback runs once.
+export const prepareWebView : PrepareWebView = function (elementId : string, options : WebViewOptions, callback : (isGranted : boolean) => void) {
+  const controller = getController(elementId)
+  if (controller != null) {
+    preparedControllers.set(elementId, controller)
+  }
+  UTSHarmony.requestSystemPermission(
+    ['ohos.permission.CAMERA', 'ohos.permission.MICROPHONE'],
+    (allRight : boolean, grantedList : string[]) => {
+      if (allRight) {
+        callback(true)
+      }
+    },
+    (doNotAskAgain : boolean, grantedList : string[]) => {
+      callback(false)
+    }
+  )
+}
+
+export const reapplyWebView : ReapplyWebView = function (elementId : string, options : WebViewOptions) {
+}
+
+export const releaseWebView : ReleaseWebView = function (elementId : string) {
+  const controller = preparedControllers.get(elementId) ?? getController(elementId)
+  preparedControllers.delete(elementId)
+  if (controller == null) {
+    return
+  }
+  try {
+    controller.loadUrl('about:blank')
+  } catch (error) {
+    // Throws once the controller is detached, when the framework has destroyed the web-view and its capture with it.
+    console.warn('tuikit-web-view releaseWebView', error)
+  }
+}
+
+export const setSystemBarsHidden : SetSystemBarsHidden = function (hidden : boolean) {
+  const window = UTSHarmony.getCurrentWindow()
+  if (hidden) {
+    window.setWindowSystemBarEnable([])
+  } else {
+    window.setWindowSystemBarEnable(['status', 'navigation'])
+  }
+}
