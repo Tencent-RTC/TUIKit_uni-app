@@ -1,0 +1,42 @@
+import { WKWebView } from 'WebKit'
+import { WebViewOptions, PrepareWebView, ReapplyWebView, ReleaseWebView, SetSystemBarsHidden } from '../interface.uts'
+
+// The element may be gone by the page's unload, so release uses the view kept here.
+const preparedWebViews = new Map<string, WKWebView>()
+
+function applyWebView(elementId : string, options : WebViewOptions) {
+  const view = uni.getElementById(elementId)?.getIOSView()
+  if (view != null && view instanceof WKWebView) {
+    preparedWebViews.set(elementId, view! as WKWebView)
+    RoomKitWebViewHelper.prepare(view! as WKWebView, options.allowedOrigins ?? ['file://'])
+  }
+}
+
+export const prepareWebView : PrepareWebView = function (elementId : string, options : WebViewOptions, callback : (isGranted : boolean) => void) {
+  RoomKitWebViewHelper.requestMediaPermissions((isGranted : boolean) => {
+    applyWebView(elementId, options)
+    callback(isGranted)
+  })
+}
+
+export const reapplyWebView : ReapplyWebView = function (elementId : string, options : WebViewOptions) {
+  applyWebView(elementId, options)
+}
+
+export const releaseWebView : ReleaseWebView = function (elementId : string) {
+  let webView = preparedWebViews.get(elementId)
+  preparedWebViews.delete(elementId)
+  if (webView == null) {
+    const view = uni.getElementById(elementId)?.getIOSView()
+    if (view != null && view instanceof WKWebView) {
+      webView = view! as WKWebView
+    }
+  }
+  if (webView != null) {
+    RoomKitWebViewHelper.release(webView!)
+  }
+}
+
+// iOS hides the status bar in landscape on its own.
+export const setSystemBarsHidden : SetSystemBarsHidden = function (hidden : boolean) {
+}

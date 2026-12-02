@@ -1,0 +1,135 @@
+<template>
+  <view class="tuikit-web-view">
+    <!-- iOS: the web-view runs edge to edge and the page pads itself with env(safe-area-inset-*). -->
+    <!-- Landscape hides the system bars, so the placeholders go too. -->
+    <!-- #ifndef APP-IOS -->
+    <view v-if="!isBarsHidden" class="safe-top"></view>
+    <!-- #endif -->
+    <!-- android-nested-scroll="none": the page's outer scroll container otherwise takes over
+         a drag the H5 cannot scroll, cancelling the touch and dropping whiteboard strokes. -->
+    <web-view
+      :id="webViewId"
+      class="web-view"
+      :src="entryUrl"
+      :ios-allows-inline-media-playback="true"
+      android-nested-scroll="none"
+      @load="onLoad"
+      @error="onError"
+      @message="onMessage"
+    ></web-view>
+    <!-- #ifndef APP-IOS -->
+    <view v-if="!isBarsHidden" class="safe-bottom"></view>
+    <!-- #endif -->
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { prepareWebView, reapplyWebView, releaseWebView, setSystemBarsHidden, WebViewOptions } from '@/uni_modules/tuikit-web-view'
+
+  type Props = {
+    src : string
+    allowedOrigins : string[]
+    backgroundColor : string
+    fullscreenInLandscape : boolean
+  }
+
+  // Optional props with defaults are declared required to avoid a uts withDefaults issue (HBuilderX 4.75).
+  const props = withDefaults(defineProps<Props>(), {
+    allowedOrigins: () : string[] => ['file://'],
+    backgroundColor: '',
+    fullscreenInLandscape: false,
+  })
+
+  const emit = defineEmits<{
+    (e : 'message', event : UniWebViewMessageEvent) : void
+    (e : 'error', event : UniWebViewErrorEvent) : void
+  }>()
+
+  // Tells the H5 kit it runs in this component, so its device faults offer system settings.
+  const HOST_QUERY = 'tuikit_host=uniapp-x'
+
+  const webViewId = 'tuikit-web-view-' + Date.now().toString() + '-' + Math.floor(Math.random() * 1e6).toString()
+  const entryUrl = ref('')
+  const isBarsHidden = ref(false)
+
+  function getWebViewOptions() : WebViewOptions {
+    const options : WebViewOptions = { allowedOrigins: props.allowedOrigins }
+    if (props.backgroundColor != '') {
+      options.backgroundColor = props.backgroundColor
+    }
+    return options
+  }
+
+  function withHostQuery(url : string) : string {
+    const hashIndex = url.indexOf('#')
+    const path = hashIndex < 0 ? url : url.substring(0, hashIndex)
+    const hash = hashIndex < 0 ? '' : url.substring(hashIndex)
+    return path + (path.includes('?') ? '&' : '?') + HOST_QUERY + hash
+  }
+
+  function onLoad() {
+    reapplyWebView(webViewId, getWebViewOptions())
+  }
+
+  function onError(event : UniWebViewErrorEvent) {
+    emit('error', event)
+  }
+
+  // "Go to settings" is posted by the H5 kit (appHost.ts in RoomKit); other messages are the app's.
+  function onMessage(event : UniWebViewMessageEvent) {
+    if (event.detail.data.some((message) => message['action'] == 'openAppSettings')) {
+      uni.openAppAuthorizeSetting({})
+    }
+    emit('message', event)
+  }
+
+  function updateOrientation(width : number, height : number) {
+    const shouldHide = props.fullscreenInLandscape && width > height
+    if (shouldHide == isBarsHidden.value) {
+      return
+    }
+    isBarsHidden.value = shouldHide
+    setSystemBarsHidden(shouldHide)
+  }
+
+  // onMounted, not onReady: in vapor mode a component's onReady never fires (HBuilderX 5.34, iOS).
+  onMounted(() => {
+    const info = uni.getWindowInfo()
+    updateOrientation(info.screenWidth, info.screenHeight)
+    // Prompts for the camera and microphone first. Without the grant, the H5 kit reports the
+    // device fault in its own language when capture starts and points to system settings.
+    prepareWebView(webViewId, getWebViewOptions(), (_ : boolean) => {
+      entryUrl.value = withHostQuery(props.src)
+    })
+  })
+
+  onResize((options : OnResizeOptions) => {
+    updateOrientation(options.size.screenWidth, options.size.screenHeight)
+  })
+
+  // Closing the page (back key, iOS swipe) never reaches the H5, so stop its capture here.
+  onUnload(() => {
+    releaseWebView(webViewId)
+    if (isBarsHidden.value) {
+      setSystemBarsHidden(false)
+    }
+  })
+</script>
+
+<style>
+  .tuikit-web-view {
+    flex: 1;
+  }
+
+  .safe-top {
+    height: var(--uni-safe-area-inset-top);
+  }
+
+  .web-view {
+    flex: 1;
+  }
+
+  .safe-bottom {
+    height: var(--uni-safe-area-inset-bottom);
+  }
+</style>

@@ -1,0 +1,56 @@
+import WebView from 'android.webkit.WebView'
+import { WebViewOptions, PrepareWebView, ReapplyWebView, ReleaseWebView, SetSystemBarsHidden } from '../interface.uts'
+
+// The element may be gone by the page's unload, so release uses the view kept here.
+const preparedWebViews = new Map<string, WebView>()
+
+function applyWebView(elementId : string, options : WebViewOptions) {
+  const view = uni.getElementById(elementId)?.getAndroidView<WebView>()
+  if (view != null) {
+    preparedWebViews.set(elementId, view)
+    RoomKitWebViewHelper.prepare(view, options.allowedOrigins ?? ['file://'], options.backgroundColor)
+  }
+}
+
+// A partial grant calls both success and fail; only fail answers it, so the callback runs once.
+export const prepareWebView : PrepareWebView = function (elementId : string, options : WebViewOptions, callback : (isGranted : boolean) => void) {
+  const activity = UTSAndroid.getUniActivity()
+  if (activity == null) {
+    callback(false)
+    return
+  }
+  UTSAndroid.requestSystemPermission(
+    activity,
+    ['android.permission.CAMERA', 'android.permission.RECORD_AUDIO'],
+    (allRight : boolean, grantedList : string[]) => {
+      if (allRight) {
+        applyWebView(elementId, options)
+        callback(true)
+      }
+    },
+    (doNotAskAgain : boolean, grantedList : string[]) => {
+      applyWebView(elementId, options)
+      callback(false)
+    },
+    false
+  )
+}
+
+export const reapplyWebView : ReapplyWebView = function (elementId : string, options : WebViewOptions) {
+  applyWebView(elementId, options)
+}
+
+export const releaseWebView : ReleaseWebView = function (elementId : string) {
+  const view = preparedWebViews.get(elementId) ?? uni.getElementById(elementId)?.getAndroidView<WebView>()
+  preparedWebViews.delete(elementId)
+  if (view != null) {
+    RoomKitWebViewHelper.release(view)
+  }
+}
+
+export const setSystemBarsHidden : SetSystemBarsHidden = function (hidden : boolean) {
+  const activity = UTSAndroid.getUniActivity()
+  if (activity != null) {
+    RoomKitWebViewHelper.setSystemBarsHidden(activity, hidden)
+  }
+}
