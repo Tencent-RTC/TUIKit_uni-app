@@ -1,0 +1,58 @@
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { DeviceType } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import {
+  RoomParticipantEvent,
+  RoomParticipantEventPayload
+} from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { t, translateWithParam } from '../i18n/index.uts'
+import { showEduToast } from './eduToast.uts'
+import { getLoginUserID } from './identity.uts'
+
+let bound: boolean = false
+
+export function bindClassroomNotices(): void {
+  if (bound) {
+    return
+  }
+  bound = true
+  const participants = useRoomParticipantState()
+
+  const showTeacherToast = (key: string): void => {
+    showEduToast(translateWithParam(key, 'operatorName', t('education.teacher')))
+  }
+
+  participants.subscribeEvent(RoomParticipantEvent.onDeviceRequestRejected, (payload: RoomParticipantEventPayload): void => {
+    const name: string = t(payload.request.device == DeviceType.Camera ? 'education.device.camera' : 'education.device.mic')
+    showEduToast(translateWithParam('education.invite.rejected', 'device', name))
+  })
+
+  participants.subscribeEvent(RoomParticipantEvent.onParticipantDeviceClosed, (payload: RoomParticipantEventPayload): void => {
+    if (payload.device == DeviceType.Microphone) {
+      showTeacherToast('education.toast.micOffSelf')
+    } else if (payload.device == DeviceType.Camera) {
+      showTeacherToast('education.toast.camOffSelf')
+    }
+  })
+
+  participants.subscribeEvent(RoomParticipantEvent.onUserMessageDisabled, (payload: RoomParticipantEventPayload): void => {
+    showTeacherToast(payload.disable ? 'education.sync.youMuted' : 'education.sync.youUnmuted')
+  })
+
+  participants.subscribeEvent(RoomParticipantEvent.onAllDevicesDisabled, (payload: RoomParticipantEventPayload): void => {
+    if (payload.operator.userID == getLoginUserID()) {
+      return
+    }
+    if (payload.device == DeviceType.Microphone) {
+      showTeacherToast(payload.disable ? 'education.settings.muteAllOnRemote' : 'education.settings.muteAllOffRemote')
+    } else if (payload.device == DeviceType.Camera) {
+      showEduToast(t(payload.disable ? 'education.toast.allCameraOff' : 'education.toast.allCameraOn'))
+    }
+  })
+
+  participants.subscribeEvent(RoomParticipantEvent.onAllMessagesDisabled, (payload: RoomParticipantEventPayload): void => {
+    if (payload.operator.userID == getLoginUserID()) {
+      return
+    }
+    showTeacherToast(payload.disable ? 'education.settings.chatOffRemote' : 'education.settings.chatOnRemote')
+  })
+}

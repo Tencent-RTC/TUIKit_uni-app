@@ -1,0 +1,241 @@
+/**
+ * @module GiftState
+ * 礼物互动管理（由 tuikit-atomicx-uvue/state/live/GiftState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core GiftStore，经 EngineBridge invoke / query / subscribe 交互。
+ */
+import { ref, type Ref } from 'vue'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { getActiveLiveID, registerActiveLiveListener } from './LiveListState'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { GiftCategoryParam, GiftStatisticInfoParam, RefreshUsableGiftsOptions, SendGiftOptions, SetGiftEnabledOptions, SetLanguageOptions } from '../../types/live/gift'
+
+const API_SET_LANGUAGE = 'GiftModule.setLanguage'
+const API_REFRESH_USABLE_GIFTS = 'GiftModule.refreshUsableGifts'
+const API_SEND_GIFT = 'GiftModule.sendGift'
+const API_SET_GIFT_ENABLED = 'GiftModule.setGiftEnabled'
+const API_QUERY_STATE = 'GiftModule.queryState'
+const CH_GIFT_EVENT = 'GiftModule.event'
+const CH_GIFT_STATE = 'GiftModule.stateChanged'
+const REGISTER_KEY = 'GiftState'
+
+/** 可用礼物列表 */
+const usableGifts: Ref<GiftCategoryParam[]> = ref<GiftCategoryParam[]>([] as GiftCategoryParam[])
+/** 礼物功能是否开启 */
+const isGiftEnabled: Ref<boolean> = ref<boolean>(true)
+/** 用户收礼统计列表 */
+const userGiftStatisticsList: Ref<GiftStatisticInfoParam[]> = ref<GiftStatisticInfoParam[]>([] as GiftStatisticInfoParam[])
+
+type ListenerCallback = (eventData: string) => void
+const listenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+
+function parseObject(json: string): UTSJSONObject | null {
+  if (json.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(json)
+  } catch (e) {
+    return null
+  }
+}
+
+function resolveLiveID(liveID: string): string {
+  return liveID.length > 0 ? liveID : getActiveLiveID()
+}
+
+function refreshUsableGifts(params: RefreshUsableGiftsOptions): void {
+  invokeAtomicApi(API_REFRESH_USABLE_GIFTS, '{}', resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function sendGift(params: SendGiftOptions): void {
+  invokeAtomicApi(
+    API_SEND_GIFT,
+    JSON.stringify({ giftID: params.giftID, count: params.count, receiver: params.receiver ?? '' }),
+    resolveLiveID(params.liveID),
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        params.success?.()
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function setGiftEnabled(params: SetGiftEnabledOptions): void {
+  invokeAtomicApi(
+    API_SET_GIFT_ENABLED,
+    JSON.stringify({ enabled: params.enabled }),
+    resolveLiveID(params.liveID),
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        params.success?.()
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function setLanguage(params: SetLanguageOptions): void {
+  invokeAtomicApi(API_SET_LANGUAGE, JSON.stringify({ language: params.language }), resolveLiveID(params.liveID), (_code: number, _message: string, _data: string) => {})
+}
+
+function addGiftListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  let subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) {
+    subscriptionsByEvent = new Map<string, string>()
+  }
+  if (subscriptionsByEvent!.has(eventName)) return
+
+  const targetLiveID = resolveLiveID(liveID)
+  const subscriptionID = subscribeAtomicEvent(CH_GIFT_EVENT, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    if (id != targetLiveID) return
+    if ((payload!.getString('type') ?? '') == eventName) {
+      listener(JSON.stringify(payload!))
+    }
+  })
+  subscriptionsByEvent!.set(eventName, subscriptionID)
+  listenerSubscriptionMap.set(listener, subscriptionsByEvent!)
+}
+
+function removeGiftListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  const subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) return
+  const subscriptionID = subscriptionsByEvent!.get(eventName)
+  if (subscriptionID == null) return
+  unsubscribeAtomicEvent(subscriptionID!)
+  subscriptionsByEvent!.delete(eventName)
+  if (subscriptionsByEvent!.size == 0) {
+    listenerSubscriptionMap.delete(listener)
+  }
+}
+
+function resetGiftState(): void {
+  usableGifts.value = [] as GiftCategoryParam[]
+  isGiftEnabled.value = true
+  userGiftStatisticsList.value = [] as GiftStatisticInfoParam[]
+}
+
+function applyGiftState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'reset') {
+    resetGiftState()
+  } else if (property == 'usableGifts') {
+    const incoming = payload.getArray<GiftCategoryParam>('usableGifts') ?? ([] as GiftCategoryParam[])
+    usableGifts.value = mergeListByModifyType<GiftCategoryParam>(
+      usableGifts.value,
+      incoming,
+      payload.getNumber('listModifyType'),
+      (item: GiftCategoryParam): string => item.categoryID ?? ''
+    )
+  } else if (property == 'isGiftEnabled') {
+    isGiftEnabled.value = payload.getBoolean('isGiftEnabled') ?? true
+  } else if (property == 'userGiftStatisticsList') {
+    const incoming = payload.getArray<GiftStatisticInfoParam>('userGiftStatisticsList') ?? ([] as GiftStatisticInfoParam[])
+    userGiftStatisticsList.value = mergeListByModifyType<GiftStatisticInfoParam>(
+      userGiftStatisticsList.value,
+      incoming,
+      payload.getNumber('listModifyType'),
+      (item: GiftStatisticInfoParam): string => item.receiver
+    )
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  const stateText = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+  if (stateText.length == 0) return
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    stateList = JSON.parseArray<UTSJSONObject>(stateText)
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applyGiftState(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_GIFT_STATE, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applyGiftState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetGiftState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type GiftStateExports = {
+  usableGifts: Ref<GiftCategoryParam[]>
+  isGiftEnabled: Ref<boolean>
+  userGiftStatisticsList: Ref<GiftStatisticInfoParam[]>
+  refreshUsableGifts: (params: RefreshUsableGiftsOptions) => void
+  sendGift: (params: SendGiftOptions) => void
+  setGiftEnabled: (params: SetGiftEnabledOptions) => void
+  setLanguage: (params: SetLanguageOptions) => void
+  addGiftListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeGiftListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+}
+
+export function useGiftState(liveID: string): GiftStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return {
+    usableGifts: usableGifts,
+    isGiftEnabled: isGiftEnabled,
+    userGiftStatisticsList: userGiftStatisticsList,
+    refreshUsableGifts: (params: RefreshUsableGiftsOptions): void => { refreshUsableGifts(params); },
+    sendGift: (params: SendGiftOptions): void => { sendGift(params); },
+    setGiftEnabled: (params: SetGiftEnabledOptions): void => { setGiftEnabled(params); },
+    setLanguage: (params: SetLanguageOptions): void => { setLanguage(params); },
+    addGiftListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addGiftListener(liveID, eventName, listener); },
+    removeGiftListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeGiftListener(liveID, eventName, listener); },
+  } as GiftStateExports
+}
+
+export default useGiftState

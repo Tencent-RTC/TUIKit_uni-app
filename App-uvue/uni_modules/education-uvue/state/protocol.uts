@@ -1,0 +1,68 @@
+import { useMessageInputState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageInputState'
+import { MessageInfo, MessageStatus, MessageType } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/message'
+import { parseJsonObject } from '@/uni_modules/tuikit-atomicx-uvue/utils/roomParsers'
+
+export const EDU_CLASS_EVENT_ID: string = 'edu_class_event'
+export const SILENCE_ALL_EVENT_ID: string = 'silence_all_event'
+export const MIC_MUTE_ALL_EVENT_ID: string = 'mic_mute_all_event'
+export const EDU_TROPHY_EVENT_ID: string = 'edu_trophy_event'
+
+export type CustomEnvelope = {
+  businessID: string
+  event: string
+  data: UTSJSONObject
+}
+
+export function buildConversationID(roomID: string): string {
+  return 'group_' + roomID
+}
+
+export function parseEnvelope(message: MessageInfo): CustomEnvelope | null {
+  if (message.messageType != MessageType.CUSTOM) {
+    return null
+  }
+  const raw: UTSJSONObject | null = parseJsonObject(message.customData)
+  if (raw == null) {
+    return null
+  }
+  const businessID: string | null = raw!.getString('businessID')
+  const event: string | null = raw!.getString('event')
+  if (businessID == null || event == null) {
+    return null
+  }
+  const data: UTSJSONObject | null = raw!.getJSON('data')
+  return {
+    businessID: businessID!,
+    event: event!,
+    data: data != null ? data! : new UTSJSONObject()
+  } as CustomEnvelope
+}
+
+export function isDelivered(message: MessageInfo): boolean {
+  return message.status == MessageStatus.SEND_SUCCESS
+}
+
+export function findLatestProtocolEvent(list: MessageInfo[], businessID: string, events: string[]): CustomEnvelope | null {
+  for (let index = list.length - 1; index >= 0; index--) {
+    const message: MessageInfo = list[index]
+    if (!isDelivered(message)) {
+      continue
+    }
+    const envelope: CustomEnvelope | null = parseEnvelope(message)
+    if (envelope != null && envelope!.businessID == businessID && events.includes(envelope!.event)) {
+      return envelope
+    }
+  }
+  return null
+}
+
+export function sendProtocolMessage(roomID: string, businessID: string, event: string, data: UTSJSONObject): Promise<void> {
+  if (roomID.length == 0) {
+    return new Promise<void>((resolve) => {
+      resolve()
+    })
+  }
+  const envelope: UTSJSONObject = { businessID: businessID, event: event, data: data } as UTSJSONObject
+  const text: string = JSON.stringify(envelope) ?? '{}'
+  return useMessageInputState(buildConversationID(roomID)).sendCustom(text, '')
+}

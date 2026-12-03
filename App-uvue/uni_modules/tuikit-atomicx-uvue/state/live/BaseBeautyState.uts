@@ -1,0 +1,139 @@
+/**
+ * @module BaseBeautyState
+ * 基础美颜管理（由 tuikit-atomicx-uvue/state/live/BaseBeautyState.ts 迁移为 UTS）。
+ * 全局 Module，经 EngineBridge invoke / subscribe 交互。
+ */
+import { ref, type Ref } from 'vue'
+import { invokeAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { SetRuddyLevelOptions, SetSmoothLevelOptions, SetWhitenessLevelOptions } from '../../types/live/baseBeauty'
+
+const GLOBAL_SCOPE_ID = ''
+
+const API_SET_SMOOTH_LEVEL = 'BaseBeautyModule.setSmoothLevel'
+const API_SET_WHITENESS_LEVEL = 'BaseBeautyModule.setWhitenessLevel'
+const API_SET_RUDDY_LEVEL = 'BaseBeautyModule.setRuddyLevel'
+const API_RESET = 'BaseBeautyModule.reset'
+const CH_BASE_BEAUTY_STATE = 'BaseBeautyModule.stateChanged'
+
+/** 磨皮级别 [0,9] */
+const smoothLevel: Ref<number> = ref<number>(0)
+/** 美白级别 [0,9] */
+const whitenessLevel: Ref<number> = ref<number>(0)
+/** 红润级别 [0,9] */
+const ruddyLevel: Ref<number> = ref<number>(0)
+
+type RealUiValues = {
+  whiteness: number
+  smooth: number
+  ruddy: number
+}
+const realUiValues: Ref<RealUiValues> = ref<RealUiValues>({ whiteness: 0, smooth: 0, ruddy: 0 })
+
+function setSmoothLevel(params: SetSmoothLevelOptions): void {
+  invokeAtomicApi(API_SET_SMOOTH_LEVEL, JSON.stringify({ smoothLevel: params.smoothLevel }), GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+function setWhitenessLevel(params: SetWhitenessLevelOptions): void {
+  invokeAtomicApi(API_SET_WHITENESS_LEVEL, JSON.stringify({ whitenessLevel: params.whitenessLevel }), GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+function setRuddyLevel(params: SetRuddyLevelOptions): void {
+  invokeAtomicApi(API_SET_RUDDY_LEVEL, JSON.stringify({ ruddyLevel: params.ruddyLevel }), GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+function reset(): void {
+  invokeAtomicApi(API_RESET, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+function setRealUiValue(type: string, value: number): void {
+  const v = realUiValues.value
+  if (type == 'whiteness') {
+    v.whiteness = value
+  } else if (type == 'smooth') {
+    v.smooth = value
+  } else if (type == 'ruddy') {
+    v.ruddy = value
+  }
+  realUiValues.value = { whiteness: v.whiteness, smooth: v.smooth, ruddy: v.ruddy }
+}
+
+function getRealUiValue(type: string): number {
+  const v = realUiValues.value
+  if (type == 'whiteness') return v.whiteness
+  if (type == 'smooth') return v.smooth
+  if (type == 'ruddy') return v.ruddy
+  return 0
+}
+
+function resetRealUiValues(): void {
+  realUiValues.value = { whiteness: 0, smooth: 0, ruddy: 0 }
+}
+
+let stateSubscriptionID = ''
+
+function applyBeautyState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'smoothLevel') {
+    smoothLevel.value = payload.getNumber('smoothLevel') ?? 0
+  } else if (property == 'whitenessLevel') {
+    whitenessLevel.value = payload.getNumber('whitenessLevel') ?? 0
+  } else if (property == 'ruddyLevel') {
+    ruddyLevel.value = payload.getNumber('ruddyLevel') ?? 0
+  }
+}
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_BASE_BEAUTY_STATE, (_id: string, jsonData: string) => {
+    let payload: UTSJSONObject | null = null
+    try {
+      payload = JSON.parse<UTSJSONObject>(jsonData)
+    } catch (e) {
+      payload = null
+    }
+    if (payload == null) return
+    applyBeautyState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+export type BaseBeautyStateExports = {
+  smoothLevel: Ref<number>
+  whitenessLevel: Ref<number>
+  ruddyLevel: Ref<number>
+  setSmoothLevel: (params: SetSmoothLevelOptions) => void
+  setWhitenessLevel: (params: SetWhitenessLevelOptions) => void
+  setRuddyLevel: (params: SetRuddyLevelOptions) => void
+  reset: () => void
+  realUiValues: Ref<RealUiValues>
+  setRealUiValue: (type: string, value: number) => void
+  getRealUiValue: (type: string) => number
+  resetRealUiValues: () => void
+  unbindEvent: () => void
+}
+
+export function useBaseBeautyState(): BaseBeautyStateExports {
+  bindEvent()
+  return {
+    smoothLevel: smoothLevel,
+    whitenessLevel: whitenessLevel,
+    ruddyLevel: ruddyLevel,
+    setSmoothLevel: (params: SetSmoothLevelOptions): void => { setSmoothLevel(params); },
+    setWhitenessLevel: (params: SetWhitenessLevelOptions): void => { setWhitenessLevel(params); },
+    setRuddyLevel: (params: SetRuddyLevelOptions): void => { setRuddyLevel(params); },
+    reset: (): void => { reset(); },
+    realUiValues: realUiValues,
+    setRealUiValue: (type: string, value: number): void => { setRealUiValue(type, value); },
+    getRealUiValue: (type: string): number => { return getRealUiValue(type); },
+    resetRealUiValues: (): void => { resetRealUiValues(); },
+    unbindEvent: (): void => { unbindEvent(); },
+  }
+}
+
+export default useBaseBeautyState

@@ -1,0 +1,478 @@
+import Context from "android.content.Context";
+import Intent from "android.content.Intent";
+import {
+  CallExperimentalAPIOptions,
+  HybridListenerOptions,
+  HybridEventListener,
+  AtomicApiResultCallback,
+  AtomicEventCallback,
+} from "../interface";
+import { ExperimentalApiInvoker, FloatViewManager, Logger, VibratorFeature, SystemImagePicker, AtomicCoreBridge, AlbumPickerManager, LogFileProvider } from 'uts.sdk.modules.atomicx.kotlin';
+
+// atomicx-core 本地 aar（libs/atomicengine-release.aar）中的 EngineBridge，直接调用
+import { EngineBridge } from 'io.trtc.tuikit.atomicxcore.engine';
+
+// from native aar
+import { AudioForegroundService, VideoForegroundService } from 'com.trtc.tuikit.common.foregroundservice';
+
+// HybridBridge
+import { HybridBridge } from 'io.trtc.tuikit.atomicxcore.hybridapi.bridge';
+import { DataReport, InteractionMetrics, AtomicMetrics } from 'io.trtc.tuikit.atomicxcore.impl.common';
+import { V2TIMManager } from 'com.tencent.imsdk.v2';
+import JSONObject from 'org.json.JSONObject';
+DataReport.reportUIPlatform(52);
+DataReport.setFramework(11)
+
+const context: Context = UTSAndroid.getAppContext() as Context;
+
+const MetricsMap: Map<string, number> = new Map([
+  ["ROOM_STATE", 1201],
+  ["ROOM_PARTICIPANT_STATE", 1202],
+  ["ROOM_SCENE", 1205],
+])
+
+// ================= 实验性接口 =================
+export function hybirdCallExperimentalAPI(options: CallExperimentalAPIOptions) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    ExperimentalApiInvoker.callExperimentalAPI(options.jsonData, function (jsonData: string) {
+      options.onResponse?.(jsonData)
+    })
+  }, null);
+}
+
+// ================= 多清晰度（拉流侧）实验性接口 =================
+// 开启多清晰度
+export function enableMultiPlaybackQuality(enable: boolean) {
+  hybirdCallExperimentalAPI({
+    jsonData: JSON.stringify({ api: "enableMultiPlaybackQuality", params: { enable: enable } }) ?? ""
+  } as CallExperimentalAPIOptions)
+}
+
+// 查询观众端可选清晰度列表（列表由主播开播档位决定，通过 onResponse 回传 JSON）
+export function queryPlaybackQualityList(roomId: string, onResponse: (jsonData: string) => void) {
+  hybirdCallExperimentalAPI({
+    jsonData: JSON.stringify({ api: "queryPlaybackQualityList", params: { roomId: roomId } }) ?? "",
+    onResponse: onResponse
+  } as CallExperimentalAPIOptions)
+}
+
+// 切换清晰度
+export function switchPlaybackQuality(quality: number, autoSwitch: boolean) {
+  hybirdCallExperimentalAPI({
+    jsonData: JSON.stringify({ api: "switchPlaybackQuality", params: { quality: quality, autoSwitch: autoSwitch } }) ?? ""
+  } as CallExperimentalAPIOptions)
+}
+
+export function startForegroundService() {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    console.log("UTS-Live: startForegroundService")
+    VideoForegroundService.start(context, "", "", 0)
+  }, null);
+}
+
+export function stopForegroundService() {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    console.log("UTS-Live: stopForegroundService")
+    VideoForegroundService.stop(context)
+  }, null);
+}
+
+export function startAudioForegroundService() {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    console.log("UTS-Live: startAudioForegroundService")
+    AudioForegroundService.start(context, "", "", 0)
+  }, null);
+}
+
+export function stopAudioForegroundService() {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    console.log("UTS-Live: stopAudioForegroundService")
+    AudioForegroundService.stop(context)
+  }, null);
+}
+
+type ListenerMap = Map<string, HybridEventListener>;
+
+const HybridListenerMap = new Map<string, ListenerMap>();
+
+function genListenerKey(store: string, name: string, id?: string): string {
+  return `${store}_${name}_${id}`;
+}
+
+const hybridBridge = new HybridBridge(context, (eventName: string, eventData: string) => {
+  try {
+    const data = JSON.parse<UTSJSONObject>(eventName);
+    // console.warn(`addListener, data:`, data);
+
+    if (data != null) {
+      const storeName = data.getString("store") ?? "";
+      const dataName = data.getString("name") ?? "";
+      const paramsData = data.getJSON("params");
+      let instanceId = "";
+      if (paramsData != null) {
+        instanceId = paramsData.getString("createStoreParams") ?? "";
+      }
+
+      const listenerKey = genListenerKey(storeName, dataName, instanceId);
+      const listeners = HybridListenerMap.get(listenerKey);
+      if (listeners != null) {
+        listeners.forEach((listener: HybridEventListener, listenerID: string) => {
+          try {
+            listener(eventData);
+          } catch (e) {
+            console.error(`Error executing listener ${listenerID}:`, e);
+          }
+        });
+      }
+    }
+  } catch (e) {
+    console.error("parse eventData error", eventName, eventData, e);
+  }
+})
+
+// 记录每个 listenerKey 【首次注册到原生】时的 listenerID。
+// 原生侧(Dispatcher.keys)按完整 key(含 listenerID)精确匹配删除;而 JS 桥是聚合语义:
+// 同 key 多 listener 只发首个 add 给原生、最后一个 remove 才发原生。若 remove 时带上的是
+// 「最后一个被删的 listenerID」而非「首个注册的」,原生 keys.remove 匹配失败 →
+// dispatcher 残留 → 退房再进房不重建订阅 → 礼物列表等数据永久推送不到 JS。
+const firstNativeListenerIDMap = new Map<string, string>();
+
+@UTSJS.keepAlive
+export function addListener(options: HybridListenerOptions, listener: (eventData: string) => void) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const paramsStr = (options.params != null ? JSON.stringify(options.params) : "{}") as string;
+    const params = JSON.parse<UTSJSONObject>(paramsStr);
+    const listenerKey = genListenerKey(options.store, options.name, params?.getString("createStoreParams") ?? "");
+    const listenerID = options.listenerID ?? "default";
+    let listeners = HybridListenerMap.get(listenerKey);
+    const isNewListener = listeners == null;
+    if (listeners == null) {
+      listeners = new Map<string, HybridEventListener>();
+    }
+    listeners.set(listenerID, listener);
+    HybridListenerMap.set(listenerKey, listeners);
+    if (isNewListener) {
+      // 记录【发给原生时】的原始 listenerID(未设置记空串):remove 回放时必须与 add
+      // 的序列化完全一致——未设置序列化为 null,若误设为 "default" 会与原生 key 的
+      // null 不匹配,导致原生 keys.remove 失败、dispatcher 残留、退房再进数据断流。
+      firstNativeListenerIDMap.set(listenerKey, options.listenerID ?? "");
+      hybridBridge.addListener(JSON.stringify(options));
+    }
+  }, null)
+}
+
+@UTSJS.keepAlive
+export function removeListener(options: HybridListenerOptions) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const paramsStr = (options.params != null ? JSON.stringify(options.params) : "{}") as string;
+    const params = JSON.parse<UTSJSONObject>(paramsStr);
+    const listenerKey = genListenerKey(options.store, options.name, params?.getString("createStoreParams") ?? "");
+    const listenerID = options.listenerID ?? "default";
+    const listeners = HybridListenerMap.get(listenerKey);
+    if (listeners != null) {
+      listeners.delete(listenerID);
+      if (listeners.size == 0) {
+        // 修复:回放【首注册时发给原生的原始 listenerID】。原生 keys 里存的 key 是首注册
+        // add 的序列化结果;若 remove 带的是「最后一个被删的 listenerID」或误用归一化
+        // "default"(add 时实为 null),都会与原生 key 不匹配 → dispatcher 残留 →
+        // 退房再进不重建订阅 → 礼物列表等数据永久推送不到 JS。
+        const firstIDRaw = firstNativeListenerIDMap.get(listenerKey) ?? "";
+        firstNativeListenerIDMap.delete(listenerKey);
+        if (firstIDRaw != "") {
+          options.listenerID = firstIDRaw;
+        }
+        hybridBridge.removeListener(JSON.stringify(options));
+        HybridListenerMap.delete(listenerKey);
+      }
+    }
+  }, null)
+}
+
+export function callAPI(options: string, callback: (result: string) => void) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+
+    console.log('callAPI: options:', options)
+    hybridBridge.callAPI(options, callback)
+  }, null)
+}
+
+// 数据上报模块
+const SceneMap = {
+  CHAT_INVOKE_CALL: InteractionMetrics.CHAT_INVOKE_CALL,
+  CHAT_INVOKE_ROOM: InteractionMetrics.CHAT_INVOKE_ROOM
+}
+
+
+export function reportUIPlatform(platform : number = 52) {
+  DataReport.reportUIPlatform(platform.toInt())
+}
+
+
+export function reportScene(scene: string) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    DataReport.reportInteractionMetrics(SceneMap[scene] as InteractionMetrics);
+  }, null)
+}
+
+export function reportMetrics(type: string) {
+  const metrics = MetricsMap.get(type)
+  if (metrics == null) {
+    return
+  }
+  const param = new JSONObject()
+  param.put("UIComponentType", (metrics! as number).toLong())
+  V2TIMManager.getInstance().callExperimentalAPI("reportTUIFeatureUsage", param.toString(), null)
+}
+
+export function setCallFramework(component: number = 17) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const data = { "api": "setFramework", "params": { "framework": 11, "component": component } }
+    ExperimentalApiInvoker.callCallExperimentalAPI(JSON.stringify(data) ?? "")
+  }, null)
+}
+
+export function setFramework(component: number = 21) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const data = { "api": "setFramework", "params": { "framework": 11, "component": component } }
+    ExperimentalApiInvoker.callExperimentalAPI(JSON.stringify(data) ?? "", null)
+  }, null)
+}
+
+//打开 callkit 的悬浮窗
+export function startFloatView(options: string, listener: (code: number, message: string) => void) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    console.log("UTS_CallKit: startFloatView, options:", options)
+    FloatViewManager.startFloatView(context, options, function (code: number, message: string) {
+      listener(code, message)
+    })
+  }, null)
+}
+
+//关闭 callkit 的悬浮窗
+export function stopFloatView() {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    console.log("UTS_CallKit: stopFloatView")
+    FloatViewManager.stopFloatView(context)
+  }, null)
+}
+
+@UTSJS.keepAlive
+export function addFloatViewListener(click: () => void) {
+  FloatViewManager.addFloatViewListener(function () {
+    Logger.i("UTS_CallKit: " + "addFloatViewListener: click")
+    console.log('UTS_CallKit, addFloatViewListener: click')
+    click()
+  })
+}
+
+@UTSJS.keepAlive
+export function removeFloatViewListener() {
+  FloatViewManager.removeFloatViewListener()
+}
+/**
+ * 将 uni 静态资源路径（/static/xxx.png）转换为原生可识别的绝对路径
+ * 原生自定义组件（CallCoreView）无法解析 /static 相对路径，需转为 app 资源绝对路径
+ */
+export function getStaticResourcePath(path: string): string {
+  return UTSAndroid.getResourcePath(path)
+}
+
+/**
+ * 播放通话铃声（Android 无需原生实现，由 JS 层 InnerAudioContext 播放）
+ */
+export function playCallRingtone(path: string, loop: boolean) {
+}
+
+/**
+ * 停止通话铃声（Android 空实现）
+ */
+export function stopCallRingtone() {
+}
+
+/**
+ * 开始震动
+ */
+export function startVibrating() {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    VibratorFeature.getInstance(context).startVibrating()
+  }, null)
+}
+/**
+ * 关闭震动
+ */
+export function stopVibrating() {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    VibratorFeature.getInstance(context).stopVibrating()
+  }, null)
+}
+/**
+ * 兼容旧接口：atomicx-core 的通话能力随 LoginStore 登录自动就绪，无需再单独初始化通话引擎。
+ */
+export function initCallEngine(sdkAppID: number, userID: string, userSig: string) {
+}
+
+/**
+ * 设置背景模糊
+ */
+export function setVirtualBackground(enable: Boolean) {
+  const level = enable ? 3 : 0
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const data = { "api": "setBlurBackground", "params": { "level": level } }
+    ExperimentalApiInvoker.callCallExperimentalAPI(JSON.stringify(data) ?? "")
+  }, null)
+}
+
+/**
+ * 开启/关闭通话的多设备登录模式
+ */
+export function enableMultiDeviceAbility(enable: Boolean) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const data = { "api": "enableMultiDeviceAbility", "params": { "enable": enable } }
+    ExperimentalApiInvoker.callCallExperimentalAPI(JSON.stringify(data) ?? "")
+  }, null)
+}
+
+// ================= AlbumPicker: showAlbumPicker / hideAlbumPicker ====================
+
+/**
+ * Show album picker
+ */
+@UTSJS.keepAlive
+export function showAlbumPicker(configJSON: string, themeJSON: string, sessionId: string,
+  onPickConfirm: (jsonStr: string) => void, onMediaProcessing: (jsonStr: string) => void,
+  onMediaProcessed: () => void, onCancel: () => void): void {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) {
+    onCancel();
+    return;
+  }
+
+  AlbumPickerManager.shared.show(configJSON, themeJSON, sessionId,
+    activity!, onPickConfirm, onMediaProcessing, onMediaProcessed, onCancel);
+}
+
+// ================= ImageUploader: pickSingleImageFromAlbum ====================
+
+UTSAndroid.onAppActivityResult((requestCode: Int, resultCode: Int, data?: Intent) => {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity != null) {
+    SystemImagePicker.onActivityResult(activity!, requestCode, resultCode, data);
+  }
+});
+
+@UTSJS.keepAlive
+export function pickSingleImageFromAlbum(
+  onSuccess: (tempFilePath: string) => void,
+  onCancel: () => void
+): void {
+  const activity = UTSAndroid.getUniActivity();
+  if (activity == null) {
+    onCancel();
+    return;
+  }
+  SystemImagePicker.pickSingleImage(activity!, onSuccess, onCancel);
+}
+
+// ================= LogFileProvider: 日志导出 ====================
+
+/**
+ * 获取日志文件列表
+ * @returns 日志文件列表 JSON 字符串，格式: [{ "fileName": string, "filePath": string }]
+ */
+export function fetchLogFileList(): string {
+  return LogFileProvider.shared.fetchLogfileList(UTSAndroid.getAppContext() as Context)
+}
+
+/**
+ * 分享指定索引的日志文件（弹出系统分享面板）
+ * @param row 日志文件在列表中的索引
+ */
+export function shareLog(row: number) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const activity = UTSAndroid.getUniActivity()
+    if (activity != null) {
+      LogFileProvider.shared.shareLog(activity!, row.toInt())
+    }
+  }, null)
+}
+
+// ================= Atomic Engine Bridge（atomicx-core 5.x invoke / subscribe / unsubscribe） =================
+// 直接调用 atomicx-core 本地 aar 中的 EngineBridge（io.trtc.tuikit.atomicxcore.engine.EngineBridge）。
+// uniapp 入参、出参、事件数据均为 JSON string；仅入参需经 AtomicCoreBridge.parseParamsMap 转成 EngineBridge 要求的 Map。
+// api / event 命名与 atomicx-core 原生 Store 保持一致，如 "LiveListModule.fetchLiveList"、"LiveListModule.stateChanged"。
+
+// subscriptionID -> 取消订阅动作；令牌类型由 EngineBridge.subscribe 推断并被闭包持有，不在此处显式引用。仅在 main dispatcher 中读写
+const atomicUnsubscribers: Map<string, () => void> = new Map<string, () => void>();
+let atomicSubscriptionSeq: number = 0;
+
+/**
+ * 调用 engine API，对应 EngineBridge.invoke（带结果回调的重载）。
+ * @param api API 标识
+ * @param paramsJson JSON string 参数（无参数传 "{}"）
+ * @param id 作用域（liveID / roomID），无则传 ""
+ * @param callback 结果回调，code === 0 表示成功，data 为 JSON string（可能为空串）
+ */
+export function invokeAtomicApi(
+  api: string,
+  paramsJson: string,
+  id: string,
+  callback: AtomicApiResultCallback
+) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    EngineBridge.invoke(
+      api,
+      AtomicCoreBridge.parseParamsMap(api, paramsJson),
+      id,
+      (code: number, message: string | null, data: string | null): void => {
+        callback(code, message ?? "", data ?? "");
+      }
+    );
+  }, null)
+}
+
+/**
+ * 订阅 engine 事件，对应 EngineBridge.subscribe。
+ * @returns subscriptionID，用于 unsubscribeAtomicEvent
+ */
+@UTSJS.keepAlive
+export function subscribeAtomicEvent(event: string, callback: AtomicEventCallback): string {
+  atomicSubscriptionSeq = atomicSubscriptionSeq + 1;
+  const subscriptionID: string = `sub_${atomicSubscriptionSeq}`;
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const token = EngineBridge.subscribe(
+      event,
+      (id: string | null, jsonData: string | null): void => {
+        try {
+          callback(id ?? "", jsonData ?? "");
+        } catch (e) {
+          console.error(`AtomicEngine event dispatch error (${event}):`, e);
+        }
+      }
+    );
+    atomicUnsubscribers.set(subscriptionID, (): void => {
+      EngineBridge.unsubscribe(token);
+    });
+  }, null)
+  return subscriptionID;
+}
+
+/**
+ * 取消订阅，对应 EngineBridge.unsubscribe。
+ */
+export function unsubscribeAtomicEvent(subscriptionID: string) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const unsubscribe = atomicUnsubscribers.get(subscriptionID);
+    if (unsubscribe != null) {
+      unsubscribe();
+      atomicUnsubscribers.delete(subscriptionID);
+    }
+  }, null)
+}
+
+/**
+ * 同步查询 engine 状态，对应 EngineBridge.query。
+ * @returns JSON string，无结果返回空串
+ */
+export function queryAtomicApi(api: string, paramsJson: string, id: string): string {
+  return EngineBridge.query(api, AtomicCoreBridge.parseParamsMap(api, paramsJson), id) ?? "";
+}

@@ -1,0 +1,430 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { ref, computed, watch, type Ref, type ComputedRef } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { NetworkInfo, OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { JoinRoomOptions, RoomEvent, RoomEventPayload, RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import {
+  GetParticipantListOptions,
+  ParticipantListResult,
+  RoomParticipant,
+  RoomParticipantEvent,
+  RoomParticipantEventPayload
+} from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { DeviceStatus, NetworkQuality, type EduParticipant, type EduRoomInfo, type EduLoginUser } from './types.uts'
+import { getCurrentRoomID } from './identity.uts'
+import { type RoomSource } from './sourceTypes.uts'
+import { sendLeaveNotice, resetNotice } from './memberNotice.uts'
+import { registerPendingLeave, waitLeaveDone } from './leaveGuard.uts'
+
+const EXIT_FALLBACK_DELAY_MS: number = 300
+const LEAVE_GUARD_MS: number = 500
+const LIST_LOADING_CODE: string = 'code=100100'
+const LOAD_LIST_RETRY_MAX: number = 5
+const LOAD_LIST_RETRY_DELAY_MS: number = 400
+const OPEN_DEVICE_RETRY_MAX: number = 6
+const OPEN_DEVICE_RETRY_DELAY_MS: number = 300
+
+let instance: RoomSource | null = null
+
+function waitMillis(duration: number): Promise<void> {
+  return new Promise<void>((resolve): void => {
+    setTimeout((): void => {
+      resolve()
+    }, duration)
+  })
+}
+
+function buildEduParticipant(item: RoomParticipant): EduParticipant {
+  return {
+    userID: item.userID,
+    userName: item.userName,
+    nameCard: item.nameCard,
+    avatarURL: item.avatarURL,
+    microphoneStatus: item.microphoneStatus,
+    cameraStatus: item.cameraStatus,
+    screenShareStatus: item.screenShareStatus,
+    metaData: item.metaData
+  } as EduParticipant
+}
+
+function getExitReason(code: number): string {
+  if (code == 0) {
+    return 'kicked'
+  }
+  if (code == 2) {
+    return 'kickedByServer'
+  }
+  if (code == 1) {
+    return 'replaced'
+  }
+  if (code == 3) {
+    return 'timeout'
+  }
+  return 'default'
+}
+
+const JOIN_ERROR_ROOM_NOT_FOUND: number = 100004
+const JOIN_ERROR_ROOM_FULL: number = 100008
+const JOIN_ERROR_INVALID_PARAM: number = -1001
+const JOIN_ERROR_NOT_LOGGED_IN: number = -1002
+
+function getJoinFailReason(e: any): string {
+  const message: string = e instanceof Error ? e.message : ''
+  const matched = /code=(-?\d+)/.exec(message)
+  if (matched == null) {
+    return 'joinFailed'
+  }
+  const codeText: string = matched[1] ?? ''
+  const code: number = parseInt(codeText)
+  if (code == JOIN_ERROR_ROOM_NOT_FOUND) {
+    return 'joinNotFound'
+  }
+  if (code == JOIN_ERROR_ROOM_FULL) {
+    return 'joinFull'
+  }
+  if (code == JOIN_ERROR_INVALID_PARAM) {
+    return 'joinInvalid'
+  }
+  if (code == JOIN_ERROR_NOT_LOGGED_IN) {
+    return 'joinLogin'
+  }
+  return 'joinFailed'
+}
+
+function createEmptyRoom(): EduRoomInfo {
+  return { roomID: '', ownerUserID: '', isAllMicrophoneDisabled: false, isAllCameraDisabled: false } as EduRoomInfo
+}
+
+function buildRoomSource(): RoomSource {
+  const room = useRoomState()
+  const participants = useRoomParticipantState()
+  const device = useDeviceState()
+  const login = useLoginState()
+
+  const exitReason: Ref<string> = ref<string>('')
+  const joinSeq: Ref<number> = ref<number>(0)
+  const joinedAt: Ref<number> = ref<number>(Date.now())
+  let selfLeaving: boolean = false
+  let exitTimer: number = 0
+  let micBusy: boolean = false
+  let cameraBusy: boolean = false
+  let loadingParticipants: boolean = false
+  let reloadParticipants: boolean = false
+
+  const raiseExit = (reason: string): void => {
+    if (exitReason.value.length == 0) {
+      exitReason.value = reason
+    }
+  }
+
+  const fetchParticipantPages = async (): Promise<boolean> => {
+    let next: string = ''
+    do {
+      const result: ParticipantListResult = await participants.getParticipantList({ cursor: next } as GetParticipantListOptions)
+      next = result.cursor
+    } while (next.length > 0)
+    return true
+  }
+
+  const loadParticipants = async (): Promise<void> => {
+    if (getCurrentRoomID().length == 0) {
+      return
+    }
+    if (loadingParticipants) {
+      reloadParticipants = true
+      return
+    }
+    loadingParticipants = true
+    let attempt: number = 0
+    do {
+      reloadParticipants = false
+      attempt++
+      if (getCurrentRoomID().length == 0) {
+        break
+      }
+      try {
+        await fetchParticipantPages()
+      } catch (e) {
+        const message: string = e instanceof Error ? e.message : ''
+        if (message.includes(LIST_LOADING_CODE) && attempt < LOAD_LIST_RETRY_MAX) {
+          await waitMillis(LOAD_LIST_RETRY_DELAY_MS)
+          reloadParticipants = true
+        } else {
+          console.error('[education] load participants failed', e)
+        }
+      }
+    } while (reloadParticipants)
+    loadingParticipants = false
+  }
+
+  room.subscribeEvent(RoomEvent.onRoomEnded, (_payload: RoomEventPayload): void => {
+    if (!selfLeaving) {
+      raiseExit('roomEnded')
+    }
+  })
+
+  participants.subscribeEvent(RoomParticipantEvent.onKickedFromRoom, (payload: RoomParticipantEventPayload): void => {
+    if (!selfLeaving) {
+      raiseExit(getExitReason(payload.reason))
+    }
+  })
+
+  participants.subscribeEvent(RoomParticipantEvent.onParticipantJoined, (_payload: RoomParticipantEventPayload): void => {
+    loadParticipants()
+  })
+
+  participants.subscribeEvent(RoomParticipantEvent.onParticipantLeft, (_payload: RoomParticipantEventPayload): void => {
+    loadParticipants()
+  })
+
+  watch((): string => getCurrentRoomID(), (next: string, previous: string): void => {
+    if (next.length > 0) {
+      loadParticipants()
+      return
+    }
+    if (previous.length == 0 || selfLeaving) {
+      return
+    }
+    clearTimeout(exitTimer)
+    exitTimer = setTimeout((): void => {
+      raiseExit('invalidReconnect')
+    }, EXIT_FALLBACK_DELAY_MS)
+  })
+
+  const currentRoom: ComputedRef<EduRoomInfo> = computed((): EduRoomInfo => {
+    const info: RoomInfo | null = room.currentRoom.value
+    if (info == null) {
+      return createEmptyRoom()
+    }
+    return {
+      roomID: info!.roomID,
+      ownerUserID: info!.roomOwner.userID,
+      isAllMicrophoneDisabled: info!.isAllMicrophoneDisabled,
+      isAllCameraDisabled: info!.isAllCameraDisabled
+    } as EduRoomInfo
+  })
+
+  const loginUserInfo: ComputedRef<EduLoginUser> = computed((): EduLoginUser => {
+    const user = login.loginUserInfo.value
+    if (user == null) {
+      return { userID: '', userName: '' } as EduLoginUser
+    }
+    return { userID: user!.userID ?? '', userName: user!.nickname ?? '' } as EduLoginUser
+  })
+
+  const localParticipant: ComputedRef<EduParticipant | null> = computed((): EduParticipant | null => {
+    const item: RoomParticipant | null = participants.localParticipant.value
+    return item != null ? buildEduParticipant(item!) : null
+  })
+
+  const participantList: ComputedRef<EduParticipant[]> = computed((): EduParticipant[] => {
+    return participants.participantList.value.map((item: RoomParticipant): EduParticipant => buildEduParticipant(item))
+  })
+
+  const participantWithScreen: ComputedRef<EduParticipant | null> = computed((): EduParticipant | null => {
+    const item: RoomParticipant | null = participants.participantWithScreen.value
+    return item != null ? buildEduParticipant(item!) : null
+  })
+
+  const networkQualities: ComputedRef<Map<string, NetworkQuality>> = computed((): Map<string, NetworkQuality> => {
+    const result: Map<string, NetworkQuality> = new Map<string, NetworkQuality>()
+    participants.networkQualities.value.forEach((info: NetworkInfo, key: string): void => {
+      result.set(key, info.quality)
+    })
+    return result
+  })
+
+  const speakingUsers: ComputedRef<Map<string, number>> = computed((): Map<string, number> => participants.speakingUsers.value)
+
+  const microphonePublishing: ComputedRef<boolean> = computed((): boolean => {
+    const self: RoomParticipant | null = participants.localParticipant.value
+    return self != null && self!.microphoneStatus == DeviceStatus.ON
+  })
+
+  const microphoneStatus: ComputedRef<DeviceStatus> = computed((): DeviceStatus => device.microphoneStatus.value)
+  const cameraStatus: ComputedRef<DeviceStatus> = computed((): DeviceStatus => device.cameraStatus.value)
+
+  const roomStartedAt: ComputedRef<number> = computed((): number => {
+    const info: RoomInfo | null = room.currentRoom.value
+    const created: number = info != null ? info!.createTime : 0
+    if (created > 0) {
+      return created < 1000000000000 ? created * 1000 : created
+    }
+    return joinedAt.value
+  })
+
+  const openDeviceOnEnter = async (label: string, open: () => Promise<void>): Promise<boolean> => {
+    for (let attempt = 0; attempt <= OPEN_DEVICE_RETRY_MAX; attempt++) {
+      try {
+        await open()
+        return true
+      } catch (e) {
+        const message: string = e instanceof Error ? e.message : ''
+        if (selfLeaving || getCurrentRoomID().length == 0) {
+          return false
+        }
+        if (!message.includes('cancelled') || attempt == OPEN_DEVICE_RETRY_MAX) {
+          console.error('[education] open ' + label + ' on enter failed', e)
+          return false
+        }
+        await waitMillis(OPEN_DEVICE_RETRY_DELAY_MS)
+        if (selfLeaving || getCurrentRoomID().length == 0) {
+          return false
+        }
+      }
+    }
+    return false
+  }
+
+  const enterRoom = async (roomID: string, openCamera: boolean, openMic: boolean): Promise<void> => {
+    exitReason.value = ''
+    await waitLeaveDone()
+    selfLeaving = false
+    clearTimeout(exitTimer)
+    joinedAt.value = Date.now()
+    resetNotice()
+    try {
+      await room.joinRoom({ roomID: roomID } as JoinRoomOptions)
+    } catch (e) {
+      console.error('[education] join room failed', e)
+      raiseExit(getJoinFailReason(e))
+      return
+    }
+    joinSeq.value = joinSeq.value + 1
+    loadParticipants()
+    if (openCamera) {
+      await openDeviceOnEnter('camera', (): Promise<void> => device.openLocalCamera({ isFront: device.isFrontCamera.value } as OpenLocalCameraOptions))
+    }
+    if (openMic) {
+      const opened: boolean = await openDeviceOnEnter('microphone', (): Promise<void> => device.openLocalMicrophone(null))
+      if (opened) {
+        try {
+          await participants.unmuteMicrophone()
+        } catch (e) {
+          console.error('[education] unmute microphone on enter failed', e)
+        }
+      }
+    }
+  }
+
+  const leaveRoom = async (): Promise<void> => {
+    const roomID: string = getCurrentRoomID()
+    selfLeaving = true
+    try {
+      await sendLeaveNotice(roomID)
+      await room.leaveRoom()
+    } catch (e) {
+      console.error('[education] leave room failed', e)
+    }
+    device.closeLocalCamera()
+    device.closeLocalMicrophone()
+    setTimeout((): void => {
+      selfLeaving = false
+    }, LEAVE_GUARD_MS)
+  }
+
+  const toggleLocalMicrophone = async (): Promise<void> => {
+    if (micBusy) {
+      return
+    }
+    micBusy = true
+    const wasOn: boolean = microphonePublishing.value
+    try {
+      if (wasOn) {
+        await participants.muteMicrophone()
+      } else {
+        await device.openLocalMicrophone(null)
+        await participants.unmuteMicrophone()
+      }
+    } catch (e) {
+      console.error('[education] toggle microphone failed', e)
+    } finally {
+      micBusy = false
+    }
+  }
+
+  const toggleLocalCamera = async (): Promise<void> => {
+    if (cameraBusy) {
+      return
+    }
+    cameraBusy = true
+    const wasOn: boolean = device.cameraStatus.value == DeviceStatus.ON
+    try {
+      if (wasOn) {
+        device.closeLocalCamera()
+      } else {
+        await device.openLocalCamera({ isFront: device.isFrontCamera.value } as OpenLocalCameraOptions)
+      }
+    } catch (e) {
+      console.error('[education] toggle camera failed', e)
+    } finally {
+      cameraBusy = false
+    }
+  }
+
+  const reopenMicrophone = async (): Promise<void> => {
+    if (micBusy) {
+      return
+    }
+    micBusy = true
+    try {
+      await device.openLocalMicrophone(null)
+      await participants.unmuteMicrophone()
+    } catch (e) {
+      console.error('[education] reopen microphone failed', e)
+    } finally {
+      micBusy = false
+    }
+  }
+
+  const reopenCamera = async (): Promise<void> => {
+    if (cameraBusy) {
+      return
+    }
+    cameraBusy = true
+    try {
+      await device.openLocalCamera({ isFront: device.isFrontCamera.value } as OpenLocalCameraOptions)
+    } catch (e) {
+      console.error('[education] reopen camera failed', e)
+    } finally {
+      cameraBusy = false
+    }
+  }
+
+  return {
+    exitReason: exitReason,
+    joinSeq: joinSeq,
+    enterRoom: (roomID: string, openCamera: boolean, openMic: boolean): void => { enterRoom(roomID, openCamera, openMic) },
+    microphoneStatus: microphoneStatus,
+    microphonePublishing: microphonePublishing,
+    cameraStatus: cameraStatus,
+    currentRoom: currentRoom,
+    loginUserInfo: loginUserInfo,
+    localParticipant: localParticipant,
+    participantList: participantList,
+    participantWithScreen: participantWithScreen,
+    networkQualities: networkQualities,
+    speakingUsers: speakingUsers,
+    roomStartedAt: roomStartedAt,
+    toggleLocalMicrophone: (): void => { toggleLocalMicrophone() },
+    toggleLocalCamera: (): void => { toggleLocalCamera() },
+    reopenMicrophone: reopenMicrophone,
+    reopenCamera: reopenCamera,
+    leaveRoom: (): void => { registerPendingLeave(leaveRoom()) }
+  } as RoomSource
+}
+
+export function useRoomSource(): RoomSource {
+  if (instance != null) {
+    return instance!
+  }
+  let created: RoomSource | null = null
+  runInSingletonScope((): void => {
+    created = buildRoomSource()
+  })
+  instance = created
+  return created!
+}

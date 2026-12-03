@@ -1,0 +1,54 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { computed, ref, type ComputedRef, type Ref } from 'vue'
+import { computeEduLayout, readSafeLeftInset, readSafeRightInset, readSafeTopInset, readWindowBox, type EduLayout, type WindowBox } from '../utils/eduLayout.uts'
+import { resolveSafeSide, resolveSafeTop } from '../utils/statusBar.uts'
+
+const ANCHOR_GAP: number = 8
+
+export type WindowMetrics = {
+  box: Ref<WindowBox>
+  layout: ComputedRef<EduLayout>
+  landscape: ComputedRef<boolean>
+  anchorTop: ComputedRef<number>
+  anchorLeft: ComputedRef<number>
+  refresh: (width: number, height: number) => void
+}
+
+let instance: WindowMetrics | null = null
+
+function buildWindowMetrics(): WindowMetrics {
+  const box: Ref<WindowBox> = ref<WindowBox>(readWindowBox())
+  const layout: ComputedRef<EduLayout> = computed((): EduLayout => computeEduLayout(box.value))
+  return {
+    box: box,
+    layout: layout,
+    landscape: computed((): boolean => box.value.width > box.value.height),
+    anchorTop: computed((): number => layout.value.topbarHeight + ANCHOR_GAP),
+    anchorLeft: computed((): number => ANCHOR_GAP + box.value.safeLeft),
+    refresh: (width: number, height: number): void => {
+      const next: WindowBox = readWindowBox()
+      const nextWidth: number = width > 0 ? width : next.width
+      const nextHeight: number = height > 0 ? height : next.height
+      box.value = {
+        width: nextWidth,
+        height: nextHeight,
+        safeTop: resolveSafeTop(readSafeTopInset(), nextWidth, nextHeight),
+        safeBottom: next.safeBottom,
+        safeLeft: resolveSafeSide(readSafeLeftInset(), nextWidth, nextHeight),
+        safeRight: resolveSafeSide(readSafeRightInset(), nextWidth, nextHeight)
+      } as WindowBox
+    }
+  } as WindowMetrics
+}
+
+export function useWindowMetrics(): WindowMetrics {
+  if (instance != null) {
+    return instance!
+  }
+  let created: WindowMetrics | null = null
+  runInSingletonScope((): void => {
+    created = buildWindowMetrics()
+  })
+  instance = created
+  return created!
+}

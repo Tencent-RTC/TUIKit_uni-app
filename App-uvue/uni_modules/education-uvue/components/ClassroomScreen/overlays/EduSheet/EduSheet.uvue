@@ -1,0 +1,211 @@
+<template>
+  <view v-if="open" class="sheet-layer">
+    <view class="sheet-mask" :class="cardMode ? 'sheet-mask-clear' : ''" :style="{ opacity: maskOpacity }" @click="dismiss" @touchstart="onMaskTouch"></view>
+    <view class="sheet-panel" :class="panelClass" :style="panelStyle">
+      <view
+        v-if="!cardMode"
+        class="sheet-chrome"
+        @touchstart="onDragStart"
+        @touchmove="onDragMove"
+        @touchend="onDragEnd"
+        @touchcancel="onDragEnd"
+      >
+        <view class="sheet-handle-row">
+          <view class="sheet-handle" :class="'sheet-handle-' + theme"></view>
+        </view>
+        <view class="sheet-head sheet-head-bottom">
+          <text class="sheet-title sheet-title-bottom" :class="'sheet-title-' + theme">{{ title }}</text>
+        </view>
+      </view>
+      <view v-else-if="cardTitle" class="sheet-head sheet-head-card">
+        <text class="sheet-title sheet-title-card" :class="'sheet-title-' + theme">{{ title }}</text>
+        <view v-if="cardClose" class="sheet-close" @click="dismiss">
+          <image class="sheet-close-icon" :src="closeIcon" mode="aspectFit"></image>
+        </view>
+      </view>
+      <slot></slot>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { getThemedIcon } from '../../../../utils/iconSrc.uts'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+
+type Props = {
+  open: boolean
+  title: string
+  cardWidth?: number
+  cardTitle?: boolean
+  cardClose?: boolean
+  cardBorder?: boolean
+  cardRadius?: number
+  anchorLeft?: number
+  anchorTop?: number
+}
+
+type Emits = {
+  close: void
+}
+
+const DISMISS_DISTANCE: number = 80
+const DISMISS_VELOCITY: number = 0.5
+const DISMISS_ANIMATION_MS: number = 220
+const ENTER_DELAY_MS: number = 16
+
+const theme = useEduSettings().theme
+const props = withDefaults(defineProps<Props>(), {
+  cardWidth: 330,
+  cardTitle: false,
+  cardClose: false,
+  cardBorder: false,
+  cardRadius: 14,
+  anchorLeft: -1,
+  anchorTop: -1
+})
+const metrics = useWindowMetrics()
+const emit = defineEmits<Emits>()
+
+const entered = ref<boolean>(false)
+const dragging = ref<boolean>(false)
+const closing = ref<boolean>(false)
+const dragOffset = ref<number>(0)
+const startY = ref<number>(0)
+const lastY = ref<number>(0)
+const lastTime = ref<number>(0)
+const velocity = ref<number>(0)
+
+const closeIcon = computed((): string => getThemedIcon(theme.value, 'close'))
+const cardMode = computed((): boolean => metrics.landscape.value)
+const hiddenOffset = computed((): number => metrics.box.value.height)
+
+const panelClass = computed((): string => {
+  let cls: string = (cardMode.value ? 'sheet-card' : 'sheet-bottom') + ' sheet-panel-' + theme.value
+  if (cardMode.value && props.cardBorder) {
+    cls = cls + ' sheet-card-border sheet-edge-' + theme.value
+  }
+  if (!cardMode.value) {
+    cls = cls + (dragging.value ? ' sheet-dragging' : ' sheet-settle')
+  }
+  return cls
+})
+
+const sheetOffset = computed((): number => {
+  if (cardMode.value) {
+    return 0
+  }
+  if (!entered.value) {
+    return hiddenOffset.value
+  }
+  return dragOffset.value
+})
+
+const maskOpacity = computed((): number => {
+  if (cardMode.value) {
+    return 1
+  }
+  if (!entered.value) {
+    return 0
+  }
+  return Math.max(0, 1 - dragOffset.value / hiddenOffset.value)
+})
+
+const panelStyle = computed((): UTSJSONObject => {
+  if (cardMode.value) {
+    const left: number = props.anchorLeft >= 0 ? props.anchorLeft : metrics.anchorLeft.value
+    const top: number = props.anchorTop >= 0 ? props.anchorTop : metrics.anchorTop.value
+    return {
+      top: top + 'px',
+      left: left + 'px',
+      width: props.cardWidth + 'px',
+      borderRadius: props.cardRadius + 'px'
+    } as UTSJSONObject
+  }
+  return {
+    paddingBottom: metrics.box.value.safeBottom + 'px',
+    transform: 'translateY(' + sheetOffset.value + 'px)'
+  } as UTSJSONObject
+})
+
+watch((): boolean => props.open, (open: boolean): void => {
+  entered.value = false
+  dragging.value = false
+  closing.value = false
+  dragOffset.value = 0
+  if (open) {
+    setTimeout((): void => {
+      entered.value = true
+    }, ENTER_DELAY_MS)
+  }
+}, { immediate: true })
+
+const slideOut = (): void => {
+  if (closing.value) {
+    return
+  }
+  closing.value = true
+  dragOffset.value = hiddenOffset.value
+  setTimeout((): void => {
+    if (closing.value && props.open) {
+      emit('close')
+    }
+  }, DISMISS_ANIMATION_MS)
+}
+
+const dismiss = (): void => {
+  if (cardMode.value) {
+    emit('close')
+    return
+  }
+  slideOut()
+}
+
+const onMaskTouch = (): void => {
+  if (cardMode.value) {
+    emit('close')
+  }
+}
+
+const onDragStart = (event: TouchEvent): void => {
+  if (closing.value) {
+    return
+  }
+  const point: Touch = event.touches[0]
+  dragging.value = true
+  startY.value = point.clientY
+  lastY.value = point.clientY
+  lastTime.value = Date.now()
+  velocity.value = 0
+}
+
+const onDragMove = (event: TouchEvent): void => {
+  if (!dragging.value) {
+    return
+  }
+  const point: Touch = event.touches[0]
+  const now: number = Date.now()
+  const elapsed: number = Math.max(1, now - lastTime.value)
+  velocity.value = (point.clientY - lastY.value) / elapsed
+  lastY.value = point.clientY
+  lastTime.value = now
+  dragOffset.value = Math.max(0, point.clientY - startY.value)
+}
+
+const onDragEnd = (): void => {
+  if (!dragging.value) {
+    return
+  }
+  dragging.value = false
+  if (dragOffset.value > DISMISS_DISTANCE || velocity.value > DISMISS_VELOCITY) {
+    slideOut()
+    return
+  }
+  dragOffset.value = 0
+}
+</script>
+
+<style lang="scss">
+@import './EduSheet.scss';
+</style>

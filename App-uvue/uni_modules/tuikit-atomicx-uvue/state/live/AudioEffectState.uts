@@ -1,0 +1,114 @@
+/**
+ * @module AudioEffectState
+ * 音效设置管理（由 tuikit-atomicx-uvue/state/live/AudioEffectState.ts 迁移为 UTS）。
+ * 全局 Module（非 live 作用域），经 EngineBridge invoke / subscribe 交互。
+ */
+import { ref, type Ref } from 'vue'
+import { VolumeOptions } from '../../types/device'
+import { invokeAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { SetAudioChangerTypeOptions, SetAudioReverbTypeOptions, SetVoiceEarMonitorEnableOptions } from '../../types/live/audioEffect'
+
+const GLOBAL_SCOPE_ID = ''
+
+const API_SET_AUDIO_CHANGER_TYPE = 'AudioEffectModule.setAudioChangerType'
+const API_SET_AUDIO_REVERB_TYPE = 'AudioEffectModule.setAudioReverbType'
+const API_SET_VOICE_EAR_MONITOR_ENABLE = 'AudioEffectModule.setVoiceEarMonitorEnable'
+const API_SET_VOICE_EAR_MONITOR_VOLUME = 'AudioEffectModule.setVoiceEarMonitorVolume'
+const API_RESET = 'AudioEffectModule.reset'
+const CH_AUDIO_EFFECT_STATE = 'AudioEffectModule.stateChanged'
+
+/** 耳返开关状态 */
+const isEarMonitorOpened: Ref<boolean> = ref<boolean>(false)
+/** 耳返音量大小 */
+const earMonitorVolume: Ref<number> = ref<number>(100)
+/** 变声状态（对应 AudioChangerType 数值） */
+const audioChangerType: Ref<number> = ref<number>(0)
+/** 混响状态（对应 AudioReverbType 数值） */
+const audioReverbType: Ref<number> = ref<number>(0)
+
+function setAudioChangerType(params: SetAudioChangerTypeOptions): void {
+  invokeAtomicApi(API_SET_AUDIO_CHANGER_TYPE, JSON.stringify({ type: params.changerType }), GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+function setAudioReverbType(params: SetAudioReverbTypeOptions): void {
+  invokeAtomicApi(API_SET_AUDIO_REVERB_TYPE, JSON.stringify({ type: params.reverbType }), GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+function setVoiceEarMonitorEnable(params: SetVoiceEarMonitorEnableOptions): void {
+  invokeAtomicApi(API_SET_VOICE_EAR_MONITOR_ENABLE, JSON.stringify({ enable: params.enable }), GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+function setVoiceEarMonitorVolume(params: VolumeOptions): void {
+  invokeAtomicApi(API_SET_VOICE_EAR_MONITOR_VOLUME, JSON.stringify({ volume: params.volume }), GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+function reset(): void {
+  invokeAtomicApi(API_RESET, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+let stateSubscriptionID = ''
+
+function applyAudioEffectState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'isEarMonitorOpened') {
+    isEarMonitorOpened.value = payload.getBoolean('isEarMonitorOpened') ?? false
+  } else if (property == 'earMonitorVolume') {
+    earMonitorVolume.value = payload.getNumber('earMonitorVolume') ?? 100
+  } else if (property == 'audioChangerType') {
+    audioChangerType.value = payload.getNumber('audioChangerType') ?? 0
+  } else if (property == 'audioReverbType') {
+    audioReverbType.value = payload.getNumber('audioReverbType') ?? 0
+  }
+}
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_AUDIO_EFFECT_STATE, (_id: string, jsonData: string) => {
+    let payload: UTSJSONObject | null = null
+    try {
+      payload = JSON.parse<UTSJSONObject>(jsonData)
+    } catch (e) {
+      payload = null
+    }
+    if (payload == null) return
+    applyAudioEffectState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+export type AudioEffectStateExports = {
+  audioChangerType: Ref<number>
+  audioReverbType: Ref<number>
+  isEarMonitorOpened: Ref<boolean>
+  earMonitorVolume: Ref<number>
+  setAudioChangerType: (params: SetAudioChangerTypeOptions) => void
+  setAudioReverbType: (params: SetAudioReverbTypeOptions) => void
+  setVoiceEarMonitorEnable: (params: SetVoiceEarMonitorEnableOptions) => void
+  setVoiceEarMonitorVolume: (params: VolumeOptions) => void
+  reset: () => void
+  unbindEvent: () => void
+}
+
+export function useAudioEffectState(): AudioEffectStateExports {
+  bindEvent()
+  return {
+    audioChangerType: audioChangerType,
+    audioReverbType: audioReverbType,
+    isEarMonitorOpened: isEarMonitorOpened,
+    earMonitorVolume: earMonitorVolume,
+    setAudioChangerType: (params: SetAudioChangerTypeOptions): void => { setAudioChangerType(params); },
+    setAudioReverbType: (params: SetAudioReverbTypeOptions): void => { setAudioReverbType(params); },
+    setVoiceEarMonitorEnable: (params: SetVoiceEarMonitorEnableOptions): void => { setVoiceEarMonitorEnable(params); },
+    setVoiceEarMonitorVolume: (params: VolumeOptions): void => { setVoiceEarMonitorVolume(params); },
+    reset: (): void => { reset(); },
+    unbindEvent: (): void => { unbindEvent(); },
+  } as AudioEffectStateExports
+}
+
+export default useAudioEffectState

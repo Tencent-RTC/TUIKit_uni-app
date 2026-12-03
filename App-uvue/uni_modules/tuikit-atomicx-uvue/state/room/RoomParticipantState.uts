@@ -1,0 +1,533 @@
+/**
+ * @module RoomParticipantState
+ * 房间成员状态管理（由 tuikit-atomic-x/state/room/RoomParticipantState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core RoomParticipantStore，经 EngineBridge invoke / query / subscribe 交互。
+ *
+ * 关键行为（真机已验证过的坑，改动前先读）：
+ * participantList 收到 FULL 增量时不能直接用 payload 里的列表，必须重新
+ * query `RoomModule.queryParticipantList` 拉全量。原因：store 是第一次 create 时才订阅通道的，
+ * 教育页面挂载时进房的全量成员通知已经发完，之后只剩增量（modifyType=ADD/REPLACE），
+ * 在空列表上做增量永远得到空列表。
+ */
+import { ref, type Ref } from 'vue'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { ensureMediaPermission } from '../../utils/permission.uts'
+import {
+  parseJsonObject,
+  readNestedArray,
+  readNestedObject,
+  readBoolean,
+  readNumber,
+  readNumberMap,
+  readString,
+  readStringMap,
+  forEachJsonEntry
+} from '../../utils/roomParsers'
+import { getCurrentRoomID } from './RoomState'
+import { DeviceStatus, DeviceType, NetworkInfo, NetworkQuality } from '../../types/device'
+import { RoomUser } from '../../types/room/room'
+import {
+  DeviceRequestInfo,
+  GetParticipantListOptions,
+  OpenDeviceInvitationReplyOptions,
+  ParticipantListResult,
+  ParticipantRole,
+  RoomParticipant,
+  RoomParticipantEvent,
+  RoomParticipantEventPayload,
+  RoomParticipantStatus,
+  UpdateParticipantMetaDataOptions,
+  roomParticipantEventName
+} from '../../types/room/roomParticipant'
+
+const API_GET_PARTICIPANT_LIST: string = 'RoomModule.getParticipantList'
+const API_QUERY_PARTICIPANT_LIST: string = 'RoomModule.queryParticipantList'
+const API_UPDATE_PARTICIPANT_META_DATA: string = 'RoomModule.updateParticipantMetaData'
+const API_MUTE_MICROPHONE: string = 'RoomModule.muteMicrophone'
+const API_UNMUTE_MICROPHONE: string = 'RoomModule.unmuteMicrophone'
+const API_ACCEPT_OPEN_DEVICE_INVITATION: string = 'RoomModule.acceptOpenDeviceInvitation'
+const API_DECLINE_OPEN_DEVICE_INVITATION: string = 'RoomModule.declineOpenDeviceInvitation'
+
+const CH_PARTICIPANT_STATE: string = 'RoomParticipantStore.stateChanged'
+const CH_PARTICIPANT_EVENT: string = 'RoomParticipantStore.event'
+
+const LIST_MODIFY_FULL: number = 1
+const LIST_MODIFY_REMOVE: number = 3
+
+// ==================== 响应式状态 ====================
+
+const participantList: Ref<RoomParticipant[]> = ref<RoomParticipant[]>([] as RoomParticipant[])
+const localParticipant: Ref<RoomParticipant | null> = ref<RoomParticipant | null>(null)
+const participantWithScreen: Ref<RoomParticipant | null> = ref<RoomParticipant | null>(null)
+const participantListCursor: Ref<string> = ref<string>('')
+const networkQualities: Ref<Map<string, NetworkInfo>> = ref<Map<string, NetworkInfo>>(new Map<string, NetworkInfo>())
+const speakingUsers: Ref<Map<string, number>> = ref<Map<string, number>>(new Map<string, number>())
+
+// participantWithScreen 一旦由引擎直接下发，就不再由 participantList 派生
+let isScreenFromEngine: boolean = false
+
+// ==================== 解析 ====================
+
+function toDeviceStatus(value: number): DeviceStatus {
+  return value == 1 ? DeviceStatus.ON : DeviceStatus.OFF
+}
+
+function toDeviceType(value: number): DeviceType {
+  if (value == 2) return DeviceType.Camera
+  if (value == 3) return DeviceType.ScreenShare
+  return DeviceType.Microphone
+}
+
+/**
+ * DeviceType → 原生期望的数字。
+ * 入参必须显式转数字：UTS 枚举直接交给 JSON.stringify 在 Kotlin 侧不保证序列化成数值，
+ * 引擎侧解析不到 device，回调 code 非 0（表现为接受邀请后设备打不开）。
+ */
+function deviceTypeValue(device: DeviceType): number {
+  if (device == DeviceType.Camera) return 2
+  if (device == DeviceType.ScreenShare) return 3
+  return 1
+}
+
+function toParticipantRole(value: number): ParticipantRole {
+  if (value == 0) return ParticipantRole.Owner
+  if (value == 1) return ParticipantRole.Admin
+  return ParticipantRole.GeneralUser
+}
+
+function toRoomParticipantStatus(value: number): RoomParticipantStatus {
+  if (value == 1) return RoomParticipantStatus.Scheduled
+  if (value == 2) return RoomParticipantStatus.InCalling
+  if (value == 3) return RoomParticipantStatus.CallTimeout
+  if (value == 4) return RoomParticipantStatus.CallRejected
+  if (value == 5) return RoomParticipantStatus.InRoom
+  return RoomParticipantStatus.None
+}
+
+function toNetworkQuality(value: number): NetworkQuality {
+  if (value == 1) return NetworkQuality.Excellent
+  if (value == 2) return NetworkQuality.Good
+  if (value == 3) return NetworkQuality.Poor
+  if (value == 4) return NetworkQuality.Bad
+  if (value == 5) return NetworkQuality.VeryBad
+  if (value == 6) return NetworkQuality.Down
+  return NetworkQuality.Unknown
+}
+
+function parseParticipant(source: UTSJSONObject): RoomParticipant {
+  return {
+    userID: readString(source, 'userID'),
+    userName: readString(source, 'userName'),
+    avatarURL: readString(source, 'avatarURL'),
+    nameCard: readString(source, 'nameCard'),
+    role: toParticipantRole(readNumber(source, 'role')),
+    roomStatus: toRoomParticipantStatus(readNumber(source, 'roomStatus')),
+    microphoneStatus: toDeviceStatus(readNumber(source, 'microphoneStatus')),
+    cameraStatus: toDeviceStatus(readNumber(source, 'cameraStatus')),
+    screenShareStatus: toDeviceStatus(readNumber(source, 'screenShareStatus')),
+    isMessageDisabled: readBoolean(source, 'isMessageDisabled'),
+    metaData: readStringMap(source, 'metaData')
+  } as RoomParticipant
+}
+
+function parseParticipantArray(raw: UTSJSONObject[] | null): RoomParticipant[] {
+  const result: RoomParticipant[] = []
+  if (raw == null) {
+    return result
+  }
+  raw!.forEach((item: UTSJSONObject) => {
+    result.push(parseParticipant(item))
+  })
+  return result
+}
+
+function emptyRoomUser(): RoomUser {
+  return { userID: '', userName: '', avatarURL: '' } as RoomUser
+}
+
+function parseRoomUser(source: UTSJSONObject | null): RoomUser {
+  if (source == null) {
+    return emptyRoomUser()
+  }
+  return {
+    userID: readString(source!, 'userID'),
+    userName: readString(source!, 'userName'),
+    avatarURL: readString(source!, 'avatarURL')
+  } as RoomUser
+}
+
+function emptyDeviceRequest(): DeviceRequestInfo {
+  return {
+    device: DeviceType.Microphone,
+    senderUserID: '',
+    senderUserName: '',
+    senderNameCard: '',
+    senderAvatarURL: '',
+    timestamp: 0
+  } as DeviceRequestInfo
+}
+
+function parseDeviceRequest(source: UTSJSONObject | null): DeviceRequestInfo {
+  if (source == null) {
+    return emptyDeviceRequest()
+  }
+  return {
+    device: toDeviceType(readNumber(source!, 'device')),
+    senderUserID: readString(source!, 'senderUserID'),
+    senderUserName: readString(source!, 'senderUserName'),
+    senderNameCard: readString(source!, 'senderNameCard'),
+    senderAvatarURL: readString(source!, 'senderAvatarURL'),
+    timestamp: readNumber(source!, 'timestamp')
+  } as DeviceRequestInfo
+}
+
+function parseNetworkInfo(source: UTSJSONObject): NetworkInfo {
+  return {
+    userID: readString(source, 'userID'),
+    quality: toNetworkQuality(readNumber(source, 'quality')),
+    upLoss: readNumber(source, 'upLoss'),
+    downLoss: readNumber(source, 'downLoss'),
+    delay: readNumber(source, 'delay')
+  } as NetworkInfo
+}
+
+// ==================== 事件总线 ====================
+
+type RoomParticipantEventHandler = (payload: RoomParticipantEventPayload) => void
+
+const eventHandlerMap: Map<string, Array<RoomParticipantEventHandler>> = new Map<string, Array<RoomParticipantEventHandler>>()
+
+function subscribeEvent(event: RoomParticipantEvent, handler: RoomParticipantEventHandler): void {
+  const key = roomParticipantEventName(event)
+  const existing = eventHandlerMap.get(key)
+  if (existing == null) {
+    eventHandlerMap.set(key, [handler])
+    return
+  }
+  existing!.push(handler)
+}
+
+function unsubscribeEvent(event: RoomParticipantEvent): void {
+  eventHandlerMap.delete(roomParticipantEventName(event))
+}
+
+function buildEventPayload(source: UTSJSONObject): RoomParticipantEventPayload {
+  const participantRaw = readNestedObject(source, 'participant')
+  return {
+    reason: readNumber(source, 'reason'),
+    invitation: parseDeviceRequest(readNestedObject(source, 'invitation')),
+    request: parseDeviceRequest(readNestedObject(source, 'request')),
+    device: toDeviceType(readNumber(source, 'device')),
+    disable: readBoolean(source, 'disable'),
+    operator: parseRoomUser(readNestedObject(source, 'operator')),
+    participant: participantRaw != null ? parseParticipant(participantRaw!) : null
+  } as RoomParticipantEventPayload
+}
+
+function applyParticipantEvent(source: UTSJSONObject): void {
+  const type = readString(source, 'type')
+  if (type.length == 0) {
+    return
+  }
+  const handlers = eventHandlerMap.get(type)
+  if (handlers == null) {
+    return
+  }
+  const payload = buildEventPayload(source)
+  handlers!.forEach((handler: RoomParticipantEventHandler) => {
+    try {
+      handler(payload)
+    } catch (e) {
+      console.error(`[RoomParticipantState] handler error (${type}):`, e)
+    }
+  })
+}
+
+// ==================== 原生状态同步 ====================
+
+function resetParticipantState(): void {
+  participantList.value = [] as RoomParticipant[]
+  localParticipant.value = null
+  participantWithScreen.value = null
+  participantListCursor.value = ''
+  networkQualities.value = new Map<string, NetworkInfo>()
+  speakingUsers.value = new Map<string, number>()
+  isScreenFromEngine = false
+}
+
+/** 全量兜底：直接向引擎查成员列表，不依赖 store 的创建时机。 */
+function queryFullParticipantList(roomID: string): RoomParticipant[] | null {
+  if (roomID.length == 0) {
+    return null
+  }
+  const text = queryAtomicApi(API_QUERY_PARTICIPANT_LIST, '{}', roomID)
+  const raw = parseJsonObject(text)
+  if (raw == null) {
+    return null
+  }
+  const list = readNestedArray(raw!, 'list')
+  if (list == null) {
+    return null
+  }
+  return parseParticipantArray(list)
+}
+
+/** 派生屏幕共享成员；引擎已直接下发时不再覆盖。 */
+function refreshScreenFromList(list: RoomParticipant[]): void {
+  if (isScreenFromEngine) {
+    return
+  }
+  const found = list.find((item: RoomParticipant): boolean => item.screenShareStatus == DeviceStatus.ON)
+  participantWithScreen.value = found ?? null
+}
+
+function applyParticipantState(payload: UTSJSONObject): void {
+  const property = readString(payload, 'property')
+  const modifyType = payload.getNumber('listModifyType')
+
+  if (property == 'reset') {
+    resetParticipantState()
+    return
+  }
+
+  if (property == 'localParticipant') {
+    const raw = readNestedObject(payload, 'localParticipant')
+    localParticipant.value = raw != null ? parseParticipant(raw!) : null
+    return
+  }
+
+  if (property == 'participantList') {
+    const type: number = modifyType != null ? modifyType! : LIST_MODIFY_FULL
+    // FULL 不能直接用 payload 里的列表（见文件头注释）。
+    // 基底为空时增量同样合不出结果：REPLACE 是在 current 上 map，空列表恒为空；
+    // 教育页挂载晚于进房的全量通知时，老师永远不会出现在列表里（本地成员走
+    // localParticipant 单独推送，所以只有自己能看到）。这两种情况都重查全量。
+    const needFull: boolean = type == LIST_MODIFY_FULL ||
+      (participantList.value.length == 0 && type != LIST_MODIFY_REMOVE)
+    if (needFull) {
+      const full = queryFullParticipantList(getCurrentRoomID())
+      if (full != null) {
+        participantList.value = full!
+        refreshScreenFromList(full!)
+        return
+      }
+    }
+    const incoming = parseParticipantArray(readNestedArray(payload, 'participantList'))
+    const next = mergeListByModifyType<RoomParticipant>(
+      participantList.value,
+      incoming,
+      needFull ? LIST_MODIFY_FULL : type,
+      (item: RoomParticipant): string => item.userID
+    )
+    participantList.value = next
+    refreshScreenFromList(next)
+    return
+  }
+
+  if (property == 'participantWithScreen') {
+    isScreenFromEngine = true
+    const raw = readNestedObject(payload, 'participantWithScreen')
+    participantWithScreen.value = raw != null ? parseParticipant(raw!) : null
+    return
+  }
+
+  if (property == 'participantListCursor') {
+    participantListCursor.value = readString(payload, 'participantListCursor')
+    return
+  }
+
+  if (property == 'speakingUsers') {
+    speakingUsers.value = readNumberMap(payload, 'speakingUsers')
+    return
+  }
+
+  if (property == 'networkQualities') {
+    const nested = readNestedObject(payload, 'networkQualities')
+    const result = new Map<string, NetworkInfo>()
+    if (nested != null) {
+      forEachJsonEntry(nested!, (key: string, _value: any | null): void => {
+        const infoRaw = readNestedObject(nested!, key)
+        if (infoRaw != null) {
+          result.set(key, parseNetworkInfo(infoRaw!))
+        }
+      })
+    }
+    networkQualities.value = result
+  }
+}
+
+let stateSubscriptionID: string = ''
+let eventSubscriptionID: string = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    return
+  }
+  stateSubscriptionID = subscribeAtomicEvent(CH_PARTICIPANT_STATE, (id: string, jsonData: string) => {
+    const payload = parseJsonObject(jsonData)
+    if (payload == null) return
+    try {
+      applyParticipantState(payload!)
+    } catch (e) {
+      console.error('[RoomParticipantState] stateChanged error:', e)
+    }
+  })
+  eventSubscriptionID = subscribeAtomicEvent(CH_PARTICIPANT_EVENT, (id: string, jsonData: string) => {
+    const payload = parseJsonObject(jsonData)
+    if (payload == null) return
+    try {
+      applyParticipantEvent(payload!)
+    } catch (e) {
+      console.error('[RoomParticipantState] event error:', e)
+    }
+  })
+}
+
+// ==================== 方法 ====================
+
+function getParticipantList(options: GetParticipantListOptions): Promise<ParticipantListResult> {
+  const roomID = getCurrentRoomID()
+  return new Promise<ParticipantListResult>((resolve, reject) => {
+    invokeAtomicApi(
+      API_GET_PARTICIPANT_LIST,
+      JSON.stringify({ roomID: roomID, cursor: options.cursor }) ?? '{}',
+      roomID,
+      (code: number, message: string, data: string) => {
+        if (code != 0) {
+          reject(new Error(`[RoomParticipantState] getParticipantList failed: code=${code}, message=${message}`))
+          return
+        }
+        const raw = parseJsonObject(data)
+        const list: RoomParticipant[] = raw != null ? parseParticipantArray(readNestedArray(raw!, 'list')) : ([] as RoomParticipant[])
+        const cursor: string = raw != null ? readString(raw!, 'cursor') : ''
+        participantListCursor.value = cursor
+        resolve({ participantList: list, cursor: cursor } as ParticipantListResult)
+      }
+    )
+  })
+}
+
+function updateParticipantMetaData(options: UpdateParticipantMetaDataOptions): Promise<void> {
+  const roomID = getCurrentRoomID()
+  // native 期望 metaData 为普通对象，UTS 原生 Map 需先转成 UTSJSONObject
+  const metaObject: UTSJSONObject = {} as UTSJSONObject
+  options.metaData.forEach((value: string, key: string) => {
+    metaObject[key] = value
+  })
+  return new Promise<void>((resolve, reject) => {
+    invokeAtomicApi(
+      API_UPDATE_PARTICIPANT_META_DATA,
+      JSON.stringify({ roomID: roomID, userID: options.userID, metaData: metaObject }) ?? '{}',
+      roomID,
+      (code: number, message: string, _data: string) => {
+        if (code == 0) {
+          resolve()
+        } else {
+          reject(new Error(`[RoomParticipantState] updateParticipantMetaData failed: code=${code}, message=${message}`))
+        }
+      }
+    )
+  })
+}
+
+/**
+ * RoomModule 的写接口除了 invoke 的 id 之外，params 里也必须带 roomID，
+ * 否则引擎侧定位不到房间，回调 code 非 0（表现为麦克风点击无反应）。
+ */
+function invokeVoid(api: string, params: UTSJSONObject, label: string): Promise<void> {
+  const roomID = getCurrentRoomID()
+  params['roomID'] = roomID
+  const paramsJson: string = JSON.stringify(params) ?? '{}'
+  return new Promise<void>((resolve, reject) => {
+    invokeAtomicApi(api, paramsJson, roomID, (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        resolve()
+      } else {
+        reject(new Error(`[RoomParticipantState] ${label} failed: code=${code}, message=${message}`))
+      }
+    })
+  })
+}
+
+function muteMicrophone(): Promise<void> {
+  const roomID = getCurrentRoomID()
+  const paramsJson: string = JSON.stringify({ roomID: roomID } as UTSJSONObject) ?? '{}'
+  invokeAtomicApi(API_MUTE_MICROPHONE, paramsJson, roomID, (_code: number, _message: string, _data: string) => {})
+  return Promise.resolve()
+}
+
+function unmuteMicrophone(): Promise<void> {
+  return invokeVoid(API_UNMUTE_MICROPHONE, {} as UTSJSONObject, 'unmuteMicrophone')
+}
+
+function acceptOpenDeviceInvitation(options: OpenDeviceInvitationReplyOptions): Promise<void> {
+  const params = { userID: options.userID, device: deviceTypeValue(options.device) } as UTSJSONObject
+  if (options.device == DeviceType.ScreenShare) {
+    return invokeVoid(API_ACCEPT_OPEN_DEVICE_INVITATION, params, 'acceptOpenDeviceInvitation')
+  }
+  const kind: string = options.device == DeviceType.Camera ? 'camera' : 'microphone'
+  return new Promise<void>((resolve, reject) => {
+    ensureMediaPermission(kind).then((result: number) => {
+      if (result != 1) {
+        const message: string = '[RoomParticipantState] acceptOpenDeviceInvitation denied: ' + kind
+        console.error(message)
+        reject(new Error(message))
+        return
+      }
+      invokeVoid(API_ACCEPT_OPEN_DEVICE_INVITATION, params, 'acceptOpenDeviceInvitation')
+        .then((): void => { resolve() })
+        .catch((e: any | null) => { reject(new Error(`${e}`)) })
+    }).catch((e: any | null) => {
+      const message: string = '[RoomParticipantState] ' + kind + ' permission failed: ' + `${e}`
+      console.error(message)
+      reject(new Error(message))
+    })
+  })
+}
+
+function declineOpenDeviceInvitation(options: OpenDeviceInvitationReplyOptions): Promise<void> {
+  const params = { userID: options.userID, device: deviceTypeValue(options.device) } as UTSJSONObject
+  return invokeVoid(API_DECLINE_OPEN_DEVICE_INVITATION, params, 'declineOpenDeviceInvitation')
+}
+
+// ==================== Hook ====================
+
+export type RoomParticipantStateExports = {
+  participantList: Ref<RoomParticipant[]>
+  localParticipant: Ref<RoomParticipant | null>
+  participantWithScreen: Ref<RoomParticipant | null>
+  participantListCursor: Ref<string>
+  networkQualities: Ref<Map<string, NetworkInfo>>
+  speakingUsers: Ref<Map<string, number>>
+  subscribeEvent: (event: RoomParticipantEvent, handler: RoomParticipantEventHandler) => void
+  unsubscribeEvent: (event: RoomParticipantEvent) => void
+  getParticipantList: (options: GetParticipantListOptions) => Promise<ParticipantListResult>
+  updateParticipantMetaData: (options: UpdateParticipantMetaDataOptions) => Promise<void>
+  muteMicrophone: () => Promise<void>
+  unmuteMicrophone: () => Promise<void>
+  acceptOpenDeviceInvitation: (options: OpenDeviceInvitationReplyOptions) => Promise<void>
+  declineOpenDeviceInvitation: (options: OpenDeviceInvitationReplyOptions) => Promise<void>
+}
+
+export function useRoomParticipantState(): RoomParticipantStateExports {
+  bindEvent()
+  return {
+    participantList: participantList,
+    localParticipant: localParticipant,
+    participantWithScreen: participantWithScreen,
+    participantListCursor: participantListCursor,
+    networkQualities: networkQualities,
+    speakingUsers: speakingUsers,
+    subscribeEvent: (event: RoomParticipantEvent, handler: RoomParticipantEventHandler): void => { subscribeEvent(event, handler); },
+    unsubscribeEvent: (event: RoomParticipantEvent): void => { unsubscribeEvent(event); },
+    getParticipantList: (options: GetParticipantListOptions): Promise<ParticipantListResult> => { return getParticipantList(options); },
+    updateParticipantMetaData: (options: UpdateParticipantMetaDataOptions): Promise<void> => { return updateParticipantMetaData(options); },
+    muteMicrophone: (): Promise<void> => { return muteMicrophone(); },
+    unmuteMicrophone: (): Promise<void> => { return unmuteMicrophone(); },
+    acceptOpenDeviceInvitation: (options: OpenDeviceInvitationReplyOptions): Promise<void> => { return acceptOpenDeviceInvitation(options); },
+    declineOpenDeviceInvitation: (options: OpenDeviceInvitationReplyOptions): Promise<void> => { return declineOpenDeviceInvitation(options); }
+  } as RoomParticipantStateExports
+}
+
+export default useRoomParticipantState
