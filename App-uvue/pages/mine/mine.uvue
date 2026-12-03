@@ -1,0 +1,392 @@
+<template>
+  <view class="profile-page">
+    <image class="profile-bg" src="/static/images/mine/mine-bg.png" mode="widthFix" />
+
+    <view class="navbar" :style="navbarStyle">
+      <view class="navbar-content">
+        <image class="navbar-back" src="/static/images/mine/back.png" mode="aspectFit" @tap="handleBack" />
+        <text class="navbar-title">个人中心</text>
+        <view class="navbar-placeholder"></view>
+      </view>
+    </view>
+
+    <view class="profile-info">
+      <image class="profile-avatar" :src="avatarURL" mode="aspectFill" />
+      <text class="profile-nickname">{{ nickname }}</text>
+      <text class="profile-userid">ID:{{ userID }}</text>
+    </view>
+
+    <view class="settings-list">
+      <view
+        v-for="item in settings"
+        :key="item.id"
+        class="settings-item"
+        @tap="handleTapItem(item)"
+      >
+        <image class="settings-icon" :src="item.icon" mode="aspectFit" />
+        <text class="settings-label">{{ item.label }}</text>
+        <image class="settings-arrow" src="/static/images/mine/right-arrow.png" mode="aspectFit" />
+      </view>
+    </view>
+
+    <view class="logout-container">
+      <view class="logout-btn" @tap="handleLogout">
+        <text class="logout-btn-text">{{ isLoggingOut ? '退出中...' : '退出登录' }}</text>
+      </view>
+    </view>
+
+    <view v-if="showLogDialog" class="log-dialog-mask" @tap="closeLogDialog">
+      <view class="log-dialog" @tap.stop="noop">
+        <view class="log-dialog-header">
+          <text class="log-dialog-title">日志文件列表</text>
+          <text class="log-dialog-close" @tap="closeLogDialog">✕</text>
+        </view>
+        <view v-if="logList.length == 0" class="log-empty">
+          <text class="log-empty-text">暂无日志文件</text>
+        </view>
+        <scroll-view v-else scroll-y="true" class="log-list-scroll">
+          <view
+            v-for="(item, index) in logList"
+            :key="index"
+            class="log-item"
+            @tap="handleShareLogFile(index)"
+          >
+            <text class="log-item-name">{{ item.fileName }}</text>
+            <text class="log-item-share">分享</text>
+          </view>
+        </scroll-view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed } from 'vue'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { fetchLogFileList, shareLog } from '@/uni_modules/tuikit-atomicx-uvue'
+import { MINE_SETTINGS, MineSettingItem } from './mine-config'
+
+type LogFileItem = {
+  fileName: string
+}
+
+const DEFAULT_AVATAR: string = 'https://web.sdk.qcloud.com/component/TUIKit/assets/avatar_21.png'
+
+const loginState = useLoginState()
+const loginUserInfo = loginState.loginUserInfo
+const logout = loginState.logout
+
+const isLoggingOut = ref<boolean>(false)
+const showLogDialog = ref<boolean>(false)
+const logList = ref<LogFileItem[]>([])
+
+const settings: MineSettingItem[] = MINE_SETTINGS
+
+const avatarURL = computed<string>((): string => {
+  const info = loginUserInfo.value
+  if (info == null) return DEFAULT_AVATAR
+  const url: string = info!.avatarURL ?? ''
+  return url.length > 0 ? url : DEFAULT_AVATAR
+})
+
+const nickname = computed<string>((): string => {
+  const info = loginUserInfo.value
+  if (info == null) return '未设置昵称'
+  const name: string = info!.nickname ?? ''
+  return name.length > 0 ? name : '未设置昵称'
+})
+
+const userID = computed<string>((): string => {
+  const info = loginUserInfo.value
+  if (info == null) return '-'
+  const id: string = info!.userID ?? ''
+  return id.length > 0 ? id : '-'
+})
+
+let statusBarHeight: number = 0
+try {
+  statusBarHeight = uni.getSystemInfoSync().statusBarHeight
+} catch (e) {}
+const navbarStyle: string = 'padding-top: ' + statusBarHeight.toString() + 'px;'
+
+const noop = (): void => {}
+
+const handleBack = (): void => {
+  uni.navigateBack({})
+}
+
+const handleExportLog = (): void => {
+  try {
+    const jsonStr: string = fetchLogFileList()
+    const parsed = JSON.parse<LogFileItem[]>(jsonStr)
+    logList.value = parsed ?? ([] as LogFileItem[])
+  } catch (e) {
+    console.error('解析日志列表失败:', e)
+    logList.value = [] as LogFileItem[]
+  }
+  showLogDialog.value = true
+  if (logList.value.length == 0) {
+    uni.showToast({ title: '暂无日志文件', icon: 'none' })
+  }
+}
+
+const handleTapItem = (item: MineSettingItem): void => {
+  if (item.action == 'exportLog') {
+    handleExportLog()
+    return
+  }
+  uni.showToast({ title: '功能开发中', icon: 'none' })
+}
+
+const handleShareLogFile = (index: number): void => {
+  shareLog(index)
+}
+
+const closeLogDialog = (): void => {
+  showLogDialog.value = false
+}
+
+const handleLogout = (): void => {
+  if (isLoggingOut.value) return
+  isLoggingOut.value = true
+  logout({
+    success: (): void => {
+      // 不复位 isLoggingOut：按钮文案保持 "退出中..." 直到 reLaunch 销毁本页，
+      // 避免 "退出中..." → "退出登录" → login 页按钮 "登录中..."/"登录" 多次闪烁
+      uni.reLaunch({ url: '/pages/login/login' })
+    },
+    fail: (_code: number, msg: string): void => {
+      isLoggingOut.value = false
+      uni.showToast({ title: msg.length > 0 ? msg : '退出失败', icon: 'none' })
+    },
+  })
+}
+</script>
+
+<style>
+.profile-page {
+  flex: 1;
+  flex-direction: column;
+  position: relative;
+  background-color: #EBEDF5;
+}
+
+.profile-bg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 750rpx;
+}
+
+.navbar {
+  background-color: transparent;
+}
+
+.navbar-content {
+  height: 88rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 36rpx;
+  padding-right: 36rpx;
+}
+
+.navbar-back {
+  width: 36rpx;
+  height: 36rpx;
+}
+
+.navbar-title {
+  font-size: 36rpx;
+  font-weight: 500;
+  color: #000000;
+  line-height: 44rpx;
+}
+
+.navbar-placeholder {
+  width: 36rpx;
+  height: 36rpx;
+}
+
+.profile-info {
+  flex-direction: column;
+  align-items: center;
+  padding-top: 96rpx;
+}
+
+.profile-avatar {
+  width: 144rpx;
+  height: 144rpx;
+  border-radius: 72rpx;
+  margin-bottom: 24rpx;
+  background-color: #D8D8D8;
+}
+
+.profile-nickname {
+  font-size: 36rpx;
+  line-height: 52rpx;
+  font-weight: 500;
+  color: #000000;
+  margin-bottom: 12rpx;
+}
+
+.profile-userid {
+  font-size: 24rpx;
+  line-height: 36rpx;
+  color: #626E84;
+}
+
+.settings-list {
+  margin-top: 40rpx;
+  margin-left: 40rpx;
+  margin-right: 40rpx;
+  background-color: #FFFFFF;
+  border-radius: 16rpx;
+  padding-top: 8rpx;
+  padding-bottom: 8rpx;
+}
+
+.settings-item {
+  flex-direction: row;
+  align-items: center;
+  margin-top: 16rpx;
+  margin-bottom: 16rpx;
+  padding-top: 28rpx;
+  padding-bottom: 28rpx;
+  padding-left: 40rpx;
+  padding-right: 40rpx;
+}
+
+.settings-icon {
+  width: 48rpx;
+  height: 48rpx;
+}
+
+.settings-label {
+  flex: 1;
+  font-size: 28rpx;
+  line-height: 40rpx;
+  font-weight: 500;
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+  color: #000000;
+}
+
+.settings-arrow {
+  width: 32rpx;
+  height: 32rpx;
+}
+
+.logout-container {
+  margin-top: 40rpx;
+  padding-left: 40rpx;
+  padding-right: 40rpx;
+}
+
+.logout-btn {
+  width: 100%;
+  padding-top: 28rpx;
+  padding-bottom: 28rpx;
+  background-color: #FFFFFF;
+  border-radius: 16rpx;
+  align-items: center;
+  justify-content: center;
+}
+
+.logout-btn-text {
+  font-size: 32rpx;
+  font-weight: 500;
+  color: #F33A50;
+  line-height: 48rpx;
+}
+
+.log-dialog-mask {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(0, 0, 0, 0.5);
+  align-items: center;
+  justify-content: center;
+  z-index: 999;
+}
+
+.log-dialog {
+  width: 620rpx;
+  max-height: 800rpx;
+  background-color: #FFFFFF;
+  border-radius: 24rpx;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.log-dialog-header {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 32rpx;
+  padding-bottom: 32rpx;
+  padding-left: 36rpx;
+  padding-right: 36rpx;
+  border-bottom-width: 1rpx;
+  border-bottom-style: solid;
+  border-bottom-color: #F0F0F0;
+}
+
+.log-dialog-title {
+  font-size: 32rpx;
+  font-weight: 600;
+  color: #000000;
+}
+
+.log-dialog-close {
+  font-size: 36rpx;
+  color: #999999;
+  padding-left: 8rpx;
+  padding-right: 8rpx;
+}
+
+.log-empty {
+  padding-top: 80rpx;
+  padding-bottom: 80rpx;
+  align-items: center;
+  justify-content: center;
+}
+
+.log-empty-text {
+  font-size: 28rpx;
+  color: #999999;
+}
+
+.log-list-scroll {
+  max-height: 680rpx;
+}
+
+.log-item {
+  flex-direction: row;
+  align-items: center;
+  padding-top: 28rpx;
+  padding-bottom: 28rpx;
+  padding-left: 36rpx;
+  padding-right: 36rpx;
+  border-bottom-width: 1rpx;
+  border-bottom-style: solid;
+  border-bottom-color: #F5F5F5;
+}
+
+.log-item-name {
+  flex: 1;
+  font-size: 26rpx;
+  color: #333333;
+  lines: 1;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.log-item-share {
+  font-size: 26rpx;
+  color: #147AFF;
+  padding-left: 16rpx;
+}
+</style>

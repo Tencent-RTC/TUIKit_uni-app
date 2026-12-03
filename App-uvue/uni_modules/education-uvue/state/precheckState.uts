@@ -1,0 +1,327 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { computed, ref, watch, type ComputedRef, type Ref } from 'vue'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { AudioOutput, DeviceStatus, SetAudioRouteOptions, StartCameraTestOptions, SwitchCameraOptions, UpdateVideoQualityOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { VideoQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { formatClock } from '../utils/clock.uts'
+import { waitLeaveDone } from './leaveGuard.uts'
+import { useEduSettings } from './eduSettings.uts'
+import { useWindowMetrics } from './windowMetrics.uts'
+import { EDU_PRECHECK_VIEW_ID } from './types.uts'
+
+const LEVEL_BAR_COUNT: number = 28
+const LEVEL_PEAK: number = 40
+const CAMERA_START_DELAY_MS: number = 350
+const CAMERA_RETRY_DELAY_MS: number = 100
+const CAMERA_MAX_RETRIES: number = 10
+const CAMERA_BUSY_ERROR_CODE: number = -1
+const VIDEO_ORIENTATION_LANDSCAPE: number = 0
+const VIDEO_ORIENTATION_PORTRAIT: number = 1
+const MIC_OPEN_RETRY_MAX: number = 6
+const MIC_OPEN_RETRY_DELAY_MS: number = 300
+const CLOCK_TICK_MS: number = 1000
+const SPEAKER_TEST_SRC: string = '/uni_modules/education-uvue/static/audio/speaker-test.mp3'
+
+export type PrecheckResult = {
+  openCamera: boolean
+  openMic: boolean
+}
+
+export type PrecheckState = {
+  cameraOn: Ref<boolean>
+  micOn: Ref<boolean>
+  cameraLive: Ref<boolean>
+  testing: Ref<boolean>
+  isFront: ComputedRef<boolean>
+  earpiece: ComputedRef<boolean>
+  levelLit: ComputedRef<number>
+  levelCount: number
+  userName: ComputedRef<string>
+  userAvatar: ComputedRef<string>
+  countdownVisible: ComputedRef<boolean>
+  countdownOverdue: ComputedRef<boolean>
+  countdownTime: ComputedRef<string>
+  begin: () => void
+  end: () => PrecheckResult
+  setCamera: (on: boolean) => void
+  setMic: (on: boolean) => void
+  setFront: (front: boolean) => void
+  setEarpiece: (earpiece: boolean) => void
+  toggleTest: () => void
+}
+
+let instance: PrecheckState | null = null
+
+function buildPrecheckState(): PrecheckState {
+  const device = useDeviceState()
+  const login = useLoginState()
+  const settings = useEduSettings()
+  const metrics = useWindowMetrics()
+
+  const cameraOn: Ref<boolean> = ref<boolean>(true)
+  const micOn: Ref<boolean> = ref<boolean>(true)
+  const cameraLive: Ref<boolean> = ref<boolean>(false)
+  const testing: Ref<boolean> = ref<boolean>(false)
+  const nowMs: Ref<number> = ref<number>(Date.now())
+
+  let active: boolean = false
+  let retry: number = 0
+  let cameraTimer: number = 0
+  let clockTimer: number = 0
+  let micToken: number = 0
+  let beginToken: number = 0
+  let player: InnerAudioContext | null = null
+
+  const clearCameraTimer = (): void => {
+    if (cameraTimer != 0) {
+      clearTimeout(cameraTimer)
+      cameraTimer = 0
+    }
+  }
+
+  const clearClockTimer = (): void => {
+    if (clockTimer != 0) {
+      clearInterval(clockTimer)
+      clockTimer = 0
+    }
+  }
+
+  function startCameraPreview(): void {
+    if (!active || !cameraOn.value) {
+      return
+    }
+    device.startCameraTest({
+      cameraView: EDU_PRECHECK_VIEW_ID,
+      success: (): void => {
+        retry = 0
+        cameraLive.value = active && cameraOn.value
+      },
+      fail: (code: number, message: string): void => {
+        if (code == CAMERA_BUSY_ERROR_CODE && retry < CAMERA_MAX_RETRIES && active && cameraOn.value) {
+          retry = retry + 1
+          clearCameraTimer()
+          cameraTimer = setTimeout((): void => {
+            startCameraPreview()
+          }, CAMERA_RETRY_DELAY_MS)
+          return
+        }
+        console.error('[education] start precheck camera failed', code, message)
+      }
+    } as StartCameraTestOptions).catch((): void => {})
+  }
+
+  const applyVideoQuality = (): void => {
+    device.updateVideoQuality({
+      quality: VideoQualityValue.QUALITY_720P,
+      orientation: metrics.landscape.value ? VIDEO_ORIENTATION_LANDSCAPE : VIDEO_ORIENTATION_PORTRAIT
+    } as UpdateVideoQualityOptions)
+  }
+
+  const stopCamera = (): void => {
+    clearCameraTimer()
+    retry = 0
+    cameraLive.value = false
+    device.stopCameraTest()
+  }
+
+  const startMic = async (): Promise<void> => {
+    micToken = micToken + 1
+    const token: number = micToken
+    for (let attempt = 0; attempt <= MIC_OPEN_RETRY_MAX; attempt++) {
+      try {
+        await device.openLocalMicrophone(null)
+        return
+      } catch (e) {
+        const message: string = e instanceof Error ? e.message : ''
+        if (token != micToken || !active || !micOn.value) {
+          return
+        }
+        if (!message.includes('cancelled') || attempt == MIC_OPEN_RETRY_MAX) {
+          console.error('[education] open precheck microphone failed', e)
+          return
+        }
+        await new Promise<void>((resolve): void => {
+          setTimeout((): void => {
+            resolve()
+          }, MIC_OPEN_RETRY_DELAY_MS)
+        })
+        if (token != micToken || !active || !micOn.value) {
+          return
+        }
+      }
+    }
+  }
+
+  const stopMic = (): void => {
+    micToken = micToken + 1
+    device.closeLocalMicrophone()
+  }
+
+  const stopSpeakerTest = (): void => {
+    testing.value = false
+    if (player != null) {
+      player!.stop()
+    }
+  }
+
+  const playSpeakerTest = (): void => {
+    try {
+      if (player == null) {
+        const created: InnerAudioContext = uni.createInnerAudioContext()
+        created.src = SPEAKER_TEST_SRC
+        created.onEnded((): void => {
+          testing.value = false
+        })
+        created.onError((): void => {
+          testing.value = false
+        })
+        player = created
+      }
+      player!.stop()
+      player!.play()
+      testing.value = true
+    } catch (e) {
+      testing.value = false
+      console.error('[education] play speaker test failed', e)
+    }
+  }
+
+  const userName: ComputedRef<string> = computed((): string => {
+    const user = login.loginUserInfo.value
+    if (user == null) {
+      return ''
+    }
+    const nickname: string = user!.nickname ?? ''
+    return nickname.length > 0 ? nickname : (user!.userID ?? '')
+  })
+
+  const userAvatar: ComputedRef<string> = computed((): string => {
+    const user = login.loginUserInfo.value
+    return user == null ? '' : (user!.avatarURL ?? '')
+  })
+
+  const levelLit: ComputedRef<number> = computed((): number => {
+    if (!micOn.value || device.microphoneStatus.value != DeviceStatus.ON) {
+      return 0
+    }
+    const ratio: number = Math.min(Math.max(device.microphoneInputLevel.value, 0) / LEVEL_PEAK, 1)
+    return Math.round(ratio * LEVEL_BAR_COUNT)
+  })
+
+  const remainingMs: ComputedRef<number> = computed((): number => settings.startAt.value * 1000 - nowMs.value)
+
+  watch((): boolean => metrics.landscape.value, (): void => {
+    if (!active || !cameraOn.value) {
+      return
+    }
+    stopCamera()
+    applyVideoQuality()
+    cameraTimer = setTimeout((): void => {
+      startCameraPreview()
+    }, CAMERA_START_DELAY_MS)
+  })
+
+  return {
+    cameraOn: cameraOn,
+    micOn: micOn,
+    cameraLive: cameraLive,
+    testing: testing,
+    isFront: computed((): boolean => device.isFrontCamera.value),
+    earpiece: computed((): boolean => device.currentAudioRoute.value == AudioOutput.EARPIECE),
+    levelLit: levelLit,
+    levelCount: LEVEL_BAR_COUNT,
+    userName: userName,
+    userAvatar: userAvatar,
+    countdownVisible: computed((): boolean => settings.startAt.value > 0),
+    countdownOverdue: computed((): boolean => remainingMs.value < 0),
+    countdownTime: computed((): string => formatClock(Math.abs(remainingMs.value) / 1000)),
+    begin: (): void => {
+      active = true
+      cameraOn.value = true
+      micOn.value = true
+      cameraLive.value = false
+      retry = 0
+      nowMs.value = Date.now()
+      clearClockTimer()
+      clockTimer = setInterval((): void => {
+        nowMs.value = Date.now()
+      }, CLOCK_TICK_MS)
+      beginToken = beginToken + 1
+      const token: number = beginToken
+      waitLeaveDone().then((): void => {
+        if (token != beginToken || !active) {
+          return
+        }
+        applyVideoQuality()
+        device.closeLocalCamera()
+        clearCameraTimer()
+        cameraTimer = setTimeout((): void => {
+          startCameraPreview()
+        }, CAMERA_START_DELAY_MS)
+        startMic()
+      })
+    },
+    end: (): PrecheckResult => {
+      const result: PrecheckResult = { openCamera: cameraOn.value, openMic: micOn.value } as PrecheckResult
+      if (!active) {
+        return result
+      }
+      active = false
+      beginToken = beginToken + 1
+      clearClockTimer()
+      stopSpeakerTest()
+      stopCamera()
+      stopMic()
+      return result
+    },
+    setCamera: (on: boolean): void => {
+      cameraOn.value = on
+      if (!active) {
+        return
+      }
+      if (on) {
+        retry = 0
+        startCameraPreview()
+        return
+      }
+      stopCamera()
+    },
+    setMic: (on: boolean): void => {
+      micOn.value = on
+      if (!active) {
+        return
+      }
+      if (on) {
+        startMic()
+        return
+      }
+      stopMic()
+    },
+    setFront: (front: boolean): void => {
+      device.switchCamera({ isFront: front } as SwitchCameraOptions)
+    },
+    setEarpiece: (earpiece: boolean): void => {
+      device.setAudioRoute({ audioRoute: earpiece ? AudioOutput.EARPIECE : AudioOutput.SPEAKERPHONE } as SetAudioRouteOptions)
+    },
+    toggleTest: (): void => {
+      if (testing.value) {
+        stopSpeakerTest()
+        return
+      }
+      playSpeakerTest()
+    }
+  } as PrecheckState
+}
+
+export function usePrecheckState(): PrecheckState {
+  if (instance != null) {
+    return instance!
+  }
+  let created: PrecheckState | null = null
+  runInSingletonScope((): void => {
+    created = buildPrecheckState()
+  })
+  instance = created
+  return created!
+}

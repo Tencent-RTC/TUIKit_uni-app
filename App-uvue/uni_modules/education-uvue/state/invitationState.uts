@@ -1,0 +1,128 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { ref, type Ref } from 'vue'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { DeviceType, OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { isMediaPermissionDenied } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import {
+  DeviceRequestInfo,
+  OpenDeviceInvitationReplyOptions,
+  RoomParticipantEvent,
+  RoomParticipantEventPayload
+} from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { t, translateWithParam } from '../i18n/index.uts'
+import { showEduToast } from './eduToast.uts'
+import { useFaultState } from './faultState.uts'
+import { DEVICE_CAMERA, DEVICE_MIC, FAULT_DENIED, type DeviceInvite } from './types.uts'
+
+export type InvitationState = {
+  invitation: Ref<DeviceInvite | null>
+  accept: () => void
+  reject: () => void
+}
+
+let instance: InvitationState | null = null
+
+function buildInviteKey(info: DeviceRequestInfo): string {
+  return info.device.toString() + '-' + info.senderUserID
+}
+
+function getInviteKind(device: DeviceType): string {
+  return device == DeviceType.Camera ? DEVICE_CAMERA : DEVICE_MIC
+}
+
+function getSenderName(info: DeviceRequestInfo): string {
+  if (info.senderNameCard.length > 0) {
+    return info.senderNameCard
+  }
+  return info.senderUserName.length > 0 ? info.senderUserName : info.senderUserID
+}
+
+function buildInvitationState(): InvitationState {
+  const participants = useRoomParticipantState()
+  const device = useDeviceState()
+  const fault = useFaultState()
+  const invitation: Ref<DeviceInvite | null> = ref<DeviceInvite | null>(null)
+  let pendingInvite: DeviceRequestInfo | null = null
+
+  participants.subscribeEvent(RoomParticipantEvent.onDeviceInvitationReceived, (payload: RoomParticipantEventPayload): void => {
+    const info: DeviceRequestInfo = payload.invitation
+    if (info.device == DeviceType.ScreenShare) {
+      return
+    }
+    pendingInvite = info
+    invitation.value = { kind: getInviteKind(info.device), fromName: getSenderName(info) } as DeviceInvite
+  })
+
+  const closeInviteIfSame = (payload: RoomParticipantEventPayload): void => {
+    const current: DeviceRequestInfo | null = pendingInvite
+    if (current != null && buildInviteKey(current!) == buildInviteKey(payload.invitation)) {
+      pendingInvite = null
+      invitation.value = null
+    }
+  }
+
+  participants.subscribeEvent(RoomParticipantEvent.onDeviceInvitationCancelled, closeInviteIfSame)
+  participants.subscribeEvent(RoomParticipantEvent.onDeviceInvitationTimeout, closeInviteIfSame)
+
+  const submitInviteReply = async (options: OpenDeviceInvitationReplyOptions, accept: boolean): Promise<void> => {
+    try {
+      if (!accept) {
+        await participants.declineOpenDeviceInvitation(options)
+        return
+      }
+      await participants.acceptOpenDeviceInvitation(options)
+      if (options.device == DeviceType.Camera) {
+        await device.openLocalCamera({ isFront: device.isFrontCamera.value } as OpenLocalCameraOptions)
+      } else if (options.device == DeviceType.Microphone) {
+        await device.openLocalMicrophone(null)
+      }
+    } catch (e) {
+      console.error('[education] answer invitation failed', e)
+      if (!accept) {
+        return
+      }
+      const isCamera: boolean = options.device == DeviceType.Camera
+      if (isMediaPermissionDenied(isCamera ? 'camera' : 'microphone')) {
+        fault.raise(isCamera ? DEVICE_CAMERA : DEVICE_MIC, FAULT_DENIED)
+        fault.openFor(isCamera ? DEVICE_CAMERA : DEVICE_MIC)
+        return
+      }
+      const deviceName: string = t(isCamera ? 'education.device.camera' : 'education.device.mic')
+      showEduToast(translateWithParam('education.fault.startFailed.title', 'device', deviceName))
+    }
+  }
+
+  const respondToInvite = (accept: boolean): void => {
+    const current: DeviceRequestInfo | null = pendingInvite
+    pendingInvite = null
+    invitation.value = null
+    if (current == null) {
+      return
+    }
+    const options: OpenDeviceInvitationReplyOptions = { userID: current!.senderUserID, device: current!.device } as OpenDeviceInvitationReplyOptions
+    submitInviteReply(options, accept)
+  }
+
+  return {
+    invitation: invitation,
+    accept: (): void => {
+      respondToInvite(true)
+    },
+    reject: (): void => {
+      respondToInvite(false)
+    }
+  } as InvitationState
+}
+
+export function useInvitationState(): InvitationState {
+  if (instance != null) {
+    return instance!
+  }
+  let created: InvitationState | null = null
+  runInSingletonScope((): void => {
+    created = buildInvitationState()
+  })
+  instance = created
+  return created!
+}

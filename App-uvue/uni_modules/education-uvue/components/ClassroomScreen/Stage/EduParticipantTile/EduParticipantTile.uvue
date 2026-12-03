@@ -1,0 +1,157 @@
+<template>
+  <view class="edu-tile" :class="'edu-tile-' + theme">
+    <view v-if="tile.hasParticipant" class="edu-tile-stack">
+      <EduVideoSurface
+        v-if="tile.cameraOn"
+        :roomID="roomID"
+        :cornerRadius="8"
+        :userID="tile.userID"
+        :streamType="0"
+        :fillMode="fillMode"
+        :active="true"
+      />
+      <view v-else class="edu-tile-face" :class="'edu-tile-face-' + theme" :style="faceStyle">
+        <EduAvatar :url="tile.avatarUrl" :initial="initial" :size="faceSize" :fontSize="faceFontSize" />
+      </view>
+
+      <image v-if="tile.weakNetwork" class="edu-tile-net" :src="netIcon" mode="aspectFit"></image>
+
+      <view v-if="tile.trophyCount > 0" class="edu-tile-trophy">
+        <image class="edu-tile-trophy-icon" :src="trophyIcon" mode="aspectFit"></image>
+        <text class="edu-tile-trophy-text">×{{ tile.trophyCount }}</text>
+      </view>
+
+      <view class="edu-tile-meta">
+        <EduMicLevel :size="micSize" :on="tile.micOn" :volume="tile.volume" :fixedLight="true" />
+        <text class="edu-tile-name">{{ tile.name }}</text>
+        <text v-if="isTeacher" class="edu-tile-tag">{{ teacherLabel }}</text>
+      </view>
+    </view>
+
+    <view v-else class="edu-tile-wait" :style="{ paddingLeft: waitPadding + 'px', paddingRight: waitPadding + 'px' }">
+      <image
+        class="edu-tile-wait-figure"
+        :src="waitFigure"
+        mode="aspectFit"
+        :style="{ width: waitFigureWidth + 'px', height: waitFigureHeight + 'px', marginBottom: waitLabelVisible ? waitGap + 'px' : '0px' }"
+      ></image>
+      <text v-if="waitLabelVisible" class="edu-tile-wait-label" :class="'edu-tile-wait-label-' + theme" :style="{ fontSize: waitFontSize + 'px' }">{{ waitText }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed } from 'vue'
+import { t, translateWithParam } from '../../../../i18n/index.uts'
+import { getColoredIcon } from '../../../../utils/iconSrc.uts'
+import { getInitial } from '../../../../utils/scheduleTime.uts'
+import { SEAT_TEACHER } from '../../../../state/classroomMeta.uts'
+import { type TileData } from '../../../../state/types.uts'
+import EduVideoSurface from '../EduVideoSurface/EduVideoSurface.uvue'
+import EduMicLevel from '../../Topbar/EduMicLevel/EduMicLevel.uvue'
+import EduAvatar from '../../../shared/EduAvatar/EduAvatar.uvue'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+
+type Props = {
+  tile: TileData
+  tileRole: string
+  width: number
+  height: number
+  roomID?: string
+}
+
+const theme = useEduSettings().theme
+const metrics = useWindowMetrics()
+const props = withDefaults(defineProps<Props>(), {
+  roomID: ''
+})
+
+const FIGURE_ASPECT: number = 480 / 440
+const FACE_TOP_RATIO: number = 0.44
+const THUMB_FACE_SIZE: number = 36
+const STAGE_FACE_RATIO: number = 0.22
+const STAGE_FACE_MAX: number = 120
+const STAGE_FONT_MIN: number = 18
+const STAGE_FONT_MAX: number = 44
+const STAGE_FONT_RATIO: number = 0.05
+const THUMB_FONT_PORTRAIT: number = 17
+const THUMB_FONT_LANDSCAPE: number = 15
+const MIC_SIZE_PORTRAIT: number = 12
+const MIC_SIZE_LANDSCAPE: number = 16
+const TALL_TILE: number = 120
+const SHORT_TILE: number = 52
+const EMPTY_INITIAL: string = '·'
+
+const clamp = (value: number, low: number, high: number): number => Math.min(Math.max(value, low), high)
+
+const isStage = computed((): boolean => props.tileRole == 'stage')
+const isTeacher = computed((): boolean => props.tile.seat == SEAT_TEACHER)
+const fillMode = computed((): number => (isStage.value ? 1 : 0))
+const micSize = computed((): number => (metrics.landscape.value ? MIC_SIZE_LANDSCAPE : MIC_SIZE_PORTRAIT))
+
+const initial = computed((): string => {
+  const letter: string = getInitial(props.tile.name)
+  return letter.length > 0 ? letter : EMPTY_INITIAL
+})
+
+const faceSize = computed((): number => {
+  if (isStage.value) {
+    return Math.min(props.height * STAGE_FACE_RATIO, STAGE_FACE_MAX)
+  }
+  return THUMB_FACE_SIZE
+})
+
+const faceFontSize = computed((): number => {
+  if (isStage.value) {
+    return clamp(props.width * STAGE_FONT_RATIO, STAGE_FONT_MIN, STAGE_FONT_MAX)
+  }
+  return metrics.landscape.value ? THUMB_FONT_LANDSCAPE : THUMB_FONT_PORTRAIT
+})
+
+const faceStyle = computed((): UTSJSONObject => {
+  const size: number = faceSize.value
+  return {
+    width: size + 'px',
+    height: size + 'px',
+    left: (props.width - size) / 2 + 'px',
+    top: (props.height * FACE_TOP_RATIO - size / 2) + 'px',
+    borderRadius: (size / 2) + 'px'
+  } as UTSJSONObject
+})
+
+const teacherLabel = computed((): string => t('education.teacher'))
+const netIcon: string = getColoredIcon('net')
+const trophyIcon: string = getColoredIcon('trophy-ui')
+
+const isTall = computed((): boolean => props.height >= TALL_TILE)
+const isShort = computed((): boolean => props.height <= SHORT_TILE)
+const waitLabelVisible = computed((): boolean => !isShort.value)
+const waitFigureHeight = computed((): number => {
+  if (isTall.value) {
+    return clamp(props.height * 0.46, 64, 108)
+  }
+  if (isShort.value) {
+    return clamp(props.height * 0.64, 22, 30)
+  }
+  return clamp(props.height * 0.48, 32, 58)
+})
+const waitFigureWidth = computed((): number => waitFigureHeight.value * FIGURE_ASPECT)
+const waitGap = computed((): number => (isTall.value ? 8 : 4))
+const waitPadding = 8
+const waitFontSize = computed((): number => {
+  const base: number = Math.min(props.width, props.height)
+  if (isTall.value) {
+    return clamp(base * 0.1, 12, 14)
+  }
+  return clamp(base * 0.13, 10, 12)
+})
+const waitFigure = computed((): string => getColoredIcon(isTeacher.value ? 'wait-teacher' : 'wait-student'))
+const waitText = computed((): string => {
+  return translateWithParam('education.coming', 'name', t(isTeacher.value ? 'education.teacher' : 'education.student'))
+})
+</script>
+
+<style lang="scss">
+@import './EduParticipantTile.scss';
+</style>

@@ -1,0 +1,83 @@
+import { computed, type ComputedRef } from 'vue'
+import { useCourseSource } from './courseSource.uts'
+import { usePreclassCalendar } from './preclassCalendar.uts'
+import { type ClassCourse, type CourseGroup, type Attendee } from './types.uts'
+import { formatDateKey, formatDayLabel, formatRange } from '../utils/scheduleTime.uts'
+import { t, translateWithParams } from '../i18n/index.uts'
+import { buildCourseLink, hasCourseLink } from '../utils/courseLink.uts'
+
+export type PreclassState = {
+  userName: ComputedRef<string>
+  userAvatar: ComputedRef<string>
+  userID: ComputedRef<string>
+  isLoaded: ComputedRef<boolean>
+  now: ComputedRef<number>
+  groups: ComputedRef<CourseGroup[]>
+  dayCourses: ComputedRef<ClassCourse[]>
+  reload: () => Promise<void>
+  getAttendees: (roomId: string) => Attendee[]
+  buildInviteText: (course: ClassCourse, attendees: Attendee[]) => string
+  enterPreclass: () => void
+  leavePreclass: () => void
+}
+
+export function usePreclassState(): PreclassState {
+  const source = useCourseSource()
+  const calendar = usePreclassCalendar()
+
+  const groups: ComputedRef<CourseGroup[]> = computed((): CourseGroup[] => {
+    const result: CourseGroup[] = []
+    const sorted: ClassCourse[] = source.courses.value.slice().sort((a: ClassCourse, b: ClassCourse): number => a.start - b.start)
+    for (let i = 0; i < sorted.length; i++) {
+      const course: ClassCourse = sorted[i]
+      const date: Date = new Date(course.start * 1000)
+      const key: string = formatDateKey(date)
+      let bucket: CourseGroup | null = null
+      for (let j = 0; j < result.length; j++) {
+        if (result[j].key == key) {
+          bucket = result[j]
+        }
+      }
+      if (bucket == null) {
+        result.push({ key: key, label: formatDayLabel(date), courses: [course] })
+      } else {
+        bucket.courses.push(course)
+      }
+    }
+    return result
+  })
+
+  return {
+    userName: source.userName,
+    userAvatar: source.userAvatar,
+    userID: source.userID,
+    isLoaded: computed((): boolean => source.isLoaded.value),
+    now: computed((): number => source.now.value),
+    groups: groups,
+    dayCourses: calendar.dayCourses,
+    reload: source.reload,
+    getAttendees: source.getAttendees,
+    buildInviteText: (course: ClassCourse, attendees: Attendee[]): string => {
+      const sep: string = t('education.preclass.labelSep')
+      const lines: string[] = [
+        translateWithParams('education.preclass.inviteTitle', ['name'], [course.teacherName]),
+        t('education.preclass.roomName') + sep + course.title,
+        t('education.preclass.shareTime') + sep + formatRange(course.start, course.end),
+        t('education.preclass.roomId') + sep + course.roomId
+      ]
+      if (hasCourseLink()) {
+        lines.push(t('education.preclass.shareLink') + sep + buildCourseLink(course.roomId))
+      }
+      if (attendees.length > 0) {
+        const names: string[] = attendees.map((item: Attendee): string => item.userName)
+        lines.push(t('education.preclass.members') + sep + names.join(t('education.preclass.nameSep')))
+      }
+      return lines.join('\n')
+    },
+    enterPreclass: (): void => {
+      calendar.resetToToday()
+      source.resumeClock()
+    },
+    leavePreclass: source.pauseClock
+  }
+}

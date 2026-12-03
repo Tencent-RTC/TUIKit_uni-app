@@ -1,0 +1,87 @@
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { UpdateParticipantMetaDataOptions, RoomParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { t } from '../i18n/index.uts'
+import { showEduToast } from './eduToast.uts'
+import { TROPHY_KEY, readTrophyCount, updateMetaData } from './classroomMeta.uts'
+import { EDU_TROPHY_EVENT_ID, sendProtocolMessage } from './protocol.uts'
+import { getCurrentRoomID } from './identity.uts'
+
+const AWARD_MIN_INTERVAL_MS: number = 1000
+const SYNC_LANDING_TIMEOUT_MS: number = 3000
+const SYNC_POLL_MS: number = 100
+
+const lastAwardAt: Map<string, number> = new Map<string, number>()
+const sendQueues: Map<string, Promise<void>> = new Map<string, Promise<void>>()
+
+function findMember(userID: string): RoomParticipant | null {
+  const list: RoomParticipant[] = useRoomParticipantState().participantList.value
+  const found: RoomParticipant | null = list.find((item: RoomParticipant): boolean => item.userID == userID)
+  return found ?? null
+}
+
+function getSettledCount(userID: string): number {
+  const member: RoomParticipant | null = findMember(userID)
+  return member != null ? readTrophyCount(member!.metaData) : 0
+}
+
+function waitForCount(userID: string, expected: number): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (getSettledCount(userID) >= expected) {
+      resolve()
+      return
+    }
+    const startedAt: number = Date.now()
+    const timer: number = setInterval((): void => {
+      if (getSettledCount(userID) >= expected || Date.now() - startedAt >= SYNC_LANDING_TIMEOUT_MS) {
+        clearInterval(timer)
+        resolve()
+      }
+    }, SYNC_POLL_MS)
+  })
+}
+
+async function sendCelebration(roomID: string, userID: string, getDisplayName: string): Promise<void> {
+  try {
+    await sendProtocolMessage(roomID, EDU_TROPHY_EVENT_ID, 'award', { userId: userID, name: getDisplayName } as UTSJSONObject)
+  } catch (e) {
+    console.warn('[education] trophy celebration message failed')
+  }
+}
+
+async function writeTrophy(userID: string, getDisplayName: string): Promise<void> {
+  try {
+    const member: RoomParticipant | null = findMember(userID)
+    const base: Map<string, string> = member != null ? member!.metaData : new Map<string, string>()
+    const count: number = readTrophyCount(base) + 1
+    const metaData: Map<string, string> = updateMetaData(base, TROPHY_KEY, count.toString())
+    await useRoomParticipantState().updateParticipantMetaData({ userID: userID, metaData: metaData } as UpdateParticipantMetaDataOptions)
+    const roomID: string = getCurrentRoomID()
+    sendCelebration(roomID, userID, getDisplayName)
+    await waitForCount(userID, count)
+  } catch (e) {
+    console.error('[education] trophy write failed', e)
+    showEduToast(t('education.toast.trophyFailed'))
+    lastAwardAt.delete(userID)
+  }
+}
+
+export function sendTrophy(userID: string, getDisplayName: string): Promise<void> {
+  const now: number = Date.now()
+  if (now - (lastAwardAt.get(userID) ?? 0) < AWARD_MIN_INTERVAL_MS) {
+    return new Promise<void>((resolve) => {
+      resolve()
+    })
+  }
+  lastAwardAt.set(userID, now)
+  const previous: Promise<void> = sendQueues.get(userID) ?? new Promise<void>((resolve) => {
+    resolve()
+  })
+  const run: Promise<void> = previous.then((): Promise<void> => writeTrophy(userID, getDisplayName))
+  sendQueues.set(userID, run)
+  run.then((): void => {
+    if (sendQueues.get(userID) == run) {
+      sendQueues.delete(userID)
+    }
+  })
+  return run
+}

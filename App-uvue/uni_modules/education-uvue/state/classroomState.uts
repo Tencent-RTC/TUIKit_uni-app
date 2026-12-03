@@ -1,0 +1,178 @@
+import { computed, ref, watch, type Ref, type ComputedRef } from 'vue'
+import {
+  DeviceStatus,
+  NetworkQuality,
+  isWeakQuality,
+  getNetworkLevel,
+  type EduParticipant,
+  type TileData,
+  type StageModel
+} from './types.uts'
+import {
+  SEAT_STUDENT,
+  SEAT_TEACHER,
+  buildStage,
+  readStageSwapped,
+  readTrophyCount
+} from './classroomMeta.uts'
+import { useRoomSource } from './roomSource.uts'
+
+function getDisplayName(participant: EduParticipant): string {
+  if (participant.nameCard.length > 0) {
+    return participant.nameCard
+  }
+  if (participant.userName.length > 0) {
+    return participant.userName
+  }
+  return participant.userID
+}
+
+export function buildTileData(
+  seat: string,
+  participant: EduParticipant | null,
+  quality: NetworkQuality,
+  volume: number
+): TileData {
+  if (participant == null) {
+    return {
+      seat: seat,
+      userID: '',
+      hasParticipant: false,
+      name: '',
+      avatarUrl: '',
+      micOn: false,
+      cameraOn: false,
+      weakNetwork: false,
+      trophyCount: 0,
+      volume: 0
+    }
+  }
+  return {
+    seat: seat,
+    userID: participant.userID,
+    hasParticipant: true,
+    name: getDisplayName(participant),
+    avatarUrl: participant.avatarURL,
+    micOn: participant.microphoneStatus == DeviceStatus.ON,
+    cameraOn: participant.cameraStatus == DeviceStatus.ON,
+    weakNetwork: isWeakQuality(quality),
+    trophyCount: seat == SEAT_STUDENT ? readTrophyCount(participant.metaData) : 0,
+    volume: volume
+  }
+}
+
+export type ClassroomState = {
+  roomID: ComputedRef<string>
+  isTeacher: ComputedRef<boolean>
+  teacherTile: ComputedRef<TileData>
+  studentTile: ComputedRef<TileData>
+  sharer: ComputedRef<EduParticipant | null>
+  stage: ComputedRef<StageModel>
+  localMicOn: ComputedRef<boolean>
+  localCameraOn: ComputedRef<boolean>
+  localMicVolume: ComputedRef<number>
+  allMicrophoneDisabled: ComputedRef<boolean>
+  allCameraDisabled: ComputedRef<boolean>
+  localNetworkLevel: ComputedRef<string>
+  exitReason: Ref<string>
+  joinSeq: Ref<number>
+  roomStartedAt: ComputedRef<number>
+}
+
+const source = useRoomSource()
+
+const members: ComputedRef<EduParticipant[]> = computed((): EduParticipant[] => {
+  const local: EduParticipant | null = source.localParticipant.value
+  const result: EduParticipant[] = []
+  if (local != null) {
+    result.push(local)
+  }
+  source.participantList.value.forEach((item: EduParticipant) => {
+    if (local == null || item.userID != local.userID) {
+      result.push(item)
+    }
+  })
+  return result
+})
+
+const teacherId: ComputedRef<string> = computed((): string => source.currentRoom.value.ownerUserID)
+
+const teacher: ComputedRef<EduParticipant | null> = computed((): EduParticipant | null => {
+  const found: EduParticipant | null = members.value.find((item: EduParticipant): boolean => item.userID == teacherId.value)
+  return found ?? null
+})
+
+const seatedStudentId: Ref<string> = ref<string>('')
+
+watch(
+  (): EduParticipant[] => members.value,
+  (list: EduParticipant[]): void => {
+    const ownerId: string = teacherId.value
+    if (ownerId.length == 0) {
+      return
+    }
+    const stillSeated: boolean = list.some((item: EduParticipant): boolean => item.userID == seatedStudentId.value && item.userID != ownerId)
+    if (stillSeated) {
+      return
+    }
+    const next: EduParticipant | null = list.find((item: EduParticipant): boolean => item.userID != ownerId)
+    seatedStudentId.value = next != null ? next.userID : ''
+  },
+  { immediate: true }
+)
+
+const student: ComputedRef<EduParticipant | null> = computed((): EduParticipant | null => {
+  const found: EduParticipant | null = members.value.find((item: EduParticipant): boolean => item.userID == seatedStudentId.value)
+  return found ?? null
+})
+
+function readNetworkQuality(participant: EduParticipant | null): NetworkQuality {
+  if (participant == null) {
+    return NetworkQuality.Unknown
+  }
+  return source.networkQualities.value.get(participant.userID) ?? NetworkQuality.Unknown
+}
+
+function readVolume(participant: EduParticipant | null): number {
+  if (participant == null) {
+    return 0
+  }
+  return source.speakingUsers.value.get(participant.userID) ?? 0
+}
+
+const swapped: Ref<boolean> = ref<boolean>(false)
+
+watch(
+  (): Map<string, string> | null => (teacher.value != null ? teacher.value.metaData : null),
+  (metaData: Map<string, string> | null): void => {
+    if (metaData != null) {
+      swapped.value = readStageSwapped(metaData)
+    }
+  },
+  { immediate: true, deep: true }
+)
+
+const classroom: ClassroomState = {
+  roomID: computed((): string => source.currentRoom.value.roomID),
+  isTeacher: computed((): boolean => {
+    const ownerId: string = source.currentRoom.value.ownerUserID
+    return ownerId.length > 0 && ownerId == source.loginUserInfo.value.userID
+  }),
+  teacherTile: computed((): TileData => buildTileData(SEAT_TEACHER, teacher.value, readNetworkQuality(teacher.value), readVolume(teacher.value))),
+  studentTile: computed((): TileData => buildTileData(SEAT_STUDENT, student.value, readNetworkQuality(student.value), readVolume(student.value))),
+  sharer: source.participantWithScreen,
+  stage: computed((): StageModel => buildStage(swapped.value, teacher.value != null, source.participantWithScreen.value != null)),
+  localMicOn: computed((): boolean => source.microphonePublishing.value),
+  localCameraOn: computed((): boolean => source.cameraStatus.value == DeviceStatus.ON),
+  localMicVolume: computed((): number => readVolume(source.localParticipant.value)),
+  allMicrophoneDisabled: computed((): boolean => source.currentRoom.value.isAllMicrophoneDisabled),
+  allCameraDisabled: computed((): boolean => source.currentRoom.value.isAllCameraDisabled),
+  localNetworkLevel: computed((): string => getNetworkLevel(readNetworkQuality(source.localParticipant.value))),
+  exitReason: source.exitReason,
+  joinSeq: source.joinSeq,
+  roomStartedAt: source.roomStartedAt
+}
+
+export function useClassroomState(): ClassroomState {
+  return classroom
+}

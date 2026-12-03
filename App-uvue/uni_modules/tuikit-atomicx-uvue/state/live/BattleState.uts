@@ -1,0 +1,284 @@
+/**
+ * @module BattleState
+ * 直播 PK 管理（由 tuikit-atomicx-uvue/state/live/BattleState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core BattleStore，经 EngineBridge invoke / query / subscribe 交互。
+ * 注：battleScore 原为 Record<string,number>，UTS 下以 UTSJSONObject 承载。
+ */
+import { ref, type Ref } from 'vue'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { getActiveLiveID, registerActiveLiveListener } from './LiveListState'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { AcceptBattleOptions, BattleInfoParam, CancelBattleRequestOptions, ExitBattleOptions, RejectBattleOptions, RequestBattleOptions } from '../../types/live/battle'
+import { SeatUserInfoParam } from '../../types/live/liveSeat'
+
+const API_REQUEST_BATTLE = 'BattleModule.requestBattle'
+const API_CANCEL_BATTLE_REQUEST = 'BattleModule.cancelBattleRequest'
+const API_ACCEPT_BATTLE = 'BattleModule.acceptBattle'
+const API_REJECT_BATTLE = 'BattleModule.rejectBattle'
+const API_EXIT_BATTLE = 'BattleModule.exitBattle'
+const API_QUERY_STATE = 'BattleModule.queryState'
+const CH_BATTLE_EVENT = 'BattleModule.event'
+const CH_BATTLE_STATE = 'BattleModule.stateChanged'
+const REGISTER_KEY = 'BattleState'
+
+/** 当前 PK 信息 */
+const currentBattleInfo: Ref<BattleInfoParam | null> = ref<BattleInfoParam | null>(null)
+/** PK 用户列表 */
+const battleUsers: Ref<SeatUserInfoParam[]> = ref<SeatUserInfoParam[]>([] as SeatUserInfoParam[])
+/** PK 分数映射（userID -> 分数） */
+const battleScore: Ref<UTSJSONObject> = ref<UTSJSONObject>({} as UTSJSONObject)
+
+type ListenerCallback = (eventData: string) => void
+const listenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+
+function parseObject(json: string): UTSJSONObject | null {
+  if (json.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(json)
+  } catch (e) {
+    return null
+  }
+}
+
+function resolveLiveID(liveID: string): string {
+  return liveID.length > 0 ? liveID : getActiveLiveID()
+}
+
+function fieldToJsonString(obj: UTSJSONObject, key: string): string {
+  const j = obj.getJSON(key)
+  if (j != null) return JSON.stringify(j!)
+  const s = obj.getString(key)
+  if (s != null) return s!
+  return '{}'
+}
+
+function requestBattle(params: RequestBattleOptions): void {
+  const requestParams = { config: params.config, userIDList: params.userIDList, timeout: params.timeout }
+  invokeAtomicApi(API_REQUEST_BATTLE, JSON.stringify(requestParams), resolveLiveID(params.liveID), (code: number, message: string, data: string) => {
+    if (code == 0) {
+      const result = parseObject(data)
+      if (result != null) {
+        params.success?.(fieldToJsonString(result!, 'battleInfo'), fieldToJsonString(result!, 'resultMap'))
+      } else {
+        params.success?.('{}', '{}')
+      }
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function cancelBattleRequest(params: CancelBattleRequestOptions): void {
+  invokeAtomicApi(API_CANCEL_BATTLE_REQUEST, JSON.stringify({ battleID: params.battleID, userIDList: params.userIDList }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function acceptBattle(params: AcceptBattleOptions): void {
+  invokeAtomicApi(API_ACCEPT_BATTLE, JSON.stringify({ battleID: params.battleID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function rejectBattle(params: RejectBattleOptions): void {
+  invokeAtomicApi(API_REJECT_BATTLE, JSON.stringify({ battleID: params.battleID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function exitBattle(params: ExitBattleOptions): void {
+  invokeAtomicApi(API_EXIT_BATTLE, JSON.stringify({ battleID: params.battleID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function addBattleListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  let subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) {
+    subscriptionsByEvent = new Map<string, string>()
+  }
+  if (subscriptionsByEvent!.has(eventName)) return
+
+  const targetLiveID = resolveLiveID(liveID)
+  const subscriptionID = subscribeAtomicEvent(CH_BATTLE_EVENT, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    if (id != targetLiveID) return
+    if ((payload!.getString('type') ?? '') == eventName) {
+      listener(JSON.stringify(payload!))
+    }
+  })
+  subscriptionsByEvent!.set(eventName, subscriptionID)
+  listenerSubscriptionMap.set(listener, subscriptionsByEvent!)
+}
+
+function removeBattleListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  const subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) return
+  const subscriptionID = subscriptionsByEvent!.get(eventName)
+  if (subscriptionID == null) return
+  unsubscribeAtomicEvent(subscriptionID!)
+  subscriptionsByEvent!.delete(eventName)
+  if (subscriptionsByEvent!.size == 0) {
+    listenerSubscriptionMap.delete(listener)
+  }
+}
+
+function resetBattleState(): void {
+  currentBattleInfo.value = null
+  battleUsers.value = [] as SeatUserInfoParam[]
+  battleScore.value = {} as UTSJSONObject
+}
+
+function applyBattleState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'reset') {
+    resetBattleState()
+  } else if (property == 'currentBattleInfo') {
+    const inc = payload.getJSON('currentBattleInfo')
+    const isEmpty = inc == null || JSON.stringify(inc!) == '{}'
+    if (isEmpty) {
+      currentBattleInfo.value = null
+    } else {
+      try {
+        currentBattleInfo.value = JSON.parse<BattleInfoParam>(JSON.stringify(inc!))
+      } catch (e) {
+        currentBattleInfo.value = null
+      }
+    }
+  } else if (property == 'battleUsers') {
+    const incoming = payload.getArray<SeatUserInfoParam>('battleUsers') ?? ([] as SeatUserInfoParam[])
+    battleUsers.value = mergeListByModifyType<SeatUserInfoParam>(
+      battleUsers.value,
+      incoming,
+      payload.getNumber('listModifyType'),
+      (item: SeatUserInfoParam): string => item.userID ?? ''
+    )
+  } else if (property == 'battleScore') {
+    const inc = payload.getJSON('battleScore')
+    if (inc != null) {
+      const scores: UTSJSONObject = {} as UTSJSONObject
+      const m = JSON.parse<Map<string, any | null>>(JSON.stringify(inc!) ?? '{}')
+      if (m != null) {
+        m!.forEach((value: any | null, key: string) => {
+          if (value != null && typeof value == 'number') {
+            scores[key] = value as number
+          } else {
+            scores[key] = 0
+          }
+        })
+      }
+      battleScore.value = scores
+    }
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  const stateText = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+  if (stateText.length == 0) return
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    stateList = JSON.parseArray<UTSJSONObject>(stateText)
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applyBattleState(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_BATTLE_STATE, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applyBattleState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetBattleState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type BattleStateExports = {
+  currentBattleInfo: Ref<BattleInfoParam | null>
+  battleUsers: Ref<SeatUserInfoParam[]>
+  battleScore: Ref<UTSJSONObject>
+  requestBattle: (params: RequestBattleOptions) => void
+  cancelBattleRequest: (params: CancelBattleRequestOptions) => void
+  acceptBattle: (params: AcceptBattleOptions) => void
+  rejectBattle: (params: RejectBattleOptions) => void
+  exitBattle: (params: ExitBattleOptions) => void
+  addBattleListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeBattleListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+}
+
+export function useBattleState(liveID: string): BattleStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return {
+    currentBattleInfo: currentBattleInfo,
+    battleUsers: battleUsers,
+    battleScore: battleScore,
+    requestBattle: (params: RequestBattleOptions): void => { requestBattle(params); },
+    cancelBattleRequest: (params: CancelBattleRequestOptions): void => { cancelBattleRequest(params); },
+    acceptBattle: (params: AcceptBattleOptions): void => { acceptBattle(params); },
+    rejectBattle: (params: RejectBattleOptions): void => { rejectBattle(params); },
+    exitBattle: (params: ExitBattleOptions): void => { exitBattle(params); },
+    addBattleListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addBattleListener(liveID, eventName, listener); },
+    removeBattleListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeBattleListener(liveID, eventName, listener); },
+  } as BattleStateExports
+}
+
+export default useBattleState

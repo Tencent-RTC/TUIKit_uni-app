@@ -1,0 +1,128 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { computed, ref, watch, type ComputedRef, type Ref } from 'vue'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { DeviceError } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { useRoomSource } from './roomSource.uts'
+import { t } from '../i18n/index.uts'
+import { showEduToast } from './eduToast.uts'
+import {
+  FAULT_DENIED,
+  FAULT_NONE,
+  FAULT_NO_DEVICE,
+  FAULT_OCCUPIED,
+  FAULT_START_FAILED,
+  DEVICE_CAMERA,
+  DEVICE_MIC
+} from './types.uts'
+
+export type FaultState = {
+  micFault: Ref<string>
+  cameraFault: Ref<string>
+  activeDevice: Ref<string>
+  activeFault: ComputedRef<string>
+  raise: (target: string, fault: string) => void
+  openFor: (target: string) => void
+  hide: () => void
+  retry: () => void
+  openSettings: () => void
+}
+
+let instance: FaultState | null = null
+
+function getFault(error: DeviceError): string {
+  if (error == DeviceError.NO_SYSTEM_PERMISSION) {
+    return FAULT_DENIED
+  }
+  if (error == DeviceError.NO_DEVICE_DETECTED) {
+    return FAULT_NO_DEVICE
+  }
+  if (error == DeviceError.OCCUPIED_ERROR) {
+    return FAULT_OCCUPIED
+  }
+  if (error == DeviceError.NOT_SUPPORT_CAPTURE || error == DeviceError.UNKNOWN_ERROR) {
+    return FAULT_START_FAILED
+  }
+  return FAULT_NONE
+}
+
+function buildFaultState(): FaultState {
+  const device = useDeviceState()
+  const micFault: Ref<string> = ref<string>(FAULT_NONE)
+  const cameraFault: Ref<string> = ref<string>(FAULT_NONE)
+  const activeDevice: Ref<string> = ref<string>('')
+
+  watch((): DeviceError => device.microphoneLastError.value, (error: DeviceError): void => {
+    micFault.value = getFault(error)
+  }, { immediate: true })
+
+  watch((): DeviceError => device.cameraLastError.value, (error: DeviceError): void => {
+    cameraFault.value = getFault(error)
+  }, { immediate: true })
+
+  const activeFault: ComputedRef<string> = computed((): string => {
+    if (activeDevice.value == DEVICE_MIC) {
+      return micFault.value
+    }
+    if (activeDevice.value == DEVICE_CAMERA) {
+      return cameraFault.value
+    }
+    return FAULT_NONE
+  })
+
+  return {
+    micFault: micFault,
+    cameraFault: cameraFault,
+    activeDevice: activeDevice,
+    activeFault: activeFault,
+    raise: (target: string, fault: string): void => {
+      if (target == DEVICE_MIC) {
+        micFault.value = fault
+      } else if (target == DEVICE_CAMERA) {
+        cameraFault.value = fault
+      }
+    },
+    openFor: (target: string): void => {
+      activeDevice.value = target
+    },
+    hide: (): void => {
+      activeDevice.value = ''
+    },
+    retry: (): void => {
+      const target: string = activeDevice.value
+      activeDevice.value = ''
+      const source = useRoomSource()
+      if (target == DEVICE_MIC) {
+        source.reopenMicrophone().then((): void => {
+          micFault.value = getFault(device.microphoneLastError.value)
+          if (micFault.value != FAULT_NONE) {
+            activeDevice.value = DEVICE_MIC
+          }
+        })
+      } else if (target == DEVICE_CAMERA) {
+        source.reopenCamera().then((): void => {
+          cameraFault.value = getFault(device.cameraLastError.value)
+          if (cameraFault.value != FAULT_NONE) {
+            activeDevice.value = DEVICE_CAMERA
+          }
+        })
+      }
+    },
+    openSettings: (): void => {
+      activeDevice.value = ''
+      showEduToast(t('education.fault.openSettingsToast'))
+      uni.openAppAuthorizeSetting({})
+    }
+  } as FaultState
+}
+
+export function useFaultState(): FaultState {
+  if (instance != null) {
+    return instance!
+  }
+  let created: FaultState | null = null
+  runInSingletonScope((): void => {
+    created = buildFaultState()
+  })
+  instance = created
+  return created!
+}

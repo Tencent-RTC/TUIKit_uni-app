@@ -1,0 +1,109 @@
+/**
+ * @module MessageInputState
+ * 消息发送状态管理（由 tuikit-atomic-x/state/chat/MessageInputState.ts 迁移为 UTS）。
+ *
+ * 与 TS 版的差异：TS 版只暴露统一入口 `sendMessage(payload, option?)`，
+ * 由调用方自行构造 SendMessagePayload 的 sealed 结构。UTS 里联合类型不好表达，
+ * 这里按已接入的两种消息拆成 `sendText` / `sendCustom` 两个便捷方法，
+ * payload 的 `type` discriminator 在内部拼好。
+ */
+import { callAPI } from '@/uni_modules/tuikit-atomicx-uvue'
+import { parseJsonObject, readNumber, readString } from '../../utils/roomParsers'
+
+const STORE_NAME: string = 'MessageInput'
+
+type MessageInputInstance = {
+  instanceID: string
+  conversationID: string
+}
+
+const instanceMap: Map<string, MessageInputInstance> = new Map<string, MessageInputInstance>()
+
+function buildInstanceID(conversationID: string): string {
+  return JSON.stringify({ storeName: STORE_NAME, conversationID: conversationID }) ?? conversationID
+}
+
+function createInstance(conversationID: string): MessageInputInstance {
+  const instance: MessageInputInstance = {
+    instanceID: buildInstanceID(conversationID),
+    conversationID: conversationID
+  }
+
+  const options = {
+    api: 'createStore',
+    params: {
+      createStoreParams: instance.instanceID,
+      conversationID: conversationID
+    }
+  }
+
+  callAPI(JSON.stringify(options) ?? '{}', (response: string) => {
+    const result = parseJsonObject(response)
+    const code: number = result != null ? readNumber(result!, 'code') : -1
+    if (code != 0) {
+      console.error(`[MessageInputState] createStore failed: ${response}`)
+    }
+  })
+
+  return instance
+}
+
+function getInstance(conversationID: string): MessageInputInstance {
+  const key = buildInstanceID(conversationID)
+  const cached = instanceMap.get(key)
+  if (cached != null) {
+    return cached!
+  }
+  const created = createInstance(conversationID)
+  instanceMap.set(key, created)
+  return created
+}
+
+function sendMessage(instance: MessageInputInstance, payloadJson: string, label: string): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const options = {
+      api: 'sendMessage',
+      params: {
+        createStoreParams: instance.instanceID,
+        payload: payloadJson
+      }
+    }
+    callAPI(JSON.stringify(options) ?? '{}', (response: string) => {
+      const result = parseJsonObject(response)
+      const code: number = result != null ? readNumber(result!, 'code') : -1
+      if (code == 0) {
+        resolve()
+        return
+      }
+      const message: string = result != null ? readString(result!, 'message') : ''
+      reject(new Error(`[MessageInputState] ${label} failed: code=${code}, message=${message}`))
+    })
+  })
+}
+
+// ==================== Hook ====================
+
+export type MessageInputStateExports = {
+  sendText: (text: string) => Promise<void>
+  sendCustom: (customData: string, description: string) => Promise<void>
+}
+
+export function useMessageInputState(conversationID: string): MessageInputStateExports {
+  const instance = getInstance(conversationID)
+  return {
+    sendText: (text: string): Promise<void> => {
+      const payloadJson: string = JSON.stringify({ type: 'text', text: text }) ?? '{}'
+      return sendMessage(instance, payloadJson, 'sendText')
+    },
+    sendCustom: (customData: string, description: string): Promise<void> => {
+      const payloadJson: string = JSON.stringify({
+        type: 'custom',
+        customData: customData,
+        description: description
+      }) ?? '{}'
+      return sendMessage(instance, payloadJson, 'sendCustom')
+    }
+  } as MessageInputStateExports
+}
+
+export default useMessageInputState

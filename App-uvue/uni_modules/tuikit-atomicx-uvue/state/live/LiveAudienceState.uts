@@ -1,0 +1,275 @@
+/**
+ * @module LiveAudienceState
+ * 直播间观众状态管理（由 tuikit-atomicx-uvue/state/live/LiveAudienceState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core LiveAudienceStore，经 EngineBridge invoke / query / subscribe 交互。
+ */
+import { ref, type Ref } from 'vue'
+import { getActiveLiveID, registerActiveLiveListener } from './LiveListState'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { DisableSendMessageOptions, FetchAudienceListOptions, KickUserOutOfRoomOptions, RevokeAdministratorOptions, SetAdministratorOptions } from '../../types/live/liveAudience'
+import { LiveUserInfoParam } from '../../types/live/liveList'
+
+const API_FETCH_AUDIENCE_LIST = 'LiveAudienceModule.fetchAudienceList'
+const API_SET_ADMINISTRATOR = 'LiveAudienceModule.setAdministrator'
+const API_REVOKE_ADMINISTRATOR = 'LiveAudienceModule.revokeAdministrator'
+const API_KICK_USER_OUT_OF_ROOM = 'LiveAudienceModule.kickUserOutOfRoom'
+const API_DISABLE_SEND_MESSAGE = 'LiveAudienceModule.disableSendMessage'
+const API_QUERY_STATE = 'LiveAudienceModule.queryState'
+const CH_AUDIENCE_EVENT = 'LiveAudienceModule.event'
+const CH_AUDIENCE_STATE = 'LiveAudienceModule.stateChanged'
+const REGISTER_KEY = 'LiveAudienceState'
+
+/** 直播间观众列表 */
+const audienceList: Ref<LiveUserInfoParam[]> = ref<LiveUserInfoParam[]>([] as LiveUserInfoParam[])
+/** 直播间观众数量 */
+const audienceCount: Ref<number> = ref<number>(0)
+/** 直播间管理员列表 */
+const adminList: Ref<LiveUserInfoParam[]> = ref<LiveUserInfoParam[]>([] as LiveUserInfoParam[])
+/** 被禁止发送消息的用户列表 */
+const messageBannedUserList: Ref<LiveUserInfoParam[]> = ref<LiveUserInfoParam[]>([] as LiveUserInfoParam[])
+
+type ListenerCallback = (eventData: string) => void
+const listenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+
+function parseObject(json: string): UTSJSONObject | null {
+  if (json.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(json)
+  } catch (e) {
+    return null
+  }
+}
+
+function resolveLiveID(liveID: string): string {
+  return liveID.length > 0 ? liveID : getActiveLiveID()
+}
+
+function keyOfUser(item: LiveUserInfoParam): string {
+  return item.userID ?? ''
+}
+
+function fetchAudienceList(params: FetchAudienceListOptions | null = null): void {
+  const liveID = params != null ? resolveLiveID(params!.liveID) : getActiveLiveID()
+  invokeAtomicApi(API_FETCH_AUDIENCE_LIST, '{}', liveID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params?.success?.()
+    } else {
+      params?.fail?.(code, message)
+    }
+  })
+}
+
+function setAdministrator(params: SetAdministratorOptions): void {
+  invokeAtomicApi(API_SET_ADMINISTRATOR, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function revokeAdministrator(params: RevokeAdministratorOptions): void {
+  invokeAtomicApi(API_REVOKE_ADMINISTRATOR, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function kickUserOutOfRoom(params: KickUserOutOfRoomOptions): void {
+  invokeAtomicApi(API_KICK_USER_OUT_OF_ROOM, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function disableSendMessage(params: DisableSendMessageOptions): void {
+  invokeAtomicApi(
+    API_DISABLE_SEND_MESSAGE,
+    JSON.stringify({ userID: params.userID, isDisable: params.isDisable }),
+    resolveLiveID(params.liveID),
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        params.success?.()
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function addAudienceListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  let subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) {
+    subscriptionsByEvent = new Map<string, string>()
+  }
+  if (subscriptionsByEvent!.has(eventName)) return
+
+  const targetLiveID = resolveLiveID(liveID)
+  const subscriptionID = subscribeAtomicEvent(CH_AUDIENCE_EVENT, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    if (id != targetLiveID) return
+    if ((payload!.getString('type') ?? '') == eventName) {
+      listener(JSON.stringify(payload!))
+    }
+  })
+  subscriptionsByEvent!.set(eventName, subscriptionID)
+  listenerSubscriptionMap.set(listener, subscriptionsByEvent!)
+}
+
+function removeAudienceListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  const subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) return
+  const subscriptionID = subscriptionsByEvent!.get(eventName)
+  if (subscriptionID == null) return
+  unsubscribeAtomicEvent(subscriptionID!)
+  subscriptionsByEvent!.delete(eventName)
+  if (subscriptionsByEvent!.size == 0) {
+    listenerSubscriptionMap.delete(listener)
+  }
+}
+
+function resetAudienceState(): void {
+  audienceList.value = [] as LiveUserInfoParam[]
+  audienceCount.value = 0
+  adminList.value = [] as LiveUserInfoParam[]
+  messageBannedUserList.value = [] as LiveUserInfoParam[]
+}
+
+// 对应 ListModifyType.REMOVE。沿用 listModifyUtils 的字面量比较，避免 UTS 枚举与 number 的转换歧义
+const LIST_MODIFY_REMOVE = 3
+
+function applyAudienceStatePayload(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'reset') {
+    resetAudienceState()
+  } else if (property == 'audienceList') {
+    const incoming = payload.getArray<LiveUserInfoParam>('audienceList') ?? ([] as LiveUserInfoParam[])
+    const modifyType = payload.getNumber('listModifyType')
+    const lengthBefore = audienceList.value.length
+    audienceList.value = mergeListByModifyType<LiveUserInfoParam>(audienceList.value, incoming, modifyType, (item: LiveUserInfoParam): string => { return keyOfUser(item) })
+    const lengthAfter = audienceList.value.length
+    // 实测：观众退房时 SDK 只下发 audienceList 的 REMOVE，不同步下发 audienceCount，
+    // 人数会卡在进房时的值。此处按本次实际移除数量扣减，而不是改用列表长度覆盖，
+    // 这样 audienceCount 仍以 SDK 总数为基数，列表可能被截断的大房间也能正确递减。
+    if (modifyType != null && modifyType! == LIST_MODIFY_REMOVE) {
+      const removed = lengthBefore - lengthAfter
+      if (removed > 0) audienceCount.value = Math.max(0, audienceCount.value - removed)
+    }
+    // 兜底：人数不应小于已知的列表长度
+    if (audienceCount.value < lengthAfter) audienceCount.value = lengthAfter
+  } else if (property == 'audienceCount') {
+    // SDK 显式下发的总数为权威基数，可能大于已拉取到的列表长度，直接采用
+    audienceCount.value = Math.max(0, payload.getNumber('audienceCount') ?? 0)
+  } else if (property == 'adminList') {
+    const incoming = payload.getArray<LiveUserInfoParam>('adminList') ?? ([] as LiveUserInfoParam[])
+    adminList.value = mergeListByModifyType<LiveUserInfoParam>(adminList.value, incoming, payload.getNumber('listModifyType'), (item: LiveUserInfoParam): string => { return keyOfUser(item) })
+  } else if (property == 'messageBannedUserList') {
+    const incoming = payload.getArray<LiveUserInfoParam>('messageBannedUserList') ?? ([] as LiveUserInfoParam[])
+    messageBannedUserList.value = mergeListByModifyType<LiveUserInfoParam>(messageBannedUserList.value, incoming, payload.getNumber('listModifyType'), (item: LiveUserInfoParam): string => { return keyOfUser(item) })
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  const stateText = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+  if (stateText.length == 0) return
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    stateList = JSON.parseArray<UTSJSONObject>(stateText)
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applyAudienceStatePayload(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_AUDIENCE_STATE, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applyAudienceStatePayload(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetAudienceState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type LiveAudienceStateExports = {
+  audienceList: Ref<LiveUserInfoParam[]>
+  audienceCount: Ref<number>
+  adminList: Ref<LiveUserInfoParam[]>
+  messageBannedUserList: Ref<LiveUserInfoParam[]>
+  fetchAudienceList: (params: FetchAudienceListOptions | null) => void
+  setAdministrator: (params: SetAdministratorOptions) => void
+  revokeAdministrator: (params: RevokeAdministratorOptions) => void
+  kickUserOutOfRoom: (params: KickUserOutOfRoomOptions) => void
+  disableSendMessage: (params: DisableSendMessageOptions) => void
+  addAudienceListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeAudienceListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+}
+
+export function useLiveAudienceState(liveID: string): LiveAudienceStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return {
+    audienceList: audienceList,
+    audienceCount: audienceCount,
+    adminList: adminList,
+    messageBannedUserList: messageBannedUserList,
+    fetchAudienceList: (params: FetchAudienceListOptions | null): void => { fetchAudienceList(params); },
+    setAdministrator: (params: SetAdministratorOptions): void => { setAdministrator(params); },
+    revokeAdministrator: (params: RevokeAdministratorOptions): void => { revokeAdministrator(params); },
+    kickUserOutOfRoom: (params: KickUserOutOfRoomOptions): void => { kickUserOutOfRoom(params); },
+    disableSendMessage: (params: DisableSendMessageOptions): void => { disableSendMessage(params); },
+    addAudienceListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addAudienceListener(liveID, eventName, listener); },
+    removeAudienceListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeAudienceListener(liveID, eventName, listener); },
+  } as LiveAudienceStateExports
+}
+
+export default useLiveAudienceState

@@ -1,0 +1,304 @@
+/**
+ * @module MessageListState
+ * 消息列表状态管理（由 tuikit-atomic-x/state/chat/MessageListState.ts 迁移为 UTS）。
+ *
+ * chat 侧走的是 HybridBridge（callAPI / addListener），不是 room、live 用的 EngineBridge invoke，
+ * 所以这里的 store 需要显式 createStore，并按 conversationID 维护实例。
+ *
+ * 与 TS 版的差异：
+ * 1. 只实现教育场景已接入的能力：messageList 订阅、messageEvent 订阅、首屏拉取。
+ *    加载更多、删除、转发、已读回执暂不迁移。
+ * 2. `messageListOnEvent(handler) => 取消函数` 改为 `subscribeMessageEvent(handler) => 订阅ID`
+ *    加 `unsubscribeMessageEvent(id)`，避免在 UTS 里把函数当返回值存取。
+ * 3. MessageInfo 的 payload 多态在这里拍平成 textContent / customData。
+ */
+import { ref, type Ref } from 'vue'
+import { callAPI, addListener, type HybridListenerOptions } from '@/uni_modules/tuikit-atomicx-uvue'
+import {
+  parseJsonObject,
+  readNestedArray,
+  readNestedObject,
+  readBoolean,
+  readNumber,
+  readString
+} from '../../utils/roomParsers'
+import {
+  ConversationType,
+  MessageEvent,
+  MessageEventType,
+  MessageInfo,
+  MessageSenderInfo,
+  MessageStatus,
+  MessageType
+} from '../../types/chat/message'
+
+const STORE_NAME: string = 'MessageList'
+const DEFAULT_PAGE_COUNT: number = 20
+
+// ==================== 解析 ====================
+
+function toMessageStatus(value: number): MessageStatus {
+  if (value == 1) return MessageStatus.SENDING
+  if (value == 2) return MessageStatus.SEND_SUCCESS
+  if (value == 3) return MessageStatus.SEND_FAIL
+  if (value == 4) return MessageStatus.REVOKED
+  if (value == 5) return MessageStatus.DELETED
+  if (value == 6) return MessageStatus.LOCAL_IMPORTED
+  if (value == 7) return MessageStatus.VIOLATION
+  return MessageStatus.INIT
+}
+
+function toMessageType(value: number): MessageType {
+  if (value == 1) return MessageType.TEXT
+  if (value == 2) return MessageType.IMAGE
+  if (value == 3) return MessageType.VIDEO
+  if (value == 4) return MessageType.AUDIO
+  if (value == 5) return MessageType.FILE
+  if (value == 6) return MessageType.FACE
+  if (value == 7) return MessageType.TIPS
+  if (value == 8) return MessageType.CUSTOM
+  if (value == 9) return MessageType.MERGED
+  if (value == 10) return MessageType.STREAM
+  return MessageType.UNKNOWN
+}
+
+function toConversationType(value: number): ConversationType {
+  if (value == 1) return ConversationType.C2C
+  if (value == 2) return ConversationType.Group
+  return ConversationType.Unknown
+}
+
+function emptySender(): MessageSenderInfo {
+  return { userID: '', avatarURL: '', nickname: '', friendRemark: '', nameCard: '' } as MessageSenderInfo
+}
+
+function parseSender(source: UTSJSONObject | null): MessageSenderInfo {
+  if (source == null) {
+    return emptySender()
+  }
+  return {
+    userID: readString(source!, 'userID'),
+    avatarURL: readString(source!, 'avatarURL'),
+    nickname: readString(source!, 'nickname'),
+    friendRemark: readString(source!, 'friendRemark'),
+    nameCard: readString(source!, 'nameCard')
+  } as MessageSenderInfo
+}
+
+function parseMessage(source: UTSJSONObject): MessageInfo {
+  const payload = readNestedObject(source, 'messagePayload')
+  let textContent: string = ''
+  let customData: string = ''
+  let customDescription: string = ''
+  if (payload != null) {
+    textContent = readString(payload!, 'text')
+    customData = readString(payload!, 'customData')
+    customDescription = readString(payload!, 'description')
+  }
+  return {
+    msgID: readString(source, 'msgID'),
+    status: toMessageStatus(readNumber(source, 'status')),
+    timestamp: readNumber(source, 'timestamp'),
+    sequence: readNumber(source, 'sequence'),
+    from: parseSender(readNestedObject(source, 'from')),
+    to: readString(source, 'to'),
+    isSentBySelf: readBoolean(source, 'isSentBySelf'),
+    conversationType: toConversationType(readNumber(source, 'conversationType')),
+    messageType: toMessageType(readNumber(source, 'messageType')),
+    textContent: textContent,
+    customData: customData,
+    customDescription: customDescription,
+    isPinned: readBoolean(source, 'isPinned')
+  } as MessageInfo
+}
+
+function parseMessageArray(raw: UTSJSONObject[] | null): MessageInfo[] {
+  const result: MessageInfo[] = []
+  if (raw == null) {
+    return result
+  }
+  raw!.forEach((item: UTSJSONObject) => {
+    result.push(parseMessage(item))
+  })
+  return result
+}
+
+function toMessageEventType(value: string): MessageEventType {
+  return value == 'OnReceiveNewMessage' ? MessageEventType.OnReceiveNewMessage : MessageEventType.Unknown
+}
+
+// ==================== 实例 ====================
+
+type MessageEventHandler = (event: MessageEvent) => void
+
+type MessageListInstance = {
+  instanceID: string
+  conversationID: string
+  messageList: Ref<MessageInfo[]>
+  // value 用 Array 包装以满足 UTS Map 的泛型约束（裸函数类型不满足 class 约束）
+  handlers: Map<string, Array<MessageEventHandler>>
+  bound: boolean
+}
+
+const instanceMap: Map<string, MessageListInstance> = new Map<string, MessageListInstance>()
+
+let handlerSeed: number = 0
+
+function buildInstanceID(conversationID: string): string {
+  return JSON.stringify({ storeName: STORE_NAME, conversationID: conversationID }) ?? conversationID
+}
+
+function dispatchMessageEvent(instance: MessageListInstance, event: MessageEvent): void {
+  instance.handlers.forEach((list: Array<MessageEventHandler>, id: string) => {
+    list.forEach((handler: MessageEventHandler) => {
+      try {
+        handler(event)
+      } catch (e) {
+        console.error(`[MessageListState] event handler error (${id}):`, e)
+      }
+    })
+  })
+}
+
+function bindInstanceEvent(instance: MessageListInstance): void {
+  if (instance.bound) {
+    return
+  }
+  instance.bound = true
+
+  const listParams = {
+    createStoreParams: instance.instanceID,
+    conversationID: instance.conversationID
+  }
+  const listOptions: HybridListenerOptions = {
+    type: '',
+    store: STORE_NAME,
+    name: 'messageList',
+    listenerID: 'education',
+    params: listParams
+  }
+  addListener(listOptions, (data: string) => {
+    const payload = parseJsonObject(data)
+    if (payload == null) return
+    // messageList 在不同端可能是数组，也可能是被二次序列化的 JSON 字符串，两种都要接
+    instance.messageList.value = parseMessageArray(readNestedArray(payload!, 'messageList'))
+  })
+
+  const eventParams = {
+    createStoreParams: instance.instanceID,
+    conversationID: instance.conversationID
+  }
+  const eventOptions: HybridListenerOptions = {
+    type: '',
+    store: STORE_NAME,
+    name: 'messageEvent',
+    listenerID: 'education',
+    params: eventParams
+  }
+  addListener(eventOptions, (data: string) => {
+    const payload = parseJsonObject(data)
+    if (payload == null) return
+    const eventType = toMessageEventType(readString(payload!, 'eventType'))
+    // data 字段在不同端可能是对象或 JSON 字符串，readNestedObject 两种都兼容
+    const dataObject = readNestedObject(payload!, 'data')
+    const messageRaw = dataObject != null ? readNestedObject(dataObject!, 'message') : null
+    dispatchMessageEvent(instance, {
+      eventType: eventType,
+      message: messageRaw != null ? parseMessage(messageRaw!) : null
+    } as MessageEvent)
+  })
+}
+
+function loadMessages(instance: MessageListInstance): void {
+  // option 必须带齐 messageListType(HISTORY=0) 与 direction(OLDER=0)，
+  // 原生缺字段时不会回退到历史消息，首屏会拉空
+  const loadOption: string = JSON.stringify({
+    messageListType: 0,
+    direction: 0,
+    pageCount: DEFAULT_PAGE_COUNT
+  }) ?? '{}'
+  const options = {
+    api: 'loadMessages',
+    params: {
+      createStoreParams: instance.instanceID,
+      option: loadOption
+    }
+  }
+  callAPI(JSON.stringify(options) ?? '{}', (result: string) => {
+    const parsed = parseJsonObject(result)
+    const code: number = parsed != null ? readNumber(parsed!, 'code') : -1
+    if (code != 0) {
+      console.error(`[MessageListState] loadMessages failed: ${result}`)
+    }
+  })
+}
+
+function createInstance(conversationID: string): MessageListInstance {
+  const instance: MessageListInstance = {
+    instanceID: buildInstanceID(conversationID),
+    conversationID: conversationID,
+    messageList: ref<MessageInfo[]>([] as MessageInfo[]),
+    handlers: new Map<string, Array<MessageEventHandler>>(),
+    bound: false
+  }
+
+  const options = {
+    api: 'createStore',
+    params: {
+      createStoreParams: instance.instanceID,
+      conversationID: conversationID
+    }
+  }
+
+  callAPI(JSON.stringify(options) ?? '{}', (response: string) => {
+    const result = parseJsonObject(response)
+    const code: number = result != null ? readNumber(result!, 'code') : -1
+    if (code != 0) {
+      console.error(`[MessageListState] createStore failed: ${response}`)
+      return
+    }
+    bindInstanceEvent(instance)
+    if (conversationID.length > 0) {
+      loadMessages(instance)
+    }
+  })
+
+  return instance
+}
+
+function getInstance(conversationID: string): MessageListInstance {
+  const key = buildInstanceID(conversationID)
+  const cached = instanceMap.get(key)
+  if (cached != null) {
+    return cached!
+  }
+  const created = createInstance(conversationID)
+  instanceMap.set(key, created)
+  return created
+}
+
+// ==================== Hook ====================
+
+export type MessageListStateExports = {
+  messageList: Ref<MessageInfo[]>
+  subscribeMessageEvent: (handler: MessageEventHandler) => string
+  unsubscribeMessageEvent: (subscriptionID: string) => void
+}
+
+export function useMessageListState(conversationID: string): MessageListStateExports {
+  const instance = getInstance(conversationID)
+  return {
+    messageList: instance.messageList,
+    subscribeMessageEvent: (handler: MessageEventHandler): string => {
+      handlerSeed = handlerSeed + 1
+      const subscriptionID: string = `msgEvent_${handlerSeed}`
+      instance.handlers.set(subscriptionID, [handler])
+      return subscriptionID
+    },
+    unsubscribeMessageEvent: (subscriptionID: string): void => {
+      instance.handlers.delete(subscriptionID)
+    }
+  } as MessageListStateExports
+}
+
+export default useMessageListState

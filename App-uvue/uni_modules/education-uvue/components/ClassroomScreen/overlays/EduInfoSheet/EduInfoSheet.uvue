@@ -1,0 +1,135 @@
+<template>
+  <EduSheet :open="open" :title="title" :card-width="330" :card-border="true" @close="closeSheet">
+    <scroll-view class="info-scroll" direction="vertical" :show-scrollbar="false" :style="{ height: scrollHeight + 'px' }">
+    <view class="info-body" :class="landscape ? 'info-body-card' : 'info-body-bottom'">
+      <view class="info-row" :class="'info-row-' + theme">
+        <text class="info-label" :class="'info-label-' + theme">{{ titleLabel }}</text>
+        <text class="info-value info-clip" :class="'info-value-' + theme">{{ roomName }}</text>
+      </view>
+      <view class="info-row" :class="'info-row-' + theme">
+        <text class="info-label" :class="'info-label-' + theme">{{ timeLabel }}</text>
+        <text class="info-value info-clip" :class="'info-value-' + theme">{{ whenText }}</text>
+      </view>
+      <view class="info-row" :class="'info-row-' + theme">
+        <text class="info-label" :class="'info-label-' + theme">{{ durationLabel }}</text>
+        <text class="info-value info-clip" :class="'info-value-' + theme">{{ durationText }}</text>
+      </view>
+      <view class="info-row" :class="[hasLink ? '' : 'info-row-last', 'info-row-' + theme]">
+        <text class="info-label" :class="'info-label-' + theme">{{ idLabel }}</text>
+        <view class="info-room">
+          <text class="info-value info-clip" :class="'info-value-' + theme">{{ roomIdText }}</text>
+          <view class="info-copy" @click="copyRoomID">
+            <image class="info-copy-icon" :src="idCopyIcon" mode="aspectFit"></image>
+          </view>
+        </view>
+      </view>
+      <view v-if="hasLink" class="info-row info-row-last" :class="'info-row-' + theme">
+        <text class="info-label" :class="'info-label-' + theme">{{ linkLabel }}</text>
+        <view class="info-room">
+          <text class="info-value info-clip" :class="'info-value-' + theme">{{ roomLink }}</text>
+          <view class="info-copy" @click="copyRoomLink">
+            <image class="info-copy-icon" :src="linkCopyIcon" mode="aspectFit"></image>
+          </view>
+        </view>
+      </view>
+    </view>
+    </scroll-view>
+  </EduSheet>
+</template>
+
+<script setup lang="uts">
+import { computed, ref } from 'vue'
+import { t, translateWithParams } from '../../../../i18n/index.uts'
+import { getThemedIcon } from '../../../../utils/iconSrc.uts'
+import { buildCourseLink, hasCourseLink } from '../../../../utils/courseLink.uts'
+import { formatClassWhen, formatRoomIdGroups } from '../../../../utils/scheduleTime.uts'
+import EduSheet from '../EduSheet/EduSheet.uvue'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { useClassroomState } from '../../../../state/classroomState.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+import { OVERLAY_INFO, useOverlayState } from '../../../../state/overlayState.uts'
+
+const COPIED_RESET_MS: number = 1800
+const KEY_ID: string = 'id'
+const KEY_LINK: string = 'link'
+const EMPTY_TEXT: string = '—'
+const ROW_COUNT_WITH_LINK: number = 5
+const ROW_COUNT_NO_LINK: number = 4
+const ROW_HEIGHT: number = 40
+const PAD_CARD: number = 24
+const PAD_BOTTOM: number = 16
+const EDGE_GAP: number = 8
+const PORTRAIT_RESERVED: number = 160
+
+const settings = useEduSettings()
+const theme = settings.theme
+const classroom = useClassroomState()
+const metrics = useWindowMetrics()
+const overlay = useOverlayState()
+
+const copiedKey = ref<string>('')
+let copiedTimer: number = 0
+
+const open = computed((): boolean => overlay.current.value == OVERLAY_INFO)
+const landscape = metrics.landscape
+
+const hasLink = computed((): boolean => hasCourseLink())
+
+const scrollHeight = computed((): number => {
+  const box = metrics.box.value
+  const rows: number = hasLink.value ? ROW_COUNT_WITH_LINK : ROW_COUNT_NO_LINK
+  const content: number = rows * ROW_HEIGHT + (landscape.value ? PAD_CARD : PAD_BOTTOM)
+  const room: number = landscape.value ? box.height - metrics.anchorTop.value - EDGE_GAP - 2 : box.height - PORTRAIT_RESERVED
+  return Math.max(0, Math.min(content, room))
+})
+
+const roomName = computed((): string => (settings.roomName.value.length > 0 ? settings.roomName.value : t('education.info.untitled')))
+const roomIdRaw = classroom.roomID
+const roomIdText = computed((): string => formatRoomIdGroups(roomIdRaw.value))
+const roomLink = computed((): string => buildCourseLink(roomIdRaw.value))
+const whenText = computed((): string => (settings.startAt.value > 0 ? formatClassWhen(settings.startAt.value, settings.durationMinutes.value) : EMPTY_TEXT))
+const durationText = computed((): string => (
+  settings.durationMinutes.value > 0
+    ? translateWithParams('education.info.minutes', ['count'], [settings.durationMinutes.value.toString()])
+    : EMPTY_TEXT
+))
+
+const title = computed((): string => t('education.info.sheet'))
+const titleLabel = computed((): string => t('education.info.title'))
+const timeLabel = computed((): string => t('education.info.time'))
+const durationLabel = computed((): string => t('education.info.duration'))
+const idLabel = computed((): string => t('education.info.roomId'))
+const linkLabel = computed((): string => t('education.info.roomLink'))
+const idCopyIcon = computed((): string => getThemedIcon(theme.value, copiedKey.value == KEY_ID ? 'check' : 'copy'))
+const linkCopyIcon = computed((): string => getThemedIcon(theme.value, copiedKey.value == KEY_LINK ? 'check' : 'copy'))
+
+const closeSheet = (): void => {
+  overlay.close()
+}
+
+const copyText = (key: string, text: string): void => {
+  uni.setClipboardData({
+    data: text,
+    showToast: false,
+    success: (): void => {
+      copiedKey.value = key
+      clearTimeout(copiedTimer)
+      copiedTimer = setTimeout((): void => {
+        copiedKey.value = ''
+      }, COPIED_RESET_MS)
+    }
+  })
+}
+
+const copyRoomID = (): void => {
+  copyText(KEY_ID, roomIdRaw.value)
+}
+
+const copyRoomLink = (): void => {
+  copyText(KEY_LINK, roomLink.value)
+}
+</script>
+
+<style lang="scss">
+@import './EduInfoSheet.scss';
+</style>

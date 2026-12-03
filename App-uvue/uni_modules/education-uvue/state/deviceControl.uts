@@ -1,0 +1,68 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { computed, type ComputedRef } from 'vue'
+import { t } from '../i18n/index.uts'
+import { useClassroomState } from './classroomState.uts'
+import { useClassroomActions } from './classroomActions.uts'
+import { useFaultState } from './faultState.uts'
+import { showEduToast } from './eduToast.uts'
+import { DEVICE_CAMERA, DEVICE_MIC, FAULT_NONE } from './types.uts'
+
+export type DeviceControl = {
+  micOn: ComputedRef<boolean>
+  micVolume: ComputedRef<number>
+  cameraOn: ComputedRef<boolean>
+  micFaulty: ComputedRef<boolean>
+  cameraFaulty: ComputedRef<boolean>
+  toggleMic: () => void
+  toggleCamera: () => void
+}
+
+let instance: DeviceControl | null = null
+
+function buildDeviceControl(): DeviceControl {
+  const classroom = useClassroomState()
+  const actions = useClassroomActions()
+  const fault = useFaultState()
+
+  return {
+    micOn: classroom.localMicOn,
+    micVolume: classroom.localMicVolume,
+    cameraOn: classroom.localCameraOn,
+    micFaulty: computed((): boolean => fault.micFault.value != FAULT_NONE),
+    cameraFaulty: computed((): boolean => fault.cameraFault.value != FAULT_NONE),
+    toggleMic: (): void => {
+      if (fault.micFault.value != FAULT_NONE) {
+        fault.openFor(DEVICE_MIC)
+        return
+      }
+      if (!classroom.localMicOn.value && classroom.allMicrophoneDisabled.value) {
+        showEduToast(t('education.toast.allMuted'))
+        return
+      }
+      actions.toggleMic()
+    },
+    toggleCamera: (): void => {
+      if (fault.cameraFault.value != FAULT_NONE) {
+        fault.openFor(DEVICE_CAMERA)
+        return
+      }
+      if (!classroom.localCameraOn.value && classroom.allCameraDisabled.value) {
+        showEduToast(t('education.toast.allCameraOff'))
+        return
+      }
+      actions.toggleCamera()
+    }
+  } as DeviceControl
+}
+
+export function useDeviceControl(): DeviceControl {
+  if (instance != null) {
+    return instance!
+  }
+  let created: DeviceControl | null = null
+  runInSingletonScope((): void => {
+    created = buildDeviceControl()
+  })
+  instance = created
+  return created!
+}

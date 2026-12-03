@@ -1,0 +1,474 @@
+/**
+ * @module LiveSeatState
+ * 直播间麦位管理（由 tuikit-atomicx-uvue/state/live/LiveSeatState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core LiveSeatStore，经 EngineBridge invoke / query / subscribe 交互。
+ * 注：canvas 与 seatList 为两条独立推送，用同帧批量合并保证 UI 一致（原 Promise 微任务改为 setTimeout 宏任务）。
+ */
+import { ref, type Ref } from 'vue'
+import { getActiveLiveID, registerActiveLiveListener } from './LiveListState'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { TakeSeatMode } from '../../types/live/liveList'
+import { TakeSeatModeValue } from '../../types/live/enumValues'
+import { AVStatistics, CloseRemoteCameraOptions, CloseRemoteMicrophoneOptions, DeviceControlPolicy, FeaturedHostOptions, KickUserOutOfSeatOptions, LeaveSeatOptions, LiveCanvasParams, LockSeatOptions, MoveSeatPolicy, MoveUserToSeatOptions, MuteMicrophoneOptions, OpenRemoteCameraOptions, OpenRemoteMicrophoneOptions, SeatInfo, SetSeatModeOptions, TakeSeatOptions, UnlockSeatOptions, UnmuteMicrophoneOptions } from '../../types/live/liveSeat'
+
+const API_TAKE_SEAT = 'SeatModule.takeSeat'
+const API_LEAVE_SEAT = 'SeatModule.leaveSeat'
+const API_MUTE_MICROPHONE = 'SeatModule.muteMicrophone'
+const API_UNMUTE_MICROPHONE = 'SeatModule.unmuteMicrophone'
+const API_KICK_USER_OUT_OF_SEAT = 'SeatModule.kickUserOutOfSeat'
+const API_MOVE_USER_TO_SEAT = 'SeatModule.moveUserToSeat'
+const API_SET_SEAT_MODE = 'SeatModule.setSeatMode'
+const API_SET_FEATURED_HOST = 'SeatModule.setFeaturedHost'
+const API_REVOKE_FEATURED_HOST = 'SeatModule.revokeFeaturedHost'
+const API_LOCK_SEAT = 'SeatModule.lockSeat'
+const API_UNLOCK_SEAT = 'SeatModule.unlockSeat'
+const API_OPEN_REMOTE_CAMERA = 'SeatModule.openRemoteCamera'
+const API_CLOSE_REMOTE_CAMERA = 'SeatModule.closeRemoteCamera'
+const API_OPEN_REMOTE_MICROPHONE = 'SeatModule.openRemoteMicrophone'
+const API_CLOSE_REMOTE_MICROPHONE = 'SeatModule.closeRemoteMicrophone'
+const API_QUERY_STATE = 'SeatModule.queryState'
+const CH_SEAT_EVENT = 'SeatModule.event'
+const CH_SEAT_STATE = 'SeatModule.stateChanged'
+const CH_USER_VOLUME = 'AtomicPlayer.userVolumeChanged'
+const REGISTER_KEY = 'LiveSeatState'
+
+/** 座位列表 */
+const seatList: Ref<SeatInfo[]> = ref<SeatInfo[]>([] as SeatInfo[])
+/** 画布信息 */
+const canvas: Ref<LiveCanvasParams | null> = ref<LiveCanvasParams | null>(null)
+
+/** 音视频统计信息列表 */
+const avStatistics: Ref<AVStatistics[]> = ref<AVStatistics[]>([] as AVStatistics[])
+/** 上麦模式 */
+const seatMode: Ref<TakeSeatMode> = ref<TakeSeatMode>(TakeSeatMode.FREE)
+
+function parseObject(json: string): UTSJSONObject | null {
+  if (json.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(json)
+  } catch (e) {
+    return null
+  }
+}
+
+function toVolumeMap(obj: UTSJSONObject): Map<string, number> {
+  const users = new Map<string, number>()
+  try {
+    const m = JSON.parse<Map<string, any | null>>(JSON.stringify(obj) ?? '{}')
+    if (m != null) {
+      m!.forEach((value: any | null, userID: string) => {
+        if (value != null && typeof value == 'number') {
+          users.set(userID, value as number)
+        } else {
+          users.set(userID, 0)
+        }
+      })
+    }
+  } catch (e) {}
+  return users
+}
+
+function resolveLiveID(liveID: string): string {
+  return liveID.length > 0 ? liveID : getActiveLiveID()
+}
+
+function takeSeat(params: TakeSeatOptions): void {
+  invokeAtomicApi(API_TAKE_SEAT, JSON.stringify({ seatIndex: params.seatIndex }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function leaveSeat(params: LeaveSeatOptions): void {
+  invokeAtomicApi(API_LEAVE_SEAT, '{}', resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function muteMicrophone(params: MuteMicrophoneOptions): void {
+  invokeAtomicApi(API_MUTE_MICROPHONE, '{}', resolveLiveID(params.liveID), (_code: number, _message: string, _data: string) => {})
+}
+
+function unmuteMicrophone(params: UnmuteMicrophoneOptions): void {
+  invokeAtomicApi(API_UNMUTE_MICROPHONE, '{}', resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function kickUserOutOfSeat(params: KickUserOutOfSeatOptions): void {
+  invokeAtomicApi(API_KICK_USER_OUT_OF_SEAT, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function moveUserToSeat(params: MoveUserToSeatOptions): void {
+  invokeAtomicApi(API_MOVE_USER_TO_SEAT, JSON.stringify({
+    userID: params.userID,
+    targetIndex: params.targetIndex,
+    policy: params.policy ?? MoveSeatPolicy.ABORT_WHEN_OCCUPIED,
+  }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function setSeatMode(params: SetSeatModeOptions): void {
+  invokeAtomicApi(API_SET_SEAT_MODE, JSON.stringify({ mode: params.mode }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function setFeaturedHost(params: FeaturedHostOptions): void {
+  invokeAtomicApi(API_SET_FEATURED_HOST, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function revokeFeaturedHost(params: FeaturedHostOptions): void {
+  invokeAtomicApi(API_REVOKE_FEATURED_HOST, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function lockSeat(params: LockSeatOptions): void {
+  invokeAtomicApi(API_LOCK_SEAT, JSON.stringify({ seatIndex: params.seatIndex }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function unlockSeat(params: UnlockSeatOptions): void {
+  invokeAtomicApi(API_UNLOCK_SEAT, JSON.stringify({ seatIndex: params.seatIndex }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function openRemoteCamera(params: OpenRemoteCameraOptions): void {
+  invokeAtomicApi(API_OPEN_REMOTE_CAMERA, JSON.stringify({
+    userID: params.userID,
+    policy: params.policy ?? DeviceControlPolicy.UNLOCK_ONLY,
+  }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function closeRemoteCamera(params: CloseRemoteCameraOptions): void {
+  invokeAtomicApi(API_CLOSE_REMOTE_CAMERA, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function openRemoteMicrophone(params: OpenRemoteMicrophoneOptions): void {
+  invokeAtomicApi(API_OPEN_REMOTE_MICROPHONE, JSON.stringify({
+    userID: params.userID,
+    policy: params.policy ?? DeviceControlPolicy.UNLOCK_ONLY,
+  }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function closeRemoteMicrophone(params: CloseRemoteMicrophoneOptions): void {
+  invokeAtomicApi(API_CLOSE_REMOTE_MICROPHONE, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+type ListenerCallback = (eventData: string) => void
+const listenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+
+function addLiveSeatEventListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  let subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) {
+    subscriptionsByEvent = new Map<string, string>()
+  }
+  if (subscriptionsByEvent!.has(eventName)) return
+
+  const targetLiveID = resolveLiveID(liveID)
+  const subscriptionID = subscribeAtomicEvent(CH_SEAT_EVENT, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    if (id != targetLiveID) return
+    if ((payload!.getString('type') ?? '') == eventName) {
+      listener(JSON.stringify(payload!))
+    }
+  })
+  subscriptionsByEvent!.set(eventName, subscriptionID)
+  listenerSubscriptionMap.set(listener, subscriptionsByEvent!)
+}
+
+function removeLiveSeatEventListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  const subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) return
+  const subscriptionID = subscriptionsByEvent!.get(eventName)
+  if (subscriptionID == null) return
+  unsubscribeAtomicEvent(subscriptionID!)
+  subscriptionsByEvent!.delete(eventName)
+  if (subscriptionsByEvent!.size == 0) {
+    listenerSubscriptionMap.delete(listener)
+  }
+}
+
+// canvas 与 seatList 两条独立推送的同帧合并
+let pendingCanvas: LiveCanvasParams | null = null
+let pendingSeatList: SeatInfo[] | null = null
+let seatBatchScheduled = false
+
+function flushSeatBatch(): void {
+  seatBatchScheduled = false
+  if (pendingCanvas != null) {
+    canvas.value = pendingCanvas
+    pendingCanvas = null
+  }
+  if (pendingSeatList != null) {
+    seatList.value = pendingSeatList!
+    pendingSeatList = null
+  }
+}
+
+function scheduleSeatBatch(): void {
+  if (seatBatchScheduled) return
+  seatBatchScheduled = true
+  setTimeout(() => {
+    flushSeatBatch()
+  }, 0)
+}
+
+function resetSeatState(): void {
+  pendingCanvas = null
+  pendingSeatList = null
+  seatList.value = [] as SeatInfo[]
+  canvas.value = null
+  speakingUsers.value = null
+  avStatistics.value = [] as AVStatistics[]
+  seatMode.value = TakeSeatMode.FREE
+}
+
+function applySeatState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  const modifyType = payload.getNumber('listModifyType')
+  if (property == 'reset') {
+    resetSeatState()
+  } else if (property == 'seatList') {
+    const incoming = payload.getArray<SeatInfo>('seatList') ?? ([] as SeatInfo[])
+    const baseList = pendingSeatList != null ? pendingSeatList! : seatList.value
+    pendingSeatList = mergeListByModifyType<SeatInfo>(baseList, incoming, modifyType, (item: SeatInfo): string => item.index.toString())
+    scheduleSeatBatch()
+  } else if (property == 'canvas') {
+    const cObj = payload.getJSON('canvas')
+    if (cObj != null) {
+      pendingCanvas = {
+        w: cObj!.getNumber('w') ?? 0,
+        h: cObj!.getNumber('h') ?? 0,
+        templateID: cObj!.getNumber('templateID') ?? 0,
+      } as LiveCanvasParams
+      scheduleSeatBatch()
+    }
+  } else if (property == 'speakingUsers') {
+    const obj = payload.getJSON('speakingUsers')
+    if (obj != null) {
+      speakingUsers.value = toVolumeMap(obj!)
+    }
+  } else if (property == 'avStatistics') {
+    const incoming = payload.getArray<AVStatistics>('avStatistics') ?? ([] as AVStatistics[])
+    avStatistics.value = mergeListByModifyType<AVStatistics>(avStatistics.value, incoming, modifyType, (item: AVStatistics): string => item.userID)
+  } else if (property == 'seatMode') {
+    const m = payload.getNumber('seatMode')
+    if (m != null) {
+      seatMode.value = m! == TakeSeatModeValue.APPLY ? TakeSeatMode.APPLY : TakeSeatMode.FREE
+    }
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    const stateJson = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+    if (stateJson.length > 0) {
+      stateList = JSON.parseArray<UTSJSONObject>(stateJson)
+    }
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applySeatState(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let volumeSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindVolumeEvent(): void {
+  if (volumeSubscriptionID.length > 0) return
+  volumeSubscriptionID = subscribeAtomicEvent(CH_USER_VOLUME, (id: string, jsonData: string) => {
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    const volumeMap = payload!.getJSON('volumeMap')
+    if (volumeMap == null) return
+    speakingUsers.value = toVolumeMap(volumeMap!)
+  })
+}
+
+function bindEvent(): void {
+  bindVolumeEvent()
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_SEAT_STATE, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applySeatState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (volumeSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(volumeSubscriptionID)
+    volumeSubscriptionID = ''
+  }
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetSeatState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type LiveSeatStateExports = {
+  seatList: Ref<SeatInfo[]>
+  canvas: Ref<LiveCanvasParams | null>
+  speakingUsers: Ref<Map<string, number> | null>
+  avStatistics: Ref<AVStatistics[]>
+  seatMode: Ref<TakeSeatMode>
+  takeSeat: (params: TakeSeatOptions) => void
+  leaveSeat: (params: LeaveSeatOptions) => void
+  muteMicrophone: (params: MuteMicrophoneOptions) => void
+  unmuteMicrophone: (params: UnmuteMicrophoneOptions) => void
+  kickUserOutOfSeat: (params: KickUserOutOfSeatOptions) => void
+  moveUserToSeat: (params: MoveUserToSeatOptions) => void
+  setSeatMode: (params: SetSeatModeOptions) => void
+  setFeaturedHost: (params: FeaturedHostOptions) => void
+  revokeFeaturedHost: (params: FeaturedHostOptions) => void
+  lockSeat: (params: LockSeatOptions) => void
+  unlockSeat: (params: UnlockSeatOptions) => void
+  openRemoteCamera: (params: OpenRemoteCameraOptions) => void
+  closeRemoteCamera: (params: CloseRemoteCameraOptions) => void
+  openRemoteMicrophone: (params: OpenRemoteMicrophoneOptions) => void
+  closeRemoteMicrophone: (params: CloseRemoteMicrophoneOptions) => void
+  addLiveSeatEventListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeLiveSeatEventListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+}
+
+export function useLiveSeatState(liveID: string): LiveSeatStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return {
+    seatList: seatList,
+    canvas: canvas,
+    speakingUsers: speakingUsers,
+    avStatistics: avStatistics,
+    seatMode: seatMode,
+    takeSeat: (params: TakeSeatOptions): void => { takeSeat(params); },
+    leaveSeat: (params: LeaveSeatOptions): void => { leaveSeat(params); },
+    muteMicrophone: (params: MuteMicrophoneOptions): void => { muteMicrophone(params); },
+    unmuteMicrophone: (params: UnmuteMicrophoneOptions): void => { unmuteMicrophone(params); },
+    kickUserOutOfSeat: (params: KickUserOutOfSeatOptions): void => { kickUserOutOfSeat(params); },
+    moveUserToSeat: (params: MoveUserToSeatOptions): void => { moveUserToSeat(params); },
+    setSeatMode: (params: SetSeatModeOptions): void => { setSeatMode(params); },
+    setFeaturedHost: (params: FeaturedHostOptions): void => { setFeaturedHost(params); },
+    revokeFeaturedHost: (params: FeaturedHostOptions): void => { revokeFeaturedHost(params); },
+    lockSeat: (params: LockSeatOptions): void => { lockSeat(params); },
+    unlockSeat: (params: UnlockSeatOptions): void => { unlockSeat(params); },
+    openRemoteCamera: (params: OpenRemoteCameraOptions): void => { openRemoteCamera(params); },
+    closeRemoteCamera: (params: CloseRemoteCameraOptions): void => { closeRemoteCamera(params); },
+    openRemoteMicrophone: (params: OpenRemoteMicrophoneOptions): void => { openRemoteMicrophone(params); },
+    closeRemoteMicrophone: (params: CloseRemoteMicrophoneOptions): void => { closeRemoteMicrophone(params); },
+    addLiveSeatEventListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addLiveSeatEventListener(liveID, eventName, listener); },
+    removeLiveSeatEventListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeLiveSeatEventListener(liveID, eventName, listener); },
+  } as LiveSeatStateExports
+}
+
+export default useLiveSeatState
+/** 正在说话的用户列表（userID -> 音量） */
+const speakingUsers: Ref<Map<string, number> | null> = ref<Map<string, number> | null>(null)

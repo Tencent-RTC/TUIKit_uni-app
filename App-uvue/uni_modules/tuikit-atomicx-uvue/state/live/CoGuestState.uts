@@ -1,0 +1,367 @@
+/**
+ * @module CoGuestState
+ * 直播连麦管理（由 tuikit-atomicx-uvue/state/live/CoGuestState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core CoGuestStore，经 EngineBridge invoke / query / subscribe 交互。
+ */
+import { ref, type Ref } from 'vue'
+import { getActiveLiveID, registerActiveLiveListener, applySeatLayoutTemplate } from './LiveListState'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { AcceptApplicationOptions, AcceptInvitationOptions, ApplyForSeatOptions, CancelApplicationOptions, CancelInvitationOptions, DisconnectOptions, InviteToSeatOptions, RejectApplicationOptions, RejectInvitationOptions, SetLayoutTemplateOptions } from '../../types/live/coGuest'
+import { LiveUserInfoParam } from '../../types/live/liveList'
+import { SeatUserInfoParam } from '../../types/live/liveSeat'
+
+const API_APPLY_FOR_SEAT = 'CoGuestModule.applyForSeat'
+const API_CANCEL_APPLICATION = 'CoGuestModule.cancelApplication'
+const API_ACCEPT_APPLICATION = 'CoGuestModule.acceptApplication'
+const API_REJECT_APPLICATION = 'CoGuestModule.rejectApplication'
+const API_INVITE_TO_SEAT = 'CoGuestModule.inviteToSeat'
+const API_CANCEL_INVITATION = 'CoGuestModule.cancelInvitation'
+const API_ACCEPT_INVITATION = 'CoGuestModule.acceptInvitation'
+const API_REJECT_INVITATION = 'CoGuestModule.rejectInvitation'
+const API_DISCONNECT = 'CoGuestModule.disconnect'
+const API_SET_LAYOUT_TEMPLATE = 'CoGuestModule.setLayoutTemplate'
+const API_QUERY_STATE = 'CoGuestModule.queryState'
+const CH_CO_GUEST_EVENT = 'CoGuestModule.event'
+const CH_CO_GUEST_STATE = 'CoGuestModule.stateChanged'
+const REGISTER_KEY = 'CoGuestState'
+
+/** 已连接的连麦嘉宾列表 */
+const connected: Ref<SeatUserInfoParam[]> = ref<SeatUserInfoParam[]>([] as SeatUserInfoParam[])
+/** 被邀请上麦的用户列表 */
+const invitees: Ref<LiveUserInfoParam[]> = ref<LiveUserInfoParam[]>([] as LiveUserInfoParam[])
+/** 申请上麦的用户列表 */
+const applicants: Ref<LiveUserInfoParam[]> = ref<LiveUserInfoParam[]>([] as LiveUserInfoParam[])
+/** 可邀请上麦的候选用户列表 */
+const candidates: Ref<LiveUserInfoParam[]> = ref<LiveUserInfoParam[]>([] as LiveUserInfoParam[])
+
+type ListenerCallback = (eventData: string) => void
+const hostListenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+const guestListenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+
+function parseObject(json: string): UTSJSONObject | null {
+  if (json.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(json)
+  } catch (e) {
+    return null
+  }
+}
+
+function resolveLiveID(liveID: string): string {
+  return liveID.length > 0 ? liveID : getActiveLiveID()
+}
+
+function keyOfLiveUser(item: LiveUserInfoParam): string {
+  return item.userID ?? ''
+}
+
+function keyOfSeatUser(item: SeatUserInfoParam): string {
+  return item.userID ?? ''
+}
+
+function applyForSeat(params: ApplyForSeatOptions): void {
+  invokeAtomicApi(API_APPLY_FOR_SEAT, JSON.stringify({
+    seatIndex: params.seatIndex,
+    timeout: params.timeout,
+    extraInfo: params.extraInfo ?? '',
+  }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function cancelApplication(params: CancelApplicationOptions): void {
+  invokeAtomicApi(API_CANCEL_APPLICATION, '{}', resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function acceptApplication(params: AcceptApplicationOptions): void {
+  invokeAtomicApi(API_ACCEPT_APPLICATION, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function rejectApplication(params: RejectApplicationOptions): void {
+  invokeAtomicApi(API_REJECT_APPLICATION, JSON.stringify({ userID: params.userID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function inviteToSeat(params: InviteToSeatOptions): void {
+  invokeAtomicApi(API_INVITE_TO_SEAT, JSON.stringify({
+    inviteeID: params.inviteeID,
+    seatIndex: params.seatIndex,
+    timeout: params.timeout,
+    extraInfo: params.extraInfo ?? '',
+  }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function cancelInvitation(params: CancelInvitationOptions): void {
+  invokeAtomicApi(API_CANCEL_INVITATION, JSON.stringify({ inviteeID: params.inviteeID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function acceptInvitation(params: AcceptInvitationOptions): void {
+  invokeAtomicApi(API_ACCEPT_INVITATION, JSON.stringify({ inviterID: params.inviterID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function rejectInvitation(params: RejectInvitationOptions): void {
+  invokeAtomicApi(API_REJECT_INVITATION, JSON.stringify({ inviterID: params.inviterID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function disconnect(params: DisconnectOptions): void {
+  invokeAtomicApi(API_DISCONNECT, '{}', resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function setLayoutTemplate(params: SetLayoutTemplateOptions): void {
+  const targetLiveID = resolveLiveID(params.liveID)
+  invokeAtomicApi(API_SET_LAYOUT_TEMPLATE, JSON.stringify({ templateId: params.templateID }), targetLiveID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      applySeatLayoutTemplate(targetLiveID, params.templateID)
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function addEventListenerOf(
+  subscriptionMap: Map<ListenerCallback, Map<string, string>>,
+  liveID: string,
+  eventName: string,
+  listener: ListenerCallback
+): void {
+  let subscriptionsByEvent = subscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) {
+    subscriptionsByEvent = new Map<string, string>()
+  }
+  if (subscriptionsByEvent!.has(eventName)) return
+
+  const targetLiveID = resolveLiveID(liveID)
+  const subscriptionID = subscribeAtomicEvent(CH_CO_GUEST_EVENT, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    if (id != targetLiveID) return
+    if ((payload!.getString('type') ?? '') == eventName) {
+      listener(JSON.stringify(payload!))
+    }
+  })
+  subscriptionsByEvent!.set(eventName, subscriptionID)
+  subscriptionMap.set(listener, subscriptionsByEvent!)
+}
+
+function removeEventListenerOf(
+  subscriptionMap: Map<ListenerCallback, Map<string, string>>,
+  eventName: string,
+  listener: ListenerCallback
+): void {
+  const subscriptionsByEvent = subscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) return
+  const subscriptionID = subscriptionsByEvent!.get(eventName)
+  if (subscriptionID == null) return
+  unsubscribeAtomicEvent(subscriptionID!)
+  subscriptionsByEvent!.delete(eventName)
+  if (subscriptionsByEvent!.size == 0) {
+    subscriptionMap.delete(listener)
+  }
+}
+
+function addCoGuestGuestListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  addEventListenerOf(guestListenerSubscriptionMap, liveID, eventName, listener)
+}
+
+function removeCoGuestGuestListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  removeEventListenerOf(guestListenerSubscriptionMap, eventName, listener)
+}
+
+function addCoGuestHostListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  addEventListenerOf(hostListenerSubscriptionMap, liveID, eventName, listener)
+}
+
+function removeCoGuestHostListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  removeEventListenerOf(hostListenerSubscriptionMap, eventName, listener)
+}
+
+function resetCoGuestState(): void {
+  connected.value = [] as SeatUserInfoParam[]
+  invitees.value = [] as LiveUserInfoParam[]
+  applicants.value = [] as LiveUserInfoParam[]
+  candidates.value = [] as LiveUserInfoParam[]
+}
+
+function applyCoGuestState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  const modifyType = payload.getNumber('listModifyType')
+  if (property == 'reset') {
+    resetCoGuestState()
+  } else if (property == 'connected') {
+    const incoming = payload.getArray<SeatUserInfoParam>('connected') ?? ([] as SeatUserInfoParam[])
+    connected.value = mergeListByModifyType<SeatUserInfoParam>(connected.value, incoming, modifyType, (item: SeatUserInfoParam): string => { return keyOfSeatUser(item) })
+  } else if (property == 'invitees') {
+    const incoming = payload.getArray<LiveUserInfoParam>('invitees') ?? ([] as LiveUserInfoParam[])
+    invitees.value = mergeListByModifyType<LiveUserInfoParam>(invitees.value, incoming, modifyType, (item: LiveUserInfoParam): string => { return keyOfLiveUser(item) })
+  } else if (property == 'applicants') {
+    const incoming = payload.getArray<LiveUserInfoParam>('applicants') ?? ([] as LiveUserInfoParam[])
+    applicants.value = mergeListByModifyType<LiveUserInfoParam>(applicants.value, incoming, modifyType, (item: LiveUserInfoParam): string => { return keyOfLiveUser(item) })
+  } else if (property == 'candidates') {
+    const incoming = payload.getArray<LiveUserInfoParam>('candidates') ?? ([] as LiveUserInfoParam[])
+    candidates.value = mergeListByModifyType<LiveUserInfoParam>(candidates.value, incoming, modifyType, (item: LiveUserInfoParam): string => { return keyOfLiveUser(item) })
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    const stateJson = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+    if (stateJson.length > 0) {
+      stateList = JSON.parseArray<UTSJSONObject>(stateJson)
+    }
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applyCoGuestState(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_CO_GUEST_STATE, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applyCoGuestState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetCoGuestState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type CoGuestStateExports = {
+  connected: Ref<SeatUserInfoParam[]>
+  invitees: Ref<LiveUserInfoParam[]>
+  applicants: Ref<LiveUserInfoParam[]>
+  candidates: Ref<LiveUserInfoParam[]>
+  applyForSeat: (params: ApplyForSeatOptions) => void
+  cancelApplication: (params: CancelApplicationOptions) => void
+  acceptApplication: (params: AcceptApplicationOptions) => void
+  rejectApplication: (params: RejectApplicationOptions) => void
+  inviteToSeat: (params: InviteToSeatOptions) => void
+  cancelInvitation: (params: CancelInvitationOptions) => void
+  acceptInvitation: (params: AcceptInvitationOptions) => void
+  rejectInvitation: (params: RejectInvitationOptions) => void
+  disconnect: (params: DisconnectOptions) => void
+  setLayoutTemplate: (params: SetLayoutTemplateOptions) => void
+  addCoGuestGuestListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeCoGuestGuestListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  addCoGuestHostListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeCoGuestHostListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+}
+
+export function useCoGuestState(liveID: string): CoGuestStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return {
+    connected: connected,
+    invitees: invitees,
+    applicants: applicants,
+    candidates: candidates,
+    applyForSeat: (params: ApplyForSeatOptions): void => { applyForSeat(params); },
+    cancelApplication: (params: CancelApplicationOptions): void => { cancelApplication(params); },
+    acceptApplication: (params: AcceptApplicationOptions): void => { acceptApplication(params); },
+    rejectApplication: (params: RejectApplicationOptions): void => { rejectApplication(params); },
+    inviteToSeat: (params: InviteToSeatOptions): void => { inviteToSeat(params); },
+    cancelInvitation: (params: CancelInvitationOptions): void => { cancelInvitation(params); },
+    acceptInvitation: (params: AcceptInvitationOptions): void => { acceptInvitation(params); },
+    rejectInvitation: (params: RejectInvitationOptions): void => { rejectInvitation(params); },
+    disconnect: (params: DisconnectOptions): void => { disconnect(params); },
+    setLayoutTemplate: (params: SetLayoutTemplateOptions): void => { setLayoutTemplate(params); },
+    addCoGuestGuestListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addCoGuestGuestListener(liveID, eventName, listener); },
+    removeCoGuestGuestListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeCoGuestGuestListener(liveID, eventName, listener); },
+    addCoGuestHostListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addCoGuestHostListener(liveID, eventName, listener); },
+    removeCoGuestHostListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeCoGuestHostListener(liveID, eventName, listener); },
+  } as CoGuestStateExports
+}
+
+export default useCoGuestState

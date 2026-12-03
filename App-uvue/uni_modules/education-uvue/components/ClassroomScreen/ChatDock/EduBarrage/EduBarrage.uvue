@@ -1,0 +1,225 @@
+<template>
+  <view class="barrage" :class="collapsed ? 'barrage-collapsed' : ''" :style="{ left: left + 'px', bottom: lift + 'px', width: width + 'px' }">
+    <view v-if="collapsed" class="barrage-fab-wrap" @click="expandBarrage">
+      <view class="barrage-fab">
+        <image class="barrage-fab-icon" :src="chatIcon" mode="aspectFit"></image>
+      </view>
+      <view v-if="unread > 0" class="barrage-badge">
+        <text class="barrage-badge-text">{{ unreadLabel }}</text>
+      </view>
+    </view>
+
+    <template v-else>
+      <view v-if="rows.length > 0" class="barrage-lines-wrap">
+        <scroll-view
+          ref="scrollRef"
+          class="barrage-lines"
+          direction="vertical"
+          :scroll-into-view="anchor"
+          :show-scrollbar="false"
+          :style="{ maxHeight: maxLinesHeight + 'px' }"
+          @scroll="updatePinnedOnScroll"
+          @touchstart="markScrollTouched"
+        >
+          <view v-for="(row, index) in rows" :key="row.id" :id="'b-' + row.id" class="barrage-item-wrap" :class="index > 0 ? 'barrage-item-wrap-next' : ''">
+            <view v-if="row.kind == 'system'" class="barrage-system" :class="'barrage-system-' + theme">
+              <text class="barrage-system-text" :class="'barrage-system-text-' + theme">{{ row.text }}</text>
+            </view>
+            <view v-else class="barrage-item" :class="'barrage-item-' + theme" :style="{ maxWidth: width + 'px' }">
+              <view class="barrage-who">
+                <text class="barrage-name" :class="'barrage-name-' + theme">{{ row.name }}</text>
+                <view v-if="row.isTeacher" class="barrage-tag">
+                  <text class="barrage-tag-text">{{ teacherText }}</text>
+                </view>
+              </view>
+              <text class="barrage-text" :class="'barrage-text-' + theme">{{ colon }}{{ row.text }}</text>
+            </view>
+          </view>
+          <view id="b-end" class="barrage-end"></view>
+        </scroll-view>
+        <view v-if="newLines > 0" class="barrage-jump" :class="'barrage-jump-' + theme" @click="jumpToLatest">
+          <text class="barrage-jump-text">{{ pillText }}</text>
+          <image class="barrage-jump-icon" :src="jumpIcon" mode="aspectFit"></image>
+        </view>
+      </view>
+
+      <view v-else class="barrage-hint" :class="'barrage-hint-' + theme">
+        <image class="barrage-hint-icon" :src="sparkIcon" mode="aspectFit"></image>
+        <text class="barrage-hint-text" :class="'barrage-hint-text-' + theme">{{ hintText }}</text>
+      </view>
+
+      <view class="barrage-composer" :class="'barrage-composer-' + theme">
+        <input
+          class="barrage-field"
+          :class="'barrage-field-' + theme + (disabled ? ' barrage-field-muted' : '')"
+          type="text"
+          :value="draft"
+          :disabled="disabled"
+          :maxlength="1000"
+          :placeholder="placeholder"
+          :placeholder-class="'barrage-placeholder-' + theme"
+          :adjust-position="false"
+          confirm-type="send"
+          @input="updateDraft"
+          @confirm="sendDraft"
+          @keyboardheightchange="followKeyboard"
+          @blur="releaseKeyboard"
+        />
+        <view class="barrage-action" :class="foldMode ? 'barrage-action-fold-' + theme : ''" @click="pressActionButton">
+          <image class="barrage-action-icon" :class="foldMode ? 'barrage-action-icon-fold' : ''" :src="foldMode ? foldIcon : sendIcon" mode="aspectFit"></image>
+        </view>
+      </view>
+    </template>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, nextTick, ref, watch } from 'vue'
+import { t, translateWithParam } from '../../../../i18n/index.uts'
+import { getColoredIcon, getDarkIcon, getThemedIcon } from '../../../../utils/iconSrc.uts'
+import { buildChatRows, countUnreadMessages } from '../../../../utils/chatRows.uts'
+import { isNearBottom, measureHeight } from '../../../../utils/chatScroll.uts'
+import { type ChatRow } from '../../../../state/types.uts'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { useChatState } from '../../../../state/chatState.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+import { useKeyboardState } from '../../../../state/keyboardState.uts'
+
+const theme = useEduSettings().theme
+const chat = useChatState()
+const metrics = useWindowMetrics()
+const keyboard = useKeyboardState()
+const disabled = chat.inputDisabled
+const placeholder = chat.placeholder
+
+const scrollRef = ref<UniElement | null>(null)
+let touched: boolean = false
+const collapsed = ref<boolean>(false)
+const draft = ref<string>('')
+const anchor = ref<string>('')
+const unread = ref<number>(0)
+const newLines = ref<number>(0)
+const pinned = ref<boolean>(true)
+let lastCount: number = chat.messages.value.length
+
+const EDGE_GAP: number = 10
+const MAX_WIDTH: number = 220
+const MAX_LINES_RATIO: number = 0.42
+const COMPOSER_RESERVE: number = 56
+const lift = computed((): number => EDGE_GAP + metrics.box.value.safeBottom + keyboard.height.value)
+const left = computed((): number => EDGE_GAP + metrics.box.value.safeLeft)
+const width = computed((): number => Math.min(MAX_WIDTH, metrics.box.value.width - metrics.box.value.safeLeft - EDGE_GAP * 2))
+const maxLinesHeight = computed((): number => {
+  const full: number = metrics.box.value.height
+  const room: number = full - keyboard.height.value - lift.value - COMPOSER_RESERVE - metrics.layout.value.topbarHeight
+  return Math.max(Math.min(full * MAX_LINES_RATIO, room), 40)
+})
+
+const rows = computed((): ChatRow[] => buildChatRows(chat.messages.value))
+const foldMode = computed((): boolean => disabled.value || draft.value.trim().length == 0)
+const unreadLabel = computed((): string => (unread.value > 99 ? '99+' : unread.value.toString()))
+const pillText = computed((): string => translateWithParam('education.chat.newMessages', 'count', newLines.value > 99 ? '99+' : newLines.value.toString()))
+const teacherText = computed((): string => t('education.teacher'))
+const colon = computed((): string => t('education.chat.colon'))
+const hintText = computed((): string => t('education.chat.barrageHint'))
+const chatIcon: string = getDarkIcon('chat')
+const sparkIcon: string = getColoredIcon('ai-spark-accent')
+const jumpIcon: string = getColoredIcon('collapse-accent')
+const sendIcon: string = getDarkIcon('send')
+const foldIcon = computed((): string => getThemedIcon(theme.value, 'collapse'))
+
+const scrollToEnd = (): void => {
+  anchor.value = ''
+  nextTick((): void => {
+    anchor.value = 'b-end'
+  })
+}
+
+const markScrollTouched = (): void => {
+  touched = true
+}
+
+const updatePinnedOnScroll = (event: UniScrollEvent): void => {
+  const detail = event.detail
+  if (detail.scrollHeight <= 0 || !touched) {
+    return
+  }
+  const viewport: number = measureHeight(scrollRef.value, maxLinesHeight.value)
+  pinned.value = isNearBottom(detail.scrollHeight, detail.scrollTop, viewport)
+  if (pinned.value) {
+    newLines.value = 0
+  }
+}
+
+watch((): number => chat.messages.value.length, (count: number): void => {
+  const added: number = count - lastCount
+  lastCount = count
+  if (added <= 0) {
+    return
+  }
+  const fresh: number = countUnreadMessages(chat.messages.value, count - added)
+  if (collapsed.value) {
+    unread.value = unread.value + fresh
+    return
+  }
+  if (pinned.value) {
+    scrollToEnd()
+  } else {
+    newLines.value = newLines.value + fresh
+  }
+})
+
+const expandBarrage = (): void => {
+  collapsed.value = false
+  unread.value = 0
+  pinned.value = true
+  touched = false
+  setTimeout((): void => {
+    scrollToEnd()
+  }, 40)
+}
+
+const jumpToLatest = (): void => {
+  newLines.value = 0
+  pinned.value = true
+  scrollToEnd()
+}
+
+const followKeyboard = (event: InputKeyboardHeightChangeEvent): void => {
+  keyboard.update(event.detail.height)
+}
+
+const releaseKeyboard = (): void => {
+  keyboard.reset()
+}
+
+const updateDraft = (event: InputEvent): void => {
+  draft.value = event.detail.value
+}
+
+const sendDraft = (): void => {
+  const text: string = draft.value.trim()
+  if (disabled.value || text.length == 0) {
+    return
+  }
+  draft.value = ''
+  pinned.value = true
+  chat.send(text)
+}
+
+const collapseBarrage = (): void => {
+  collapsed.value = true
+}
+
+const pressActionButton = (): void => {
+  if (foldMode.value) {
+    collapseBarrage()
+    return
+  }
+  sendDraft()
+}
+</script>
+
+<style lang="scss">
+@import './EduBarrage.scss';
+</style>

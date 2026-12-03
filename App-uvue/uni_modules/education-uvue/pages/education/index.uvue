@@ -1,0 +1,162 @@
+<template>
+  <view class="demo-root" :style="rootStyle">
+    <EduPrecheckView v-if="!entered" @back="onBack" @confirm="onConfirm" />
+    <EducationView v-else-if="ready" @leave="onLeave" @exit="onExit" />
+
+    <EduEntryLoading v-if="entering && !ready" :text="enteringText" />
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, onUnmounted, ref, watch } from 'vue'
+  import { t } from '@/uni_modules/education-uvue/i18n/index.uts'
+  import '@/uni_modules/education-uvue/locales/index.uts'
+  import EduPrecheckView from '@/uni_modules/education-uvue/components/entry/EduPrecheckView/EduPrecheckView.uvue'
+  import EducationView from '@/uni_modules/education-uvue/components/entry/EducationView/EducationView.uvue'
+  import EduEntryLoading from '@/uni_modules/education-uvue/components/shared/EduEntryLoading/EduEntryLoading.uvue'
+  import { useEduSettings } from '@/uni_modules/education-uvue/state/eduSettings.uts'
+  import { useClassroomState } from '@/uni_modules/education-uvue/state/classroomState.uts'
+  import { useClassroomActions } from '@/uni_modules/education-uvue/state/classroomActions.uts'
+  import { isLandscapeSize, syncStatusBarByOrientation } from '@/uni_modules/education-uvue/utils/statusBar.uts'
+  import { type PrecheckResult } from '@/uni_modules/education-uvue/state/precheckState.uts'
+
+  const ENTER_RENDER_DELAY_MS: number = 80
+  const ENTER_TIMEOUT_MS: number = 15000
+  const ENTER_MIN_VISIBLE_MS: number = 600
+
+  const settings = useEduSettings()
+  const classroom = useClassroomState()
+  const actions = useClassroomActions()
+
+  const entered = ref<boolean>(false)
+  const entering = ref<boolean>(false)
+  const ready = ref<boolean>(false)
+  const enteringText = computed((): string => t('education.entry.joining'))
+  const rootStyle = computed((): UTSJSONObject => {
+    return { backgroundColor: settings.isDarkTheme.value ? '#0a0a0a' : '#f5f4f5' } as UTSJSONObject
+  })
+  let startTimer: number = 0
+  let timeoutTimer: number = 0
+  let shownAt: number = 0
+
+  const clearEnterTimers = (): void => {
+    if (startTimer != 0) {
+      clearTimeout(startTimer)
+      startTimer = 0
+    }
+    if (timeoutTimer != 0) {
+      clearTimeout(timeoutTimer)
+      timeoutTimer = 0
+    }
+  }
+
+  const completeEntering = (): void => {
+    clearEnterTimers()
+    ready.value = true
+    entering.value = false
+  }
+
+  const finishEntering = (): void => {
+    clearEnterTimers()
+    const wait: number = Math.max(0, ENTER_MIN_VISIBLE_MS - (Date.now() - shownAt))
+    if (wait == 0) {
+      completeEntering()
+      return
+    }
+    timeoutTimer = setTimeout(completeEntering, wait)
+  }
+
+  const applyStatusBar = (): void => {
+    const dark: boolean = settings.isDarkTheme.value
+    uni.setNavigationBarColor({
+      frontColor: dark ? '#ffffff' : '#000000',
+      backgroundColor: dark ? '#1c1c1c' : '#ffffff'
+    })
+  }
+
+  watch((): string => settings.theme.value, (): void => {
+    applyStatusBar()
+  })
+
+  watch((): number => classroom.joinSeq.value, (): void => {
+    if (entering.value) {
+      finishEntering()
+    }
+  })
+
+  const applyStatusBarByOrientation = (landscape: boolean): void => {
+    syncStatusBarByOrientation(landscape)
+  }
+
+  const applyStatusBarByWindow = (): void => {
+    const info = uni.getWindowInfo()
+    applyStatusBarByOrientation(isLandscapeSize(info.windowWidth, info.windowHeight))
+  }
+
+  onReady((): void => {
+    applyStatusBar()
+    applyStatusBarByWindow()
+  })
+
+  onResize((options: OnResizeOptions): void => {
+    applyStatusBarByOrientation(isLandscapeSize(options.size.windowWidth, options.size.windowHeight))
+  })
+
+  onShow((): void => {
+    applyStatusBarByWindow()
+  })
+
+  onBackPress((options: OnBackPressOptions): boolean | null => {
+    if (options.from == 'navigateBack') {
+      return false
+    }
+    // #ifdef APP-ANDROID || APP-HARMONY
+    return true
+    // #endif
+    return false
+  })
+
+  onUnmounted((): void => {
+    clearEnterTimers()
+  })
+
+  const onBack = (): void => {
+    uni.navigateBack()
+  }
+
+  const onConfirm = (result: PrecheckResult): void => {
+    clearEnterTimers()
+    shownAt = Date.now()
+    entering.value = true
+    entered.value = true
+    startTimer = setTimeout((): void => {
+      startTimer = 0
+      actions.enterRoom(settings.roomID.value, result.openCamera, result.openMic)
+      timeoutTimer = setTimeout(finishEntering, ENTER_TIMEOUT_MS)
+    }, ENTER_RENDER_DELAY_MS)
+  }
+
+  const onLeave = (): void => {
+    settings.setExitNotice('')
+    uni.navigateBack()
+  }
+
+  const onExit = (reason: string): void => {
+    settings.setExitNotice(reason)
+    uni.navigateBack()
+  }
+
+  watch((): string => classroom.exitReason.value, (reason: string): void => {
+    if (reason.length > 0) {
+      const joined: boolean = ready.value
+      finishEntering()
+      if (!joined) {
+        onExit(reason)
+      }
+    }
+  })
+</script>
+
+<style lang="scss">
+  @import './index.scss';
+</style>

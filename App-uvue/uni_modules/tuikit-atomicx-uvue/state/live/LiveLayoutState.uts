@@ -1,0 +1,246 @@
+/**
+ * @module LiveLayoutState
+ * 直播画面座位布局状态（由 tuikit-atomicx-uvue/state/live/LiveLayoutState.ts 迁移为 UTS）。
+ * 与原生 AtomicLiveView 同源，布局由引擎 ViewManager 产出；中间态不上屏，用 queryLayout 轮询稳定化。
+ */
+import { ref, watch, onMounted, onUnmounted, type Ref } from 'vue'
+import { queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { LiveCanvasParams, SeatInfo } from '../../types/live/liveSeat'
+import { currentLive, applySeatLayoutTemplate } from './LiveListState'
+
+const PUSHER_MODULE = 'AtomicPusher'
+const PLAYER_MODULE = 'AtomicPlayer'
+
+const LAYOUT_POLL_INTERVAL_MS = 60
+const LAYOUT_POLL_MAX_MS = 2000
+
+function parseObject(json: string): UTSJSONObject | null {
+  if (json.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(json)
+  } catch (e) {
+    return null
+  }
+}
+
+// 与原生 seatKey 一致：`${liveID}_${index}`
+function seatKey(seat: SeatInfo): string {
+  return (seat.userInfo.liveID ?? '') + '_' + seat.index.toString()
+}
+
+/** 座位几何指纹：只关心影响画面排布的字段 */
+function seatSignature(list: SeatInfo[]): string {
+  let s = ''
+  for (let i = 0; i < list.length; i++) {
+    const seat = list[i]
+    s += seat.index.toString() + ',' + (seat.userInfo.userID ?? '') + ',' +
+      seat.region.x.toString() + ',' + seat.region.y.toString() + ',' +
+      seat.region.w.toString() + ',' + seat.region.h.toString() + ';'
+  }
+  return s
+}
+
+export type LiveLayoutStateExports = {
+  seatList: Ref<SeatInfo[]>
+  canvas: Ref<LiveCanvasParams | null>
+  refresh: () => void
+}
+
+/**
+ * @param getLiveID 获取当前 liveID（观众端作用域；主播端仅用于判断是否已有直播间）
+ * @param isAnchor true 使用 AtomicPusher，false 使用 AtomicPlayer
+ */
+export function useLiveLayoutState(getLiveID: () => string, isAnchor: boolean): LiveLayoutStateExports {
+  const moduleName = isAnchor ? PUSHER_MODULE : PLAYER_MODULE
+  const seatList: Ref<SeatInfo[]> = ref<SeatInfo[]>([] as SeatInfo[])
+  const canvas: Ref<LiveCanvasParams | null> = ref<LiveCanvasParams | null>(null)
+  let subscriptionIDs: string[] = []
+
+  let pollTimer = 0
+  let pollDeadline = 0
+  let appliedTemplateID = 0
+  let appliedSeatSignature = ''
+
+  function engineID(): string {
+    return isAnchor ? '' : getLiveID()
+  }
+
+  function isEventForThis(eventLiveID: string): boolean {
+    return isAnchor || eventLiveID == getLiveID()
+  }
+
+  function stopPolling(): void {
+    if (pollTimer != 0) {
+      clearTimeout(pollTimer)
+    }
+    pollTimer = 0
+    pollDeadline = 0
+  }
+
+  /** @returns 是否提交了新布局（false 表示仍是中间态） */
+  function applyLayout(payload: UTSJSONObject, force: boolean): boolean {
+    const canvasObj = payload.getJSON('canvas')
+    if (canvasObj == null) return false
+    const nextSeats = payload.getArray<SeatInfo>('seatList') ?? ([] as SeatInfo[])
+    const templateID = canvasObj!.getNumber('templateID') ?? 0
+    const signature = seatSignature(nextSeats)
+    const isTemplateSwitch = appliedTemplateID > 0 && templateID != appliedTemplateID
+    const isIntermediate = isTemplateSwitch && signature == appliedSeatSignature
+
+    if (isIntermediate && !force) {
+      return false
+    }
+
+    appliedTemplateID = templateID
+    appliedSeatSignature = signature
+    canvas.value = {
+      w: canvasObj!.getNumber('w') ?? 0,
+      h: canvasObj!.getNumber('h') ?? 0,
+      templateID: templateID,
+    } as LiveCanvasParams
+    seatList.value = nextSeats
+
+    if (templateID > 0) {
+      const curTpl = currentLive.value?.seatLayoutTemplateID ?? 0
+      if (curTpl != templateID) {
+        let liveID = getLiveID()
+        if (liveID.length == 0) {
+          liveID = currentLive.value?.liveID ?? ''
+        }
+        if (liveID.length > 0) {
+          applySeatLayoutTemplate(liveID, templateID)
+        }
+      }
+    }
+    return true
+  }
+
+  /** @returns 是否提交了新布局 */
+  function fetchLayout(force: boolean = false): boolean {
+    if (!isAnchor && getLiveID().length == 0) return false
+    let result = ''
+    try {
+      result = queryAtomicApi(moduleName + '.queryLayout', '{}', engineID())
+      console.log('[LiveLayoutState] queryLayout result:', JSON.stringify(result))
+    } catch (e) {
+      console.error('[LiveLayoutState] queryLayout failed:', e)
+      return false
+    }
+    const payload = parseObject(result)
+    if (payload == null) return false
+    if (payload!.getJSON('canvas') == null) return false
+    if (payload!.getArray<SeatInfo>('seatList') == null) return false
+    return applyLayout(payload!, force)
+  }
+
+  function startPolling(): void {
+    if (pollTimer != 0) return
+    pollDeadline = Date.now() + LAYOUT_POLL_MAX_MS
+    function poll(): void {
+      pollTimer = 0
+      if (fetchLayout(false)) {
+        stopPolling()
+        return
+      }
+      if (Date.now() >= pollDeadline) {
+        fetchLayout(true)
+        stopPolling()
+        return
+      }
+      pollTimer = setTimeout(():void => { poll() }, LAYOUT_POLL_INTERVAL_MS)
+    }
+    pollTimer = setTimeout(():void => { poll() }, LAYOUT_POLL_INTERVAL_MS)
+  }
+
+  function onLayoutChanged(): void {
+    if (fetchLayout(false)) {
+      stopPolling()
+      return
+    }
+    startPolling()
+  }
+
+  function updateSeat(seat: SeatInfo): void {
+    const key = seatKey(seat)
+    const list = seatList.value
+    let index = -1
+    for (let i = 0; i < list.length; i++) {
+      if (seatKey(list[i]) == key) {
+        index = i
+        break
+      }
+    }
+    if (index < 0) return
+    const next = list.slice()
+    next[index] = seat
+    seatList.value = next
+  }
+
+  function subscribe(): void {
+    if (subscriptionIDs.length > 0) return
+    subscriptionIDs = [
+      subscribeAtomicEvent(moduleName + '.layoutChanged', (eventLiveID: string, _jsonData: string) => {
+        if (isEventForThis(eventLiveID)) {
+          onLayoutChanged()
+        }
+      }),
+      subscribeAtomicEvent(moduleName + '.seatInfoChanged', (eventLiveID: string, jsonData: string) => {
+        if (!isEventForThis(eventLiveID)) return
+        const obj = parseObject(jsonData)
+        if (obj == null) return
+        const seat = obj!.getJSON('seat')
+        if (seat != null) {
+          try {
+            const parsed = JSON.parse<SeatInfo>(JSON.stringify(seat!))
+            if (parsed != null) {
+              updateSeat(parsed!)
+            }
+          } catch (e) {
+            console.error('[LiveLayoutState] parse seat error:', e)
+          }
+        }
+      }),
+    ]
+  }
+
+  function unsubscribe(): void {
+    subscriptionIDs.forEach((id: string) => {
+      unsubscribeAtomicEvent(id)
+    })
+    subscriptionIDs = []
+  }
+
+  function reset(): void {
+    stopPolling()
+    appliedTemplateID = 0
+    appliedSeatSignature = ''
+    seatList.value = [] as SeatInfo[]
+    canvas.value = null
+  }
+
+  onMounted(() => {
+    subscribe()
+    fetchLayout(false)
+  })
+
+  onUnmounted(() => {
+    unsubscribe()
+    stopPolling()
+  })
+
+  watch(getLiveID, (liveID: string, oldLiveID: string) => {
+    if (liveID == oldLiveID) return
+    reset()
+    fetchLayout(false)
+  })
+
+  return {
+    seatList: seatList,
+    canvas: canvas,
+    refresh: () => {
+      fetchLayout(true)
+    },
+  } as LiveLayoutStateExports
+}
+
+export default useLiveLayoutState

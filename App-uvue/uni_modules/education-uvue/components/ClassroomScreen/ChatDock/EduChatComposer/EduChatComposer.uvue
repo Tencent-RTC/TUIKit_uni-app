@@ -1,0 +1,91 @@
+<template>
+  <view class="composer" :class="'composer-' + theme + (disabled ? ' composer-muted' : '')" :style="composerStyle">
+    <view class="composer-field" :class="'composer-field-' + theme">
+      <input
+        class="composer-input"
+        :class="'composer-input-' + theme + (disabled ? ' composer-input-muted-' + theme : '')"
+        type="text"
+        :value="draft"
+        :disabled="disabled"
+        :maxlength="1000"
+        :placeholder="placeholder"
+        :placeholder-class="'composer-placeholder-' + theme"
+        :confirm-type="'send'"
+        :adjust-position="false"
+        @input="updateDraft"
+        @confirm="sendDraft"
+        @keyboardheightchange="followKeyboard"
+        @blur="releaseKeyboard"
+      />
+    </view>
+    <view class="composer-send" :class="canSend ? '' : 'composer-send-off'" @click="sendDraft">
+      <image class="composer-send-icon" :src="sendIcon" mode="aspectFit"></image>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { getColoredIcon } from '../../../../utils/iconSrc.uts'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { useChatState } from '../../../../state/chatState.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+import { useKeyboardState } from '../../../../state/keyboardState.uts'
+
+const theme = useEduSettings().theme
+const chat = useChatState()
+const metrics = useWindowMetrics()
+const keyboard = useKeyboardState()
+
+const draft = ref<string>('')
+const sendIcon: string = getColoredIcon('send-accent')
+const disabled = chat.inputDisabled
+const placeholder = chat.placeholder
+const canSend = computed((): boolean => !disabled.value && draft.value.trim().length > 0)
+
+const composerStyle = computed((): UTSJSONObject => {
+  const chatRect = metrics.layout.value.chat
+  const panelGap: number = Math.max(metrics.layout.value.bodyHeight - chatRect.top - chatRect.height, 0)
+  return {
+    left: chatRect.left + 'px',
+    width: chatRect.width + 'px',
+    bottom: (panelGap + keyboard.height.value) + 'px'
+  } as UTSJSONObject
+})
+
+const updateDraft = (event: InputEvent): void => {
+  draft.value = event.detail.value
+}
+
+const followKeyboard = (event: InputKeyboardHeightChangeEvent): void => {
+  keyboard.update(event.detail.height)
+}
+
+const releaseKeyboard = (): void => {
+  keyboard.reset()
+}
+
+const sendDraft = (): void => {
+  const text: string = draft.value.trim()
+  if (disabled.value || text.length == 0) {
+    return
+  }
+  draft.value = ''
+  chat.send(text)
+}
+
+onMounted((): void => {
+  uni.onKeyboardHeightChange((res: OnKeyboardHeightChangeCallbackResult): void => {
+    keyboard.update(res.height)
+  })
+})
+
+onUnmounted((): void => {
+  uni.offKeyboardHeightChange()
+  keyboard.reset()
+})
+</script>
+
+<style lang="scss">
+@import './EduChatComposer.scss';
+</style>

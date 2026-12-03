@@ -1,0 +1,578 @@
+import common from '@ohos.app.ability.common'
+import abilityAccessCtrl, { Permissions } from '@ohos.abilityAccessCtrl'
+import { BuilderNode } from '@kit.ArkUI'
+import { HybridBridge, EngineBridge, SubscriptionToken, RoomStore } from '@tencentcloud/atomicxcore'
+import {
+  AtomicLiveView,
+  AtomicLiveViewHolder,
+  buildAtomicLiveView,
+  VIEW_TYPE_PLAY,
+  VIEW_TYPE_PUSH,
+} from './arkts/live/AtomicLiveView.ets'
+import {
+  EduParticipantRender,
+  EduParticipantHolder,
+  buildEduParticipant,
+} from './arkts/education/EduParticipantRender.ets'
+import {
+  CameraTestRender,
+  CameraTestHolder,
+  buildCameraTest,
+  isCameraTestViewReady,
+} from './arkts/education/CameraTestRender.ets'
+import {
+  EduLoadingRender,
+  EduLoadingHolder,
+  buildEduLoading,
+} from './arkts/education/EduLoadingRender.ets'
+
+import {
+  CallExperimentalAPIOptions,
+  HybridListenerOptions,
+  HybridEventListener,
+  AtomicApiResultCallback,
+  AtomicEventCallback,
+} from '../interface'
+
+export { CallExperimentalAPIOptions, HybridListenerOptions }
+
+const TAG = '[UTS-Harmony-Bridge]'
+
+/**
+ * RoomStoreImpl 的构造函数只订阅 STATE_CHANNEL，从不查询初始状态。
+ * 如果它是在进入房间之后才第一次被实例化的，就会错过引擎推送的 currentRoom，
+ * RoomParticipantView 读不到房间号，成员流永远绑不上（表现为登录后首次进入课堂不渲染，
+ * 退出重进正常）。所以在模块加载时就把它建出来，保证 join 之前订阅已经就位。
+ */
+const ROOM_STORE_WARMUP = RoomStore.shared()
+
+function provideContext(): common.Context | undefined {
+  try {
+    const ctx = UTSHarmony.getUIAbilityContext()
+    return ctx as common.Context | null ?? undefined
+  } catch (e) {
+    console.error(`${TAG} provideContext failed:`, e)
+    return undefined
+  }
+}
+
+export function requestLivePermissions(callback: (granted: boolean) => void) {
+  const ctx = UTSHarmony.getUIAbilityContext()
+  if (ctx == null) {
+    console.error(`${TAG} requestLivePermissions: UIAbilityContext is null`)
+    callback(false)
+    return
+  }
+  const atManager = abilityAccessCtrl.createAtManager()
+  const permissions: Array<Permissions> = [
+    'ohos.permission.CAMERA' as Permissions,
+    'ohos.permission.MICROPHONE' as Permissions,
+  ]
+  atManager.requestPermissionsFromUser(ctx as common.UIAbilityContext, permissions)
+    .then((result) => {
+      const grantStatus: Array<number> = result.authResults
+      let allGranted = true
+      for (let i = 0; i < grantStatus.length; i++) {
+        if (grantStatus[i] != 0) {
+          allGranted = false
+          console.error(`${TAG} permission ${permissions[i]} denied, status=${grantStatus[i]}`)
+        }
+      }
+      callback(allGranted)
+    })
+    .catch((err: object | null) => {
+      console.error(`${TAG} requestPermissionsFromUser error:`, JSON.stringify(err))
+      callback(false)
+    })
+}
+
+export function hybirdCallExperimentalAPI(options: CallExperimentalAPIOptions) {
+  console.warn(`${TAG} hybirdCallExperimentalAPI not implemented yet, jsonData=`, options.jsonData)
+}
+
+export function enableMultiPlaybackQuality(enable: boolean) {
+  console.warn(`${TAG} enableMultiPlaybackQuality not implemented yet, enable=`, enable)
+}
+
+export function queryPlaybackQualityList(roomId: string, onResponse: (jsonData: string) => void) {
+  console.warn(`${TAG} queryPlaybackQualityList not implemented yet, roomId=`, roomId)
+  onResponse('{"qualityList":[]}')
+}
+
+export function switchPlaybackQuality(quality: number, autoSwitch: boolean) {
+  console.warn(`${TAG} switchPlaybackQuality not implemented yet, quality=`, quality, 'autoSwitch=', autoSwitch)
+}
+
+export function startForegroundService() {
+  console.warn(`${TAG} startForegroundService not implemented yet`)
+}
+
+export function stopForegroundService() {
+  console.warn(`${TAG} stopForegroundService not implemented yet`)
+}
+
+export function startAudioForegroundService() {
+  console.warn(`${TAG} startAudioForegroundService not implemented yet`)
+}
+
+export function stopAudioForegroundService() {
+  console.warn(`${TAG} stopAudioForegroundService not implemented yet`)
+}
+
+type ListenerMap = Map<string, HybridEventListener>
+
+const HybridListenerMap = new Map<string, ListenerMap>()
+const firstNativeListenerIDMap = new Map<string, string>()
+
+function genListenerKey(store: string, name: string, id?: string): string {
+  return `${store}_${name}_${id}`
+}
+
+const hybridBridge: HybridBridge = new HybridBridge(
+  (): common.Context | undefined => provideContext(),
+  (eventName: string, eventData: string): void => {
+    try {
+      const data = JSON.parse<UTSJSONObject>(eventName)
+      if (data != null) {
+        const storeName = data.getString('store') ?? ''
+        const dataName = data.getString('name') ?? ''
+        const paramsData = data.getJSON('params')
+        let instanceId = ''
+        if (paramsData != null) {
+          instanceId = paramsData.getString('createStoreParams') ?? ''
+        }
+        const listenerKey = genListenerKey(storeName, dataName, instanceId)
+        const listeners = HybridListenerMap.get(listenerKey)
+        if (listeners != null) {
+          listeners.forEach((listener: HybridEventListener, listenerID: string) => {
+            try {
+              listener(eventData)
+            } catch (e) {
+              console.error(`${TAG} listener ${listenerID} error:`, e)
+            }
+          })
+        }
+      }
+    } catch (e) {
+      console.error(`${TAG} parse event error`, eventName, e)
+    }
+  }
+)
+
+export function addListener(options: HybridListenerOptions, listener: (eventData: string) => void) {
+  const paramsStr = (options.params != null ? JSON.stringify(options.params) : '{}') as string
+  const params = JSON.parse<UTSJSONObject>(paramsStr)
+  const listenerKey = genListenerKey(options.store, options.name, params?.getString('createStoreParams') ?? '')
+  const listenerID = options.listenerID ?? 'default'
+  let listeners = HybridListenerMap.get(listenerKey)
+  const isNewListener = listeners == null
+  if (listeners == null) {
+    listeners = new Map<string, HybridEventListener>()
+  }
+  listeners.set(listenerID, listener)
+  HybridListenerMap.set(listenerKey, listeners)
+  if (isNewListener) {
+    firstNativeListenerIDMap.set(listenerKey, options.listenerID ?? '')
+    hybridBridge.addListener(JSON.stringify(options))
+  }
+}
+
+export function removeListener(options: HybridListenerOptions) {
+  const paramsStr = (options.params != null ? JSON.stringify(options.params) : '{}') as string
+  const params = JSON.parse<UTSJSONObject>(paramsStr)
+  const listenerKey = genListenerKey(options.store, options.name, params?.getString('createStoreParams') ?? '')
+  const listenerID = options.listenerID ?? 'default'
+  const listeners = HybridListenerMap.get(listenerKey)
+  if (listeners != null) {
+    listeners.delete(listenerID)
+    if (listeners.size == 0) {
+      const firstIDRaw = firstNativeListenerIDMap.get(listenerKey) ?? ''
+      firstNativeListenerIDMap.delete(listenerKey)
+      if (firstIDRaw != '') {
+        options.listenerID = firstIDRaw
+      }
+      hybridBridge.removeListener(JSON.stringify(options))
+      HybridListenerMap.delete(listenerKey)
+    }
+  }
+}
+
+export function callAPI(options: string, callback: (result: string) => void) {
+  hybridBridge.callAPI(options, callback)
+}
+
+export function reportUIPlatform(platform: number = 52) {
+  console.warn(`${TAG} reportUIPlatform not implemented yet, platform=`, platform)
+}
+
+export function reportScene(scene: string) {
+  console.warn(`${TAG} reportScene not implemented yet, scene=`, scene)
+}
+
+export function reportMetrics(type: string) {
+  console.warn(`${TAG} reportMetrics not implemented yet, type=`, type)
+}
+
+export function setCallFramework(component: number = 17) {
+  console.warn(`${TAG} setCallFramework not implemented yet, component=`, component)
+}
+
+export function setFramework(component: number = 21) {
+  console.warn(`${TAG} setFramework not implemented yet, component=`, component)
+}
+
+export function startFloatView(options: string, listener: (code: number, message: string) => void) {
+  console.warn(`${TAG} startFloatView not implemented yet, options=`, options)
+  listener(-1, 'harmony stub not implemented')
+}
+
+export function stopFloatView() {
+  console.warn(`${TAG} stopFloatView not implemented yet`)
+}
+
+export function addFloatViewListener(click: () => void) {
+  console.warn(`${TAG} addFloatViewListener not implemented yet`)
+}
+
+export function removeFloatViewListener() {
+  console.warn(`${TAG} removeFloatViewListener not implemented yet`)
+}
+
+export function getStaticResourcePath(path: string): string {
+  return path
+}
+
+export function playCallRingtone(path: string, loop: boolean) {}
+export function stopCallRingtone() {}
+export function startVibrating() {}
+export function stopVibrating() {}
+
+export function initCallEngine(sdkAppID: number, userID: string, userSig: string) {}
+
+export function setVirtualBackground(enable: boolean) {
+  console.warn(`${TAG} setVirtualBackground not implemented yet, enable=`, enable)
+}
+
+export function enableMultiDeviceAbility(enable: boolean) {
+  console.warn(`${TAG} enableMultiDeviceAbility not implemented yet, enable=`, enable)
+}
+
+export function showAlbumPicker(configJSON: string, themeJSON: string, sessionId: string,
+  onPickConfirm: (jsonStr: string) => void, onMediaProcessing: (jsonStr: string) => void,
+  onMediaProcessed: () => void, onCancel: () => void): void {
+  console.warn(`${TAG} showAlbumPicker not implemented yet, sessionId=`, sessionId)
+  onCancel()
+}
+
+export function pickSingleImageFromAlbum(
+  onSuccess: (tempFilePath: string) => void,
+  onCancel: () => void
+): void {
+  console.warn(`${TAG} pickSingleImageFromAlbum not implemented yet`)
+  onCancel()
+}
+
+export function fetchLogFileList(): string {
+  return '[]'
+}
+
+export function shareLog(row: number) {
+  console.warn(`${TAG} shareLog not implemented yet, row=`, row)
+}
+
+const atomicUnsubscribers: Map<string, SubscriptionToken> = new Map<string, SubscriptionToken>()
+let atomicSubscriptionSeq: number = 0
+
+const API_START_CAMERA_TEST = 'DeviceModule.startCameraTest'
+const PARAM_KEY_VIEW = 'view'
+const ERR_CAMERA_TEST_VIEW_NOT_READY = -1
+
+/**
+ * 鸿蒙引擎把 `DeviceModule.startCameraTest` 的 `view` 当作 XComponent id（view_converter.cc），
+ * JS 传来的 viewID 可直接使用。XComponent 还没加载完时没有渲染目标，
+ * 这里返回 false，由调用方按 -1 重试，与 Android/iOS 的「视图尚未挂载」一致。
+ */
+function isCameraTestViewMounted(paramsJson: string): boolean {
+  try {
+    const data = JSON.parse<UTSJSONObject>(paramsJson)
+    if (data == null) return false
+    return isCameraTestViewReady(data.getString(PARAM_KEY_VIEW) ?? '')
+  } catch (e) {
+    console.error(`${TAG} isCameraTestViewMounted failed:`, e)
+    return false
+  }
+}
+
+export function invokeAtomicApi(
+  api: string,
+  paramsJson: string,
+  id: string,
+  callback: AtomicApiResultCallback
+) {
+  if (api == API_START_CAMERA_TEST && !isCameraTestViewMounted(paramsJson)) {
+    callback(ERR_CAMERA_TEST_VIEW_NOT_READY, 'camera test view not ready', '')
+    return
+  }
+  EngineBridge.call(api, paramsJson, id)
+    .then((data: string) => {
+      callback(0, '', data ?? '')
+    })
+    .catch((err: object | null) => {
+      let code: number = -1
+      let message: string = 'unknown error'
+      try {
+        const errJson = JSON.parse<UTSJSONObject>(JSON.stringify(err))
+        if (errJson != null) {
+          code = errJson.getNumber('code') ?? -1
+          message = errJson.getString('message') ?? 'unknown error'
+        }
+      } catch (e) {
+        console.error(`${TAG} parse error info failed:`, e)
+      }
+      callback(code, message, '')
+    })
+}
+
+export function subscribeAtomicEvent(event: string, callback: AtomicEventCallback): string {
+  atomicSubscriptionSeq = atomicSubscriptionSeq + 1
+  const subscriptionID: string = `sub_${atomicSubscriptionSeq}`
+  const token = EngineBridge.subscribe(event, (id: string, jsonData: string) => {
+    try {
+      callback(id ?? '', jsonData ?? '')
+    } catch (e) {
+      const err = e as Error
+      console.error(`${TAG} dispatch error event=${event} id=${id} name=${err.name} msg=${err.message}`)
+    }
+  })
+  atomicUnsubscribers.set(subscriptionID, token)
+  return subscriptionID
+}
+
+export function unsubscribeAtomicEvent(subscriptionID: string) {
+  const token = atomicUnsubscribers.get(subscriptionID)
+  if (token != null) {
+    EngineBridge.unsubscribe(token)
+    atomicUnsubscribers.delete(subscriptionID)
+  }
+}
+
+export function queryAtomicApi(api: string, paramsJson: string, id: string): string {
+  return EngineBridge.query(api, paramsJson, id) ?? ''
+}
+
+type LiveCoreViewParams = {
+  holder: AtomicLiveViewHolder
+}
+
+/**
+ * LiveCoreView —— 鸿蒙端 UTS ↔ ArkUI 的桥接壳
+ *
+ * 鸿蒙 uni-app x 的原生视图集成硬约束：
+ *   - ArkUI 的 UI 必须在 ArkTS 侧用 @Builder / @Component 描述
+ *   - UTS 不能 extends ArkUI Component，必须通过 UniNativeViewElement.bindHarmonyWrappedBuilder
+ *     把 ArkUI Builder 挂到原生视图层级
+ *   - 因此 Android / iOS 的 "NVLoad(): XxxView { return new XxxView() }" 模式在鸿蒙不可用；
+ *     UTS 侧必须有一个 element 持有者（即本桥壳类）
+ *
+ * 职责仅限：
+ *   1. 持有 UniNativeViewElement，调用 bindHarmonyWrappedBuilder
+ *   2. 将 update / destroy 转发给 AtomicLiveView（arkts/live/AtomicLiveView.ets 中的业务类）
+ *
+ * 业务逻辑（Pusher/Player 生命周期、Listener、startPlay 等）全部在 AtomicLiveView 中，
+ * 与 Android: kotlin/live/AtomicLiveView.kt、iOS: swift/live/AtomicLiveView.swift 一一对应。
+ */
+export class LiveCoreView {
+  private $element: UniNativeViewElement
+  private view: AtomicLiveView = new AtomicLiveView()
+  private builder: BuilderNode<[LiveCoreViewParams]> | null = null
+  private params: LiveCoreViewParams
+
+  constructor(element: UniNativeViewElement) {
+    this.$element = element
+    this.params = { holder: this.view.getHolder() }
+    this.$element.bindHarmonyController(this)
+  }
+
+  update(liveID: string, viewType: string) {
+    if (this.view.isDisposed()) return
+    console.log(`${TAG} LiveCoreView.update liveID=${liveID} viewType=${viewType}`)
+    try {
+      const needBind = this.view.prepareView(viewType)
+      if (needBind && this.builder == null) {
+        this.builder = this.$element.bindHarmonyWrappedBuilder(
+          wrapBuilder<[LiveCoreViewParams]>(buildAtomicLiveView),
+          this.params
+        )
+        console.log(`${TAG} LiveCoreView builder bound`)
+      }
+      if (viewType == VIEW_TYPE_PUSH) {
+        this.view.bindPusher()
+      } else if (viewType == VIEW_TYPE_PLAY) {
+        this.view.startPlay(liveID)
+      }
+    } catch (e) {
+      const err = e as Error
+      console.error(`${TAG} LiveCoreView update error:`, err.message, err.stack)
+    }
+  }
+
+  destroy() {
+    this.view.destroy()
+    this.builder = null
+  }
+}
+
+type EduParticipantViewParams = {
+  holder: EduParticipantHolder
+}
+
+/**
+ * EduParticipantView —— 鸿蒙端教育成员流渲染的 UTS ↔ ArkUI 桥接壳
+ *
+ * 只持有 UniNativeViewElement 并挂载 ArkUI Builder，渲染器的创建、重试与成员资料更新都在
+ * arkts/education/EduParticipantRender.ets。
+ *
+ * Builder 在 onviewinit 时立即绑定，保证原生视图层级一定挂上；holder.controller 何时有值
+ * 由 ArkUI 的 @ObjectLink 驱动重新组合。
+ */
+export class EduParticipantView {
+  private $element: UniNativeViewElement
+  private render: EduParticipantRender = new EduParticipantRender()
+  private builder: BuilderNode<[EduParticipantViewParams]> | null = null
+  private params: EduParticipantViewParams
+
+  constructor(element: UniNativeViewElement) {
+    this.$element = element
+    this.params = { holder: this.render.getHolder() }
+    this.$element.bindHarmonyController(this)
+  }
+
+  mount() {
+    if (this.render.isDisposed() || this.builder != null) return
+    try {
+      this.builder = this.$element.bindHarmonyWrappedBuilder(
+        wrapBuilder<[EduParticipantViewParams]>(buildEduParticipant),
+        this.params
+      )
+      console.log(`${TAG} EduParticipantView builder bound`)
+    } catch (e) {
+      this.builder = null
+      const err = e as Error
+      console.error(`${TAG} EduParticipantView mount error:`, err.message, err.stack)
+    }
+  }
+
+  update(
+    roomID: string,
+    userID: string,
+    userName: string,
+    avatarURL: string,
+    nameCard: string,
+    hasStream: boolean,
+    streamType: number,
+    fillMode: number,
+    active: boolean,
+    cornerRadius: number
+  ) {
+    if (this.render.isDisposed()) return
+    try {
+      this.render.update(roomID, userID, userName, avatarURL, nameCard, hasStream, streamType, fillMode, active, cornerRadius)
+    } catch (e) {
+      const err = e as Error
+      console.error(`${TAG} EduParticipantView update error:`, err.message, err.stack)
+    }
+  }
+
+  destroy() {
+    this.render.destroy()
+    this.builder = null
+  }
+}
+
+type CameraTestViewParams = {
+  holder: CameraTestHolder
+}
+
+/**
+ * CameraTestView —— 鸿蒙端课前摄像头预览的 UTS ↔ ArkUI 桥接壳
+ *
+ * 与 LiveCoreView / EduParticipantView 同构，渲染目标的登记与释放在 arkts/education/CameraTestRender.ets。
+ */
+export class CameraTestView {
+  private $element: UniNativeViewElement
+  private render: CameraTestRender = new CameraTestRender()
+  private builder: BuilderNode<[CameraTestViewParams]> | null = null
+  private params: CameraTestViewParams
+
+  constructor(element: UniNativeViewElement) {
+    this.$element = element
+    this.params = { holder: this.render.getHolder() }
+    this.$element.bindHarmonyController(this)
+  }
+
+  mount() {
+    if (this.render.isDisposed() || this.builder != null) return
+    try {
+      this.builder = this.$element.bindHarmonyWrappedBuilder(
+        wrapBuilder<[CameraTestViewParams]>(buildCameraTest),
+        this.params
+      )
+      console.log(`${TAG} CameraTestView builder bound`)
+    } catch (e) {
+      this.builder = null
+      const err = e as Error
+      console.error(`${TAG} CameraTestView mount error:`, err.message, err.stack)
+    }
+  }
+
+  update(viewID: string, cornerRadius: number) {
+    if (this.render.isDisposed()) return
+    this.render.update(viewID, cornerRadius)
+  }
+
+  destroy() {
+    this.render.destroy()
+    this.builder = null
+  }
+}
+
+type EduLoadingViewParams = {
+  holder: EduLoadingHolder
+}
+
+export class EduLoadingView {
+  private $element: UniNativeViewElement
+  private render: EduLoadingRender = new EduLoadingRender()
+  private builder: BuilderNode<[EduLoadingViewParams]> | null = null
+  private params: EduLoadingViewParams
+
+  constructor(element: UniNativeViewElement) {
+    this.$element = element
+    this.params = { holder: this.render.getHolder() }
+    this.$element.bindHarmonyController(this)
+  }
+
+  mount() {
+    if (this.render.isDisposed() || this.builder != null) return
+    try {
+      this.builder = this.$element.bindHarmonyWrappedBuilder(
+        wrapBuilder<[EduLoadingViewParams]>(buildEduLoading),
+        this.params
+      )
+    } catch (e) {
+      this.builder = null
+      const err = e as Error
+      console.error(`${TAG} EduLoadingView mount error:`, err.message, err.stack)
+    }
+  }
+
+  update(visible: boolean, text: string, dark: boolean) {
+    if (this.render.isDisposed()) return
+    this.render.update(visible, text, dark)
+  }
+
+  destroy() {
+    this.render.destroy()
+    this.builder = null
+  }
+}

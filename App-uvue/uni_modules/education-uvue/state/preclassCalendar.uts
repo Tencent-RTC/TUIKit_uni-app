@@ -1,0 +1,177 @@
+import { computed, ref, watch, type ComputedRef, type Ref } from 'vue'
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { addDays, daysInMonth, formatMonthLabel, startOfDay, startOfMonth } from '../utils/scheduleTime.uts'
+import { t } from '../i18n/index.uts'
+import { useCourseSource } from './courseSource.uts'
+import { useWindowMetrics } from './windowMetrics.uts'
+import { type ClassCourse } from './types.uts'
+
+const WEEK_DAYS: number = 7
+
+export type CalendarCell = {
+  time: number
+  num: string
+  label: string
+  past: boolean
+  today: boolean
+  on: boolean
+  out: boolean
+  dot: boolean
+}
+
+export type CalendarWeek = {
+  key: string
+  cells: CalendarCell[]
+}
+
+export type PreclassCalendar = {
+  monthLabel: ComputedRef<string>
+  atToday: ComputedRef<boolean>
+  isTodaySelected: ComputedRef<boolean>
+  chips: ComputedRef<CalendarCell[]>
+  weekNames: ComputedRef<string[]>
+  weeks: ComputedRef<CalendarWeek[]>
+  dayCourses: ComputedRef<ClassCourse[]>
+  selectDay: (time: number) => void
+  shiftPeriod: (step: number) => void
+  goToToday: () => void
+  resetToToday: () => void
+}
+
+let instance: PreclassCalendar | null = null
+
+function buildCalendar(): PreclassCalendar {
+  const source = useCourseSource()
+  const metrics = useWindowMetrics()
+
+  const selectedDay: Ref<number> = ref<number>(startOfDay(Date.now()))
+  const anchorDay: Ref<number> = ref<number>(startOfDay(Date.now()))
+  const viewMonth: Ref<number> = ref<number>(startOfMonth(Date.now(), 0))
+
+  const courseDays: ComputedRef<number[]> = computed((): number[] => {
+    return source.courses.value.map((course: ClassCourse): number => startOfDay(course.start * 1000))
+  })
+
+  const buildCalendarCell = (time: number, label: string, today: number, outMonth: boolean): CalendarCell => {
+    return {
+      time: time,
+      num: new Date(time).getDate().toString(),
+      label: label,
+      past: time < today,
+      today: time == today,
+      on: time == selectedDay.value,
+      out: outMonth,
+      dot: courseDays.value.includes(time)
+    } as CalendarCell
+  }
+
+  const monthLabel: ComputedRef<string> = computed((): string => {
+    return formatMonthLabel(metrics.landscape.value ? viewMonth.value : selectedDay.value)
+  })
+
+  const atToday: ComputedRef<boolean> = computed((): boolean => {
+    const today: number = startOfDay(Date.now())
+    if (selectedDay.value != today) {
+      return false
+    }
+    return metrics.landscape.value ? viewMonth.value == startOfMonth(today, 0) : anchorDay.value == today
+  })
+
+  const chips: ComputedRef<CalendarCell[]> = computed((): CalendarCell[] => {
+    const today: number = startOfDay(Date.now())
+    const result: CalendarCell[] = []
+    for (let i = 0; i < WEEK_DAYS; i++) {
+      const time: number = addDays(anchorDay.value, i)
+      const label: string = time == today
+        ? t('education.calendar.today')
+        : t('education.weekday.' + new Date(time).getDay().toString())
+      result.push(buildCalendarCell(time, label, today, false))
+    }
+    return result
+  })
+
+  const weekNames: ComputedRef<string[]> = computed((): string[] => {
+    const names: string[] = []
+    for (let i = 0; i < WEEK_DAYS; i++) {
+      names.push(t('education.calendar.weekShort.' + i.toString()))
+    }
+    return names
+  })
+
+  const weeks: ComputedRef<CalendarWeek[]> = computed((): CalendarWeek[] => {
+    const today: number = startOfDay(Date.now())
+    const first: Date = new Date(viewMonth.value)
+    const month: number = first.getMonth()
+    const rowCount: number = Math.ceil((first.getDay() + daysInMonth(viewMonth.value)) / WEEK_DAYS)
+    const result: CalendarWeek[] = []
+    for (let row = 0; row < rowCount; row++) {
+      const cells: CalendarCell[] = []
+      for (let col = 0; col < WEEK_DAYS; col++) {
+        const time: number = addDays(viewMonth.value, row * WEEK_DAYS + col - first.getDay())
+        cells.push(buildCalendarCell(time, '', today, new Date(time).getMonth() != month))
+      }
+      result.push({ key: row.toString(), cells: cells } as CalendarWeek)
+    }
+    return result
+  })
+
+  const dayCourses: ComputedRef<ClassCourse[]> = computed((): ClassCourse[] => {
+    return source.courses.value.filter((course: ClassCourse): boolean => startOfDay(course.start * 1000) == selectedDay.value)
+  })
+
+  const isTodaySelected: ComputedRef<boolean> = computed((): boolean => selectedDay.value == startOfDay(Date.now()))
+
+  const selectDay = (time: number): void => {
+    selectedDay.value = time
+    viewMonth.value = startOfMonth(time, 0)
+    if (time < anchorDay.value || time > addDays(anchorDay.value, WEEK_DAYS - 1)) {
+      anchorDay.value = time
+    }
+  }
+
+  const resetToToday = (): void => {
+    const today: number = startOfDay(Date.now())
+    anchorDay.value = today
+    selectedDay.value = today
+    viewMonth.value = startOfMonth(today, 0)
+  }
+
+  watch((): boolean => metrics.landscape.value, (): void => {
+    selectDay(selectedDay.value)
+  })
+
+  return {
+    monthLabel: monthLabel,
+    atToday: atToday,
+    isTodaySelected: isTodaySelected,
+    chips: chips,
+    weekNames: weekNames,
+    weeks: weeks,
+    dayCourses: dayCourses,
+    selectDay: selectDay,
+    shiftPeriod: (step: number): void => {
+      if (metrics.landscape.value) {
+        viewMonth.value = startOfMonth(viewMonth.value, step)
+        return
+      }
+      anchorDay.value = addDays(anchorDay.value, step * WEEK_DAYS)
+      selectedDay.value = anchorDay.value
+    },
+    goToToday: (): void => {
+      resetToToday()
+    },
+    resetToToday: resetToToday
+  } as PreclassCalendar
+}
+
+export function usePreclassCalendar(): PreclassCalendar {
+  if (instance != null) {
+    return instance!
+  }
+  let created: PreclassCalendar | null = null
+  runInSingletonScope((): void => {
+    created = buildCalendar()
+  })
+  instance = created
+  return created!
+}

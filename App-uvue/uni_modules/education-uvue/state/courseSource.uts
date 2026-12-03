@@ -1,0 +1,374 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { ref, computed, watch, type Ref, type ComputedRef } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import {
+  GetScheduledAttendeesOptions,
+  GetScheduledRoomListOptions,
+  RoomEvent,
+  RoomEventPayload,
+  RoomInfo,
+  RoomUser,
+  ScheduledRoomListResult
+} from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { type ClassCourse, type Attendee } from './types.uts'
+import { type CourseSource } from './sourceTypes.uts'
+
+const MAX_PAGES: number = 10
+const COURSE_CLOCK_MS: number = 60000
+const EVENT_RELOAD_DELAY_MS: number = 2000
+const COURSE_LOAD_TIMEOUT_MS: number = 10000
+
+let instance: CourseSource | null = null
+
+function convertToSeconds(value: number): number {
+  return value > 1000000000000 ? Math.floor(value / 1000) : value
+}
+
+function buildCourse(info: RoomInfo, nowMs: number): ClassCourse {
+  const start: number = convertToSeconds(info.scheduledStartTime)
+  const end: number = convertToSeconds(info.scheduledEndTime)
+  return {
+    roomId: info.roomID,
+    title: info.roomName.length > 0 ? info.roomName : info.roomID,
+    start: start,
+    end: end > start ? end : start + 45 * 60,
+    teacherName: info.roomOwner.userName.length > 0 ? info.roomOwner.userName : info.roomOwner.userID,
+    teacherAvatar: info.roomOwner.avatarURL,
+    status: nowMs >= start * 1000 ? 'live' : 'idle',
+    classMode: info.roomID.startsWith('edu_small_') ? 'small' : 'oneOnOne'
+  } as ClassCourse
+}
+
+function buildCourseSource(): CourseSource {
+  const room = useRoomState()
+  const login = useLoginState()
+
+  const isLoaded: Ref<boolean> = ref<boolean>(false)
+  const courses: Ref<ClassCourse[]> = ref<ClassCourse[]>([] as ClassCourse[])
+  const attendeeCache: Ref<Map<string, Attendee[]>> = ref<Map<string, Attendee[]>>(new Map<string, Attendee[]>())
+  const nowRef: Ref<number> = ref<number>(Date.now())
+  let clockTimer: number = 0
+
+  const startClock = (): void => {
+    if (clockTimer != 0) {
+      return
+    }
+    clockTimer = setInterval((): void => {
+      nowRef.value = Date.now()
+    }, COURSE_CLOCK_MS)
+  }
+
+  const stopClock = (): void => {
+    if (clockTimer != 0) {
+      clearInterval(clockTimer)
+      clockTimer = 0
+    }
+  }
+
+  const userName: ComputedRef<string> = computed((): string => {
+    const user = login.loginUserInfo.value
+    if (user == null) {
+      return ''
+    }
+    const nickname: string = user!.nickname ?? ''
+    return nickname.length > 0 ? nickname : (user!.userID ?? '')
+  })
+
+  const userAvatar: ComputedRef<string> = computed((): string => {
+    const user = login.loginUserInfo.value
+    return user == null ? '' : (user!.avatarURL ?? '')
+  })
+
+  const userID: ComputedRef<string> = computed((): string => {
+    const user = login.loginUserInfo.value
+    return user == null ? '' : (user!.userID ?? '')
+  })
+
+  let lastKnown: RoomInfo[] = [] as RoomInfo[]
+  const removedIds: Set<string> = new Set<string>()
+  const endedIds: Set<string> = new Set<string>()
+  const attendeeLoading: Set<string> = new Set<string>()
+  const attendeeFailed: Set<string> = new Set<string>()
+  let inflight: Promise<void> | null = null
+
+  const resolveSource = (authoritative: boolean): RoomInfo[] => {
+    const raw: RoomInfo[] = room.scheduledRoomList.value
+    if (authoritative) {
+      const present: Set<string> = new Set<string>()
+      raw.forEach((info: RoomInfo): void => {
+        present.add(info.roomID)
+      })
+      const stale: string[] = [] as string[]
+      removedIds.forEach((id: string): void => {
+        if (!present.has(id)) {
+          stale.push(id)
+        }
+      })
+      stale.forEach((id: string): void => {
+        removedIds.delete(id)
+      })
+      lastKnown = raw.filter((info: RoomInfo): boolean => !removedIds.has(info.roomID))
+      return lastKnown
+    }
+    const merged: RoomInfo[] = [] as RoomInfo[]
+    const seen: Set<string> = new Set<string>()
+    raw.forEach((info: RoomInfo): void => {
+      if (!removedIds.has(info.roomID)) {
+        seen.add(info.roomID)
+        merged.push(info)
+      }
+    })
+    if (merged.length < lastKnown.length) {
+      console.log('[education] scheduled list shrank', lastKnown.length, '->', raw.length)
+    }
+    lastKnown.forEach((info: RoomInfo): void => {
+      if (!seen.has(info.roomID) && !removedIds.has(info.roomID)) {
+        merged.push(info)
+      }
+    })
+    lastKnown = merged
+    return merged
+  }
+
+  const markRemoved = (payload: RoomEventPayload): void => {
+    const info: RoomInfo | null = payload.roomInfo
+    if (info != null) {
+      removedIds.add(info!.roomID)
+    }
+  }
+
+  const markEnded = (payload: RoomEventPayload): void => {
+    let roomID: string = ''
+    const info: RoomInfo | null = payload.roomInfo
+    if (info != null) {
+      roomID = info!.roomID
+    }
+    if (roomID.length == 0) {
+      const current: RoomInfo | null = room.currentRoom.value
+      if (current != null) {
+        roomID = current!.roomID
+      }
+    }
+    if (roomID.length == 0) {
+      console.log('[education] room ended without room id')
+      return
+    }
+    endedIds.add(roomID)
+    console.log('[education] room ended', roomID)
+  }
+
+  const rebuildCourses = (authoritative: boolean): void => {
+    const nowMs: number = nowRef.value
+    const visible: ClassCourse[] = resolveSource(authoritative)
+      .filter((info: RoomInfo): boolean => {
+        if (!info.roomID.startsWith('edu_') || endedIds.has(info.roomID)) {
+          return false
+        }
+        const start: number = convertToSeconds(info.scheduledStartTime)
+        const end: number = convertToSeconds(info.scheduledEndTime)
+        if (start <= 0 || end <= 0) {
+          return false
+        }
+        return end * 1000 > nowMs
+      })
+      .map((info: RoomInfo): ClassCourse => buildCourse(info, nowMs))
+    courses.value = visible.sort((a: ClassCourse, b: ClassCourse): number => a.start - b.start)
+  }
+
+  watch((): RoomInfo[] => room.scheduledRoomList.value, (): void => {
+    rebuildCourses(false)
+  }, { immediate: true, deep: true })
+
+  watch((): number => nowRef.value, (): void => {
+    rebuildCourses(false)
+  })
+
+  const loadAttendees = async (roomID: string): Promise<void> => {
+    if (attendeeLoading.has(roomID)) {
+      return
+    }
+    attendeeLoading.add(roomID)
+    let users: RoomUser[] = [] as RoomUser[]
+    try {
+      const result = await room.getScheduledAttendees({ roomID: roomID, cursor: '' } as GetScheduledAttendeesOptions)
+      users = result.attendees
+    } catch (e) {
+      attendeeLoading.delete(roomID)
+      attendeeFailed.add(roomID)
+      console.error('[education] load attendees failed', e)
+      return
+    }
+    attendeeLoading.delete(roomID)
+    attendeeFailed.delete(roomID)
+    console.log('[education] attendees loaded', roomID, users.length)
+    const next: Map<string, Attendee[]> = new Map<string, Attendee[]>()
+    attendeeCache.value.forEach((value: Attendee[], key: string): void => {
+      next.set(key, value)
+    })
+    next.set(roomID, users.map((user: RoomUser): Attendee => ({ userID: user.userID, userName: user.userName.length > 0 ? user.userName : user.userID, avatarUrl: user.avatarURL } as Attendee)))
+    attendeeCache.value = next
+  }
+
+  function refreshCachedAttendees(): void {
+    attendeeCache.value.forEach((_value: Attendee[], key: string): void => {
+      if (room.scheduledRoomList.value.some((info: RoomInfo): boolean => info.roomID == key)) {
+        loadAttendees(key)
+      }
+    })
+  }
+
+  let loadPending: boolean = false
+  let eventTimer: number = 0
+
+  const loadCoursePages = async (): Promise<void> => {
+    let cursor: string = ''
+    let page: number = 0
+    let succeeded: boolean = true
+    try {
+      do {
+        const result: ScheduledRoomListResult = await room.getScheduledRoomList({ cursor: cursor } as GetScheduledRoomListOptions)
+        cursor = result.cursor
+        page = page + 1
+      } while (cursor.length > 0 && page < MAX_PAGES)
+    } catch (e) {
+      succeeded = false
+      console.error('[education] load scheduled rooms failed', e)
+    }
+    isLoaded.value = true
+    if (succeeded) {
+      console.log('[education] scheduled rooms loaded', room.scheduledRoomList.value.map((info: RoomInfo): string => info.roomID + ':' + info.roomStatus.toString()).join(','))
+      rebuildCourses(true)
+    }
+    attendeeFailed.clear()
+    refreshCachedAttendees()
+  }
+
+  function loadCourses(): Promise<void> {
+    if (inflight != null) {
+      loadPending = true
+      return inflight!
+    }
+    const bounded: Promise<void> = new Promise<void>((resolve) => {
+      const timer: number = setTimeout((): void => {
+        console.warn('[education] load scheduled rooms timed out')
+        resolve()
+      }, COURSE_LOAD_TIMEOUT_MS)
+      loadCoursePages().catch((): void => {
+        console.error('[education] load courses failed')
+      }).then((): void => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+    const task: Promise<void> = bounded.then((): void => {
+      inflight = null
+      if (loadPending) {
+        loadPending = false
+        loadCourses()
+      }
+    })
+    inflight = task
+    return task
+  }
+
+  const reloadOnEvent = (name: string): void => {
+    console.log('[education] scheduled room event', name)
+    loadCourses()
+    clearTimeout(eventTimer)
+    eventTimer = setTimeout((): void => {
+      loadCourses()
+    }, EVENT_RELOAD_DELAY_MS)
+  }
+
+  const resumeClock = (): void => {
+    nowRef.value = Date.now()
+    startClock()
+  }
+
+  const pauseClock = (): void => {
+    stopClock()
+  }
+
+  const resetForAccount = (): void => {
+    clearTimeout(eventTimer)
+    lastKnown = [] as RoomInfo[]
+    removedIds.clear()
+    endedIds.clear()
+    attendeeLoading.clear()
+    attendeeFailed.clear()
+    attendeeCache.value = new Map<string, Attendee[]>()
+    courses.value = [] as ClassCourse[]
+    isLoaded.value = false
+    room.scheduledRoomList.value = [] as RoomInfo[]
+    room.scheduledRoomListCursor.value = ''
+  }
+
+  watch((): string => userID.value, (next: string): void => {
+    resetForAccount()
+    if (next.length > 0) {
+      loadCourses()
+    }
+  })
+
+  loadCourses()
+
+  room.subscribeEvent(RoomEvent.onRoomEnded, (payload: RoomEventPayload): void => {
+    markEnded(payload)
+    markRemoved(payload)
+    rebuildCourses(false)
+    reloadOnEvent('roomEnded')
+  })
+  room.subscribeEvent(RoomEvent.onAddedToScheduledRoom, (payload: RoomEventPayload): void => {
+    const info: RoomInfo | null = payload.roomInfo
+    if (info != null) {
+      removedIds.delete(info!.roomID)
+      endedIds.delete(info!.roomID)
+    }
+    reloadOnEvent('added')
+  })
+  room.subscribeEvent(RoomEvent.onRemovedFromScheduledRoom, (payload: RoomEventPayload): void => {
+    markRemoved(payload)
+    reloadOnEvent('removed')
+  })
+  room.subscribeEvent(RoomEvent.onScheduledRoomCancelled, (payload: RoomEventPayload): void => {
+    markEnded(payload)
+    markRemoved(payload)
+    rebuildCourses(false)
+    reloadOnEvent('cancelled')
+  })
+
+  return {
+    userName: userName,
+    userAvatar: userAvatar,
+    userID: userID,
+    courses: courses,
+    isLoaded: isLoaded,
+    reload: (): Promise<void> => { return loadCourses() },
+    getAttendees: (roomId: string): Attendee[] => {
+      const cached: Attendee[] | null = attendeeCache.value.get(roomId) ?? null
+      if (cached == null) {
+        if (!attendeeLoading.has(roomId) && !attendeeFailed.has(roomId)) {
+          loadAttendees(roomId)
+        }
+        return [] as Attendee[]
+      }
+      return cached!
+    },
+    now: nowRef,
+    resumeClock: resumeClock,
+    pauseClock: pauseClock
+  } as CourseSource
+}
+
+export function useCourseSource(): CourseSource {
+  if (instance != null) {
+    return instance!
+  }
+  let created: CourseSource | null = null
+  runInSingletonScope((): void => {
+    created = buildCourseSource()
+  })
+  instance = created
+  return created!
+}

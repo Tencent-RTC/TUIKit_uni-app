@@ -1,0 +1,132 @@
+/**
+ * 直播舞台手势识别（由 tuikit-atomicx-uvue/utils/stageGesture.ts 迁移为 UTS）。
+ * 在宿主根视图 touchstart / touchend 上驱动，区分点击、连续点击（双击）与横向滑动。
+ * 坐标取触摸点页面坐标（px）。
+ */
+
+export type StagePoint = {
+  x: number
+  y: number
+}
+
+export type StageGestureOptions = {
+  /** 当前屏幕宽度（px），用于计算横滑距离阈值 */
+  screenWidth?: () => number
+  /** 区域过滤：返回 false 的触摸不参与连续点击与滑动识别 */
+  accept?: (point: StagePoint) => boolean
+  /** 每次点击（不受 accept 过滤） */
+  onTap?: (point: StagePoint) => void
+  /** 连续点击（与上一次点击间隔不超过 DOUBLE_TAP_INTERVAL_MS） */
+  onDoubleTap?: (point: StagePoint) => void
+  /** 横向滑动结束：'right' 向右，'left' 向左 */
+  onSwipe?: (direction: string) => void
+}
+
+export type StageGestureHandlers = {
+  onTouchStart: (event: UniTouchEvent) => void
+  onTouchEnd: (event: UniTouchEvent) => void
+  resetDoubleTap: () => void
+}
+
+const DOUBLE_TAP_INTERVAL_MS = 420
+const TAP_SLOP_PX = 12
+const TAP_MAX_DURATION_MS = 350
+const SWIPE_MIN_RATIO = 0.22
+const SWIPE_MIN_VELOCITY = 0.45
+const SWIPE_DIRECTION_RATIO = 1.15
+
+function readTouchPoint(event: UniTouchEvent): StagePoint | null {
+  let list = event.changedTouches
+  if (list.length == 0) list = event.touches
+  if (list.length == 0) return null
+  const touch = list[0]
+  const x = touch.pageX
+  const y = touch.pageY
+  if (isNaN(x) || isNaN(y)) return null
+  return { x: x, y: y } as StagePoint
+}
+
+export function createStageGesture(options: StageGestureOptions): StageGestureHandlers {
+  let hasStart = false
+  let startX = 0
+  let startY = 0
+  let startAt = 0
+  let lastTapAt = 0
+
+  const accepted = (point: StagePoint): boolean => {
+    const fn = options.accept
+    return fn != null ? fn!(point) : true
+  }
+
+  const resetDoubleTap = (): void => {
+    lastTapAt = 0
+  }
+
+  const onTouchStart = (event: UniTouchEvent): void => {
+    const point = readTouchPoint(event)
+    if (point == null) {
+      hasStart = false
+      return
+    }
+    hasStart = true
+    startX = point.x
+    startY = point.y
+    startAt = Date.now()
+  }
+
+  const handleTap = (point: StagePoint): void => {
+    const tapCb = options.onTap
+    if (tapCb != null) tapCb!(point)
+    if (!accepted(point)) {
+      resetDoubleTap()
+      return
+    }
+    const now = Date.now()
+    const isContinuous = lastTapAt > 0 && now - lastTapAt <= DOUBLE_TAP_INTERVAL_MS
+    lastTapAt = now
+    if (isContinuous) {
+      const doubleCb = options.onDoubleTap
+      if (doubleCb != null) doubleCb!(point)
+    }
+  }
+
+  const onTouchEnd = (event: UniTouchEvent): void => {
+    const point = readTouchPoint(event)
+    if (point == null) return
+    const started = hasStart
+    hasStart = false
+
+    if (!started) {
+      handleTap(point)
+      return
+    }
+
+    const dx = point.x - startX
+    const dy = point.y - startY
+    const duration = Math.max(1, Date.now() - startAt)
+    const startPoint = { x: startX, y: startY } as StagePoint
+
+    if (Math.abs(dx) <= TAP_SLOP_PX && Math.abs(dy) <= TAP_SLOP_PX && duration <= TAP_MAX_DURATION_MS) {
+      handleTap(point)
+      return
+    }
+
+    resetDoubleTap()
+    const swipeCb = options.onSwipe
+    if (swipeCb == null || !accepted(startPoint)) return
+    if (Math.abs(dx) <= Math.abs(dy) * SWIPE_DIRECTION_RATIO) return
+    const screenWidthFn = options.screenWidth
+    const screenWidth = screenWidthFn != null ? screenWidthFn!() : 0
+    const distanceEnough = Math.abs(dx) >= Math.max(screenWidth, 1) * SWIPE_MIN_RATIO
+    const fastEnough = Math.abs(dx) / duration >= SWIPE_MIN_VELOCITY && Math.abs(dx) > TAP_SLOP_PX * 3
+    if (distanceEnough || fastEnough) {
+      swipeCb!(dx > 0 ? 'right' : 'left')
+    }
+  }
+
+  return {
+    onTouchStart: onTouchStart,
+    onTouchEnd: onTouchEnd,
+    resetDoubleTap: resetDoubleTap,
+  } as StageGestureHandlers
+}

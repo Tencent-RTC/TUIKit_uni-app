@@ -1,0 +1,124 @@
+import { resolveSafeSide, resolveSafeTop } from './statusBar.uts'
+
+export type EduRect = {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+export type WindowBox = {
+  width: number
+  height: number
+  safeTop: number
+  safeBottom: number
+  safeLeft: number
+  safeRight: number
+}
+
+export type EduLayout = {
+  landscape: boolean
+  topbarHeight: number
+  bodyHeight: number
+  main: EduRect
+  railTeacher: EduRect
+  railStudent: EduRect
+  chat: EduRect
+}
+
+const SEAM: number = 6
+const TILE_ASPECT: number = 0.75
+const BOARD_ASPECT: number = 9 / 16
+const PORTRAIT_BAR: number = 48
+const LANDSCAPE_BAR: number = 40
+const LANDSCAPE_RAIL_MAX: number = 260
+const LANDSCAPE_RAIL_MIN: number = 160
+const PORTRAIT_BOARD_MAX_RATIO: number = 0.3
+
+function makeRect(left: number, top: number, width: number, height: number): EduRect {
+  return {
+    left: Math.round(left),
+    top: Math.round(top),
+    width: Math.round(Math.max(width, 0)),
+    height: Math.round(Math.max(height, 0))
+  }
+}
+
+export function readSafeTopInset(): number {
+  const insets = uni.getWindowInfo().safeAreaInsets
+  return insets != null ? insets.top : 0
+}
+
+export function readSafeLeftInset(): number {
+  const insets = uni.getWindowInfo().safeAreaInsets
+  return insets != null ? insets.left : 0
+}
+
+export function readSafeRightInset(): number {
+  const insets = uni.getWindowInfo().safeAreaInsets
+  return insets != null ? insets.right : 0
+}
+
+export function readWindowBox(): WindowBox {
+  const info = uni.getWindowInfo()
+  const insets = info.safeAreaInsets
+  const width: number = info.windowWidth > 0 ? info.windowWidth : info.screenWidth
+  const height: number = info.windowHeight > 0 ? info.windowHeight : info.screenHeight
+  return {
+    width: width,
+    height: height,
+    safeTop: resolveSafeTop(insets != null ? insets.top : 0, width, height),
+    safeBottom: insets != null ? insets.bottom : 0,
+    safeLeft: resolveSafeSide(insets != null ? insets.left : 0, width, height),
+    safeRight: resolveSafeSide(insets != null ? insets.right : 0, width, height)
+  }
+}
+
+function computePortraitLayout(box: WindowBox): EduLayout {
+  const topbarHeight: number = PORTRAIT_BAR + box.safeTop
+  const bodyHeight: number = box.height - topbarHeight
+  const tileWidth: number = (box.width - SEAM * 3) / 2
+  const tileHeight: number = tileWidth * TILE_ASPECT
+  const railRowHeight: number = tileHeight + SEAM * 2
+  const mainWidth: number = box.width - SEAM * 2
+  const mainHeight: number = Math.min(mainWidth * BOARD_ASPECT, box.height * PORTRAIT_BOARD_MAX_RATIO)
+  const chatTop: number = railRowHeight + mainHeight + SEAM
+  return {
+    landscape: false,
+    topbarHeight: topbarHeight,
+    bodyHeight: bodyHeight,
+    main: makeRect(SEAM, railRowHeight, mainWidth, mainHeight),
+    railTeacher: makeRect(SEAM, SEAM, tileWidth, tileHeight),
+    railStudent: makeRect(SEAM * 2 + tileWidth, SEAM, tileWidth, tileHeight),
+    chat: makeRect(SEAM, chatTop, mainWidth, bodyHeight - chatTop - SEAM)
+  }
+}
+
+function computeLandscapeLayout(box: WindowBox): EduLayout {
+  const topbarHeight: number = LANDSCAPE_BAR + box.safeTop
+  const bodyHeight: number = box.height - topbarHeight
+  const padLeft: number = SEAM + box.safeLeft
+  const innerWidth: number = box.width - SEAM * 2 - box.safeLeft - box.safeRight
+  const innerHeight: number = bodyHeight - SEAM * 2
+  const railWidth: number = Math.max(Math.min((bodyHeight - SEAM * 3) * 2 / 3, LANDSCAPE_RAIL_MAX), LANDSCAPE_RAIL_MIN)
+  const tileHeight: number = railWidth * TILE_ASPECT
+  const stackHeight: number = tileHeight * 2 + SEAM
+  const stackTop: number = SEAM + (innerHeight - stackHeight) / 2
+  const railLeft: number = padLeft + innerWidth - railWidth
+  const columnWidth: number = innerWidth - railWidth - SEAM
+  const boardWidth: number = Math.min(columnWidth, innerHeight / BOARD_ASPECT)
+  const boardHeight: number = boardWidth * BOARD_ASPECT
+  return {
+    landscape: true,
+    topbarHeight: topbarHeight,
+    bodyHeight: bodyHeight,
+    main: makeRect(padLeft + (columnWidth - boardWidth) / 2, SEAM + (innerHeight - boardHeight) / 2, boardWidth, boardHeight),
+    railTeacher: makeRect(railLeft, stackTop, railWidth, tileHeight),
+    railStudent: makeRect(railLeft, stackTop + tileHeight + SEAM, railWidth, tileHeight),
+    chat: makeRect(0, 0, 0, 0)
+  }
+}
+
+export function computeEduLayout(box: WindowBox): EduLayout {
+  return box.width > box.height ? computeLandscapeLayout(box) : computePortraitLayout(box)
+}

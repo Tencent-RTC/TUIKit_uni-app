@@ -1,0 +1,101 @@
+<template>
+  <view v-if="open" class="fault-layer" :class="landscape ? 'fault-layer-center' : ''">
+    <view class="fault-mask" @click="hideFault"></view>
+    <view
+      class="fault-panel"
+      :class="[landscape ? 'fault-dialog' : 'fault-sheet', 'fault-panel-' + theme]"
+      :style="panelStyle"
+    >
+      <view class="fault-ico" :class="icoClass">
+        <image class="fault-ico-img" :class="landscape ? 'fault-ico-img-small' : ''" :src="icoSrc" mode="aspectFit"></image>
+      </view>
+      <text class="fault-title" :class="[landscape ? 'fault-title-small' : '', 'fault-title-' + theme]">{{ title }}</text>
+      <text class="fault-desc" :class="[landscape ? 'fault-desc-small' : '', 'fault-desc-' + theme]">{{ body }}</text>
+      <view class="fault-acts">
+        <view class="fault-btn fault-btn-primary" :class="landscape ? 'fault-btn-small' : ''" @click="handlePrimaryAction">
+          <text class="fault-btn-text fault-btn-text-solid">{{ primaryText }}</text>
+        </view>
+        <view
+          v-if="secondaryText.length > 0"
+          class="fault-btn"
+          :class="[landscape ? 'fault-btn-small' : '', 'fault-btn-secondary-' + theme]"
+          @click="hideFault"
+        >
+          <text class="fault-btn-text" :class="'fault-btn-text-' + theme">{{ secondaryText }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed } from 'vue'
+import { t, translateWithParam } from '../../../../i18n/index.uts'
+import { getColoredIcon } from '../../../../utils/iconSrc.uts'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { useFaultState } from '../../../../state/faultState.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+import { DEVICE_MIC, FAULT_DENIED, FAULT_NO_DEVICE } from '../../../../state/types.uts'
+
+const theme = useEduSettings().theme
+const fault = useFaultState()
+const metrics = useWindowMetrics()
+
+const open = computed((): boolean => fault.activeDevice.value.length > 0)
+const landscape = computed((): boolean => metrics.landscape.value)
+const isMic = computed((): boolean => fault.activeDevice.value == DEVICE_MIC)
+const kind = computed((): string => fault.activeFault.value)
+const deviceName = computed((): string => t('education.device.' + (isMic.value ? 'mic' : 'camera')))
+const title = computed((): string => translateWithParam('education.fault.' + kind.value + '.title', 'device', deviceName.value))
+const body = computed((): string => translateWithParam('education.fault.' + kind.value + '.body', 'device', deviceName.value))
+const primaryText = computed((): string => t('education.fault.' + kind.value + '.primary'))
+const secondaryText = computed((): string => t('education.fault.' + kind.value + '.secondary'))
+
+const icoName = computed((): string => {
+  const device: string = isMic.value ? 'mic' : 'cam'
+  if (!landscape.value) {
+    return 'fault-' + device + '-warning'
+  }
+  if (kind.value == FAULT_DENIED) {
+    return 'fault-lock'
+  }
+  if (kind.value == FAULT_NO_DEVICE) {
+    return 'fault-' + device + '-danger'
+  }
+  return 'fault-warning'
+})
+const icoSrc = computed((): string => getColoredIcon(icoName.value))
+const icoClass = computed((): string => {
+  if (!landscape.value) {
+    return 'fault-ico-round'
+  }
+  return 'fault-ico-box ' + (kind.value == FAULT_DENIED ? 'fault-ico-box-info' : 'fault-ico-box-danger')
+})
+
+const panelStyle = computed((): UTSJSONObject => {
+  if (landscape.value) {
+    return {} as UTSJSONObject
+  }
+  return { paddingBottom: (20 + metrics.box.value.safeBottom) + 'px' } as UTSJSONObject
+})
+
+const hideFault = (): void => {
+  fault.hide()
+}
+
+const handlePrimaryAction = (): void => {
+  if (kind.value == FAULT_DENIED) {
+    fault.openSettings()
+    return
+  }
+  if (kind.value == FAULT_NO_DEVICE) {
+    fault.hide()
+    return
+  }
+  fault.retry()
+}
+</script>
+
+<style lang="scss">
+@import './EduFaultSheet.scss';
+</style>

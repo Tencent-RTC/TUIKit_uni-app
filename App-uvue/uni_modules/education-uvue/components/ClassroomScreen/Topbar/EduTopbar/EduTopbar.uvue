@@ -1,0 +1,136 @@
+<template>
+  <view class="edu-topbar" :class="'edu-topbar-' + theme" :style="barStyle">
+    <view class="edu-topbar-left">
+      <EduIconButton :radius="8" @press="openLeaveCard">
+        <image class="edu-topbar-back-icon" :src="backIcon" mode="aspectFit"></image>
+      </EduIconButton>
+      <view class="edu-topbar-chip" @click="openInfoSheet">
+        <text class="edu-topbar-title" :class="'edu-topbar-title-' + theme">{{ titleText }}</text>
+        <view class="edu-topbar-timer edu-topbar-timer-port" :class="'edu-topbar-timer-line-' + theme">
+          <text class="edu-topbar-time" :class="'edu-topbar-time-' + theme">{{ clock.elapsed.value }}</text>
+        </view>
+        <image class="edu-topbar-caret" :style="caretStyle" :src="caretIcon" mode="aspectFit"></image>
+      </view>
+      <EduNetworkBadge />
+    </view>
+
+    <view class="edu-topbar-right">
+      <EduMicButton />
+      <view class="edu-topbar-camera">
+        <EduCameraButton />
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed } from 'vue'
+import { getThemedIcon } from '../../../../utils/iconSrc.uts'
+import { useClassClock } from '../../../../state/classClock.uts'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { OVERLAY_INFO, OVERLAY_LEAVE, useOverlayState } from '../../../../state/overlayState.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+import EduIconButton from '../EduIconButton/EduIconButton.uvue'
+import EduMicButton from '../EduMicButton/EduMicButton.uvue'
+import EduCameraButton from '../EduCameraButton/EduCameraButton.uvue'
+import EduNetworkBadge from '../EduNetworkBadge/EduNetworkBadge.uvue'
+
+const TITLE_MAX_PORTRAIT: number = 200
+const TITLE_MAX_LANDSCAPE: number = 280
+const TITLE_MAX_LANDSCAPE_RATIO: number = 0.42
+const TITLE_MIN: number = 60
+const CJK_CHAR_WIDTH: number = 12
+const LATIN_CHAR_WIDTH: number = 7
+const ELLIPSIS: string = '…'
+const HIGH_SURROGATE_MIN: number = 0xd800
+const HIGH_SURROGATE_MAX: number = 0xdbff
+const BAR_PAD_LEFT: number = 2
+const BAR_PAD_RIGHT: number = 8
+const BACK_WIDTH: number = 32
+const CHIP_FIXED: number = 6
+const TIMER_FIXED: number = 19
+const TIMER_TEXT: number = 56
+const CARET_FIXED: number = 20
+const NETWORK_FIXED: number = 28
+const DEVICE_FIXED: number = 70
+const BAR_SPARE: number = 6
+
+const theme = useEduSettings().theme
+const clock = useClassClock()
+const metrics = useWindowMetrics()
+const overlay = useOverlayState()
+
+const landscape = metrics.landscape
+
+const barStyle = computed((): UTSJSONObject => {
+  const box = metrics.box.value
+  return {
+    height: metrics.layout.value.topbarHeight + 'px',
+    paddingTop: box.safeTop + 'px',
+    paddingLeft: (2 + box.safeLeft) + 'px',
+    paddingRight: (8 + box.safeRight) + 'px'
+  } as UTSJSONObject
+})
+
+const titleMaxWidth = computed((): number => {
+  const box = metrics.box.value
+  const fixed: number = BAR_PAD_LEFT + BAR_PAD_RIGHT + box.safeLeft + box.safeRight + BACK_WIDTH + CHIP_FIXED + TIMER_FIXED + TIMER_TEXT + CARET_FIXED + NETWORK_FIXED + DEVICE_FIXED + BAR_SPARE
+  const room: number = Math.max(TITLE_MIN, box.width - fixed)
+  const cap: number = landscape.value ? Math.min(box.width * TITLE_MAX_LANDSCAPE_RATIO, TITLE_MAX_LANDSCAPE) : TITLE_MAX_PORTRAIT
+  return Math.min(cap, room)
+})
+
+const measureChar = (code: number): number => (code > 255 ? CJK_CHAR_WIDTH : LATIN_CHAR_WIDTH)
+
+const titleText = computed((): string => {
+  const text: string = clock.title.value
+  const limit: number = titleMaxWidth.value
+  let total: number = 0
+  for (let i: number = 0; i < text.length; i++) {
+    total += measureChar(text.charCodeAt(i) ?? 0)
+  }
+  if (total <= limit) {
+    return text
+  }
+  const budget: number = limit - CJK_CHAR_WIDTH
+  let used: number = 0
+  let cut: number = 0
+  for (let i: number = 0; i < text.length; i++) {
+    used += measureChar(text.charCodeAt(i) ?? 0)
+    if (used > budget) {
+      break
+    }
+    cut = i + 1
+  }
+  if (cut > 0) {
+    const last: number = text.charCodeAt(cut - 1) ?? 0
+    if (last >= HIGH_SURROGATE_MIN && last <= HIGH_SURROGATE_MAX) {
+      cut = cut - 1
+    }
+  }
+  return text.substring(0, cut) + ELLIPSIS
+})
+
+const backIcon = computed((): string => getThemedIcon(theme.value, 'chevron-right-mobile'))
+const caretIcon = computed((): string => getThemedIcon(theme.value, 'collapse'))
+const caretStyle = computed((): UTSJSONObject => {
+  const opened: boolean = overlay.current.value == OVERLAY_INFO
+  return { transform: 'rotate(' + (opened ? 180 : 0) + 'deg)' } as UTSJSONObject
+})
+
+const openLeaveCard = (): void => {
+  overlay.open(OVERLAY_LEAVE)
+}
+
+const openInfoSheet = (): void => {
+  if (overlay.current.value == OVERLAY_INFO) {
+    overlay.close()
+    return
+  }
+  overlay.open(OVERLAY_INFO)
+}
+</script>
+
+<style lang="scss">
+@import './EduTopbar.scss';
+</style>

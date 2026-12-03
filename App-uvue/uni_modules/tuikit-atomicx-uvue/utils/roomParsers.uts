@@ -1,0 +1,145 @@
+/**
+ * @module roomParsers
+ * room / chat 侧原生回包的 JSON 解析工具。
+ *
+ * 原生回包里有两种形态：字段本身是对象，或字段是「被二次序列化的 JSON 字符串」。
+ * 这里统一成可空返回，调用方只需判空，不必各自写 try/catch。
+ */
+
+/** 解析 JSON 字符串为 UTSJSONObject，失败或空串返回 null。 */
+export function parseJsonObject(jsonString: string): UTSJSONObject | null {
+  if (jsonString.length == 0) {
+    return null
+  }
+  try {
+    const parsed = JSON.parse<UTSJSONObject>(jsonString)
+    return parsed != null ? parsed! : null
+  } catch (e) {
+    return null
+  }
+}
+
+/** 解析 JSON 字符串为 UTSJSONObject 数组，失败或空串返回 null。 */
+export function parseJsonArray(jsonString: string): UTSJSONObject[] | null {
+  if (jsonString.length == 0) {
+    return null
+  }
+  try {
+    const parsed = JSON.parseArray<UTSJSONObject>(jsonString)
+    return parsed != null ? parsed! : null
+  } catch (e) {
+    return null
+  }
+}
+
+/**
+ * 取出可能被二次序列化的子对象：
+ * 字段是对象时直接返回，是 JSON 字符串时再解析一层。
+ */
+export function readNestedObject(source: UTSJSONObject, key: string): UTSJSONObject | null {
+  const direct = source.getJSON(key)
+  if (direct != null) {
+    return direct!
+  }
+  const text = source.getString(key)
+  if (text == null) {
+    return null
+  }
+  return parseJsonObject(text!)
+}
+
+/**
+ * 取出可能被二次序列化的子数组。
+ */
+export function readNestedArray(source: UTSJSONObject, key: string): UTSJSONObject[] | null {
+  const direct = source.getArray<UTSJSONObject>(key)
+  if (direct != null) {
+    return direct!
+  }
+  const text = source.getString(key)
+  if (text == null) {
+    return null
+  }
+  return parseJsonArray(text!)
+}
+
+/** 读取 string 字段，缺失回退空串。 */
+export function readString(source: UTSJSONObject, key: string): string {
+  return source.getString(key) ?? ''
+}
+
+/** 读取 number 字段，缺失回退 0；字符串数字也一并接受。 */
+export function readNumber(source: UTSJSONObject, key: string): number {
+  const value = source.getNumber(key)
+  if (value != null) {
+    return value!
+  }
+  const text = source.getString(key)
+  if (text != null && text!.length > 0) {
+    const parsed = parseFloat(text!)
+    if (!isNaN(parsed)) {
+      return parsed
+    }
+  }
+  return 0
+}
+
+/** 读取 boolean 字段，缺失回退 false。 */
+export function readBoolean(source: UTSJSONObject, key: string): boolean {
+  return source.getBoolean(key) ?? false
+}
+
+/**
+ * 遍历 UTSJSONObject 的一层键值对。
+ *
+ * 两端的 `toMap().forEach` 回调形态不同，必须条件编译，否则有一端恒为空：
+ * - Android：uts 编译成 Kotlin，拿到的是 kotlin.Map，回调是单参 `Map.Entry`；
+ * - iOS / Web：uts 编译成 JS（见 unpackage/dist/dev/app-ios/app-service.js），
+ *   拿到的是 JS Map，回调是 `(value, key)` 两参，写成 Map.Entry 时
+ *   `entry.key` / `entry.value` 全是 undefined，解析结果永远是空 Map。
+ */
+export function forEachJsonEntry(source: UTSJSONObject, handler: (key: string, value: any | null) => void): void {
+  // #ifdef APP-ANDROID
+  source.toMap().forEach((entry: Map.Entry<string, any | null>) => {
+    handler(entry.key, entry.value)
+  })
+  // #endif
+  // #ifndef APP-ANDROID
+  source.toMap().forEach((value: any | null, key: string) => {
+    handler(key, value)
+  })
+  // #endif
+}
+
+/**
+ * 把 `{ "k": "v" }` 形态的字段读成 Map<string, string>。
+ * native 的 metaData 既可能是对象，也可能是 JSON 字符串，两种都兼容。
+ */
+export function readStringMap(source: UTSJSONObject, key: string): Map<string, string> {
+  const result = new Map<string, string>()
+  const nested = readNestedObject(source, key)
+  if (nested == null) {
+    return result
+  }
+  forEachJsonEntry(nested!, (entryKey: string, value: any | null): void => {
+    if (value != null) {
+      result.set(entryKey, `${value!}`)
+    }
+  })
+  return result
+}
+
+/**
+ * 把 `{ "k": 1 }` 形态的字段读成 Map<string, number>。
+ */
+export function readNumberMap(source: UTSJSONObject, key: string): Map<string, number> {
+  const result = new Map<string, number>()
+  const nested = readNestedObject(source, key)
+  if (nested == null) {
+    return result
+  }
+  forEachJsonEntry(nested!, (entryKey: string, _value: any | null): void => {
+    result.set(entryKey, nested!.getNumber(entryKey) ?? 0)
+  })
+  return result
+}

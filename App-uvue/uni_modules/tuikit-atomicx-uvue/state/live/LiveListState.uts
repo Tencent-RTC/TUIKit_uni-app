@@ -1,0 +1,1397 @@
+/**
+ * @module LiveListState
+ * 直播列表 + 直播会话（进房 / 离房）状态管理（由 tuikit-atomicx-uvue/state/live/LiveListState.ts 迁移为 UTS）。
+ *
+ * 迁移要点：
+ * - 原 `uni[__TUIKIT_ACTIVE_LIVE__]` / `uni[__TUIKIT_LIVE_LIST_STATE__]` 全局单例改为 UTS 模块级单例。
+ * - 所有 `any` 事件 payload 统一用 UTSJSONObject 解析；对象展开改为显式字段构造。
+ * - 位运算标志用十进制字面量；正则提取服务端错误码改为字符串扫描。
+ */
+import { ref, type Ref } from 'vue'
+import {
+  invokeAtomicApi,
+  queryAtomicApi,
+  subscribeAtomicEvent,
+  unsubscribeAtomicEvent,
+  startForegroundService,
+  stopForegroundService,
+} from '@/uni_modules/tuikit-atomicx-uvue'
+import { CallExperimentalAPIOptions } from '../../utssdk/interface.uts'
+import { PusherCodeValue } from '../../types/live/enumValues'
+import { SeatInfo } from '../../types/live/liveSeat'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { useLoginState, UserProfileParam } from '../common/LoginState'
+import {
+  LiveInfoParam,
+  LiveUserInfoParam,
+  LiveStatisticsData,
+  LiveStatus,
+  PusherStatisticsParam,
+  PlayerStatisticsParam,
+  PusherCode,
+  PusherConnectState,
+  PlayerPlaybackStatus,
+  TakeSeatMode,
+  CreateLiveOptions,
+  EndLiveOptions,
+  FetchLiveInfoOptions,
+  FetchLiveListOptions,
+  JoinLiveOptions,
+  LeaveLiveOptions,
+  QueryMetaDataOptions,
+  UpdateLiveInfoOptions,
+  UpdateLiveMetaDataOptions,
+} from '../../types/live/liveList'
+
+const GLOBAL_SCOPE_ID = ''
+
+// native API keys
+const API_FETCH_LIVE_LIST = 'LiveListModule.fetchLiveList'
+const API_FETCH_LIVE_INFO = 'LiveListModule.fetchLiveInfo'
+const API_PUSHER_CREATE_MODULE = 'AtomicPusher.createModule'
+const API_PUSHER_START_PUSH = 'AtomicPusher.startPush'
+const API_PUSHER_STOP_PUSH = 'AtomicPusher.stopPush'
+const API_PUSHER_UPDATE_CONFIG = 'AtomicPusher.updateConfig'
+const API_PLAYER_JOIN_CHANNEL = 'AtomicPlayer.joinChannel'
+const API_PLAYER_LEAVE_CHANNEL = 'AtomicPlayer.leaveChannel'
+const API_SET_LAYOUT_TEMPLATE = 'CoGuestModule.setLayoutTemplate'
+const API_PUSHER_QUERY_LAYOUT = 'AtomicPusher.queryLayout'
+
+// native event / state channels
+const CH_LIVE_LIST_STATE = 'LiveListModule.stateChanged'
+const CH_PUSHER_EVENT = 'AtomicPusher.event'
+const CH_PUSHER_STATE = 'AtomicPusher.stateChanged'
+const CH_PLAYER_EVENT = 'AtomicPlayer.event'
+const CH_PLAYER_STATE = 'AtomicPlayer.stateChanged'
+const CH_SEAT_STATE = 'SeatModule.stateChanged'
+
+const DEFAULT_SEAT_LAYOUT_TEMPLATE_ID = 600
+const DEFAULT_BACKGROUND_URL = 'https://liteav.sdk.qcloud.com/app/res/picture/livekit/coGuestBackGroud.png'
+
+const START_PUSH_TIMEOUT_MS = 40000
+const END_PUSH_TIMEOUT_MS = 15000
+const UPDATE_CONFIG_TIMEOUT_MS = 8000
+// 下播前复位默认布局：整体超时、轮询间隔、座位不变时判定收敛所需的稳定时长
+const LAYOUT_RESET_TIMEOUT_MS = 3000
+const LAYOUT_RESET_POLL_MS = 60
+const LAYOUT_RESET_STABLE_MS = 1000
+
+// 推流连接状态字面量（对齐 PusherConnectState）
+const NET_DISCONNECTED = 0
+const NET_CONNECTING = 1
+const NET_CONNECTED = 2
+
+// 会话角色
+const ROLE_NONE = 'none'
+const ROLE_HOST = 'host'
+const ROLE_AUDIENCE = 'audience'
+
+// LiveModifyFlag 位值（十进制）
+const FLAG_LIVE_NAME = 1
+const FLAG_NOTICE = 2
+const FLAG_IS_PUBLIC_VISIBLE = 32
+const FLAG_COVER_URL = 128
+const FLAG_BACKGROUND_URL = 256
+const FLAG_CATEGORY_LIST = 512
+const FLAG_META_DATA = 4096
+const FLAG_SEAT_LAYOUT_TEMPLATE_ID = 2048
+const CONFIG_MASK = FLAG_LIVE_NAME | FLAG_NOTICE | FLAG_IS_PUBLIC_VISIBLE | FLAG_COVER_URL | FLAG_BACKGROUND_URL | FLAG_CATEGORY_LIST | FLAG_META_DATA
+const SUPPORTED_MASK = CONFIG_MASK | FLAG_SEAT_LAYOUT_TEMPLATE_ID
+
+type ActiveLiveListener = (liveID: string) => void
+type ListenerCallback = (eventData: string) => void
+
+// ============================ activeLiveID ============================
+let activeLiveID = ''
+const activeLiveListeners = new Map<string, ActiveLiveListener>()
+
+/** 当前直播间 liveID */
+export function getActiveLiveID(): string {
+  return activeLiveID
+}
+
+/**
+ * 设置当前直播间 liveID。
+ * @param shouldNotify 为 true 时通知各 State 重新 queryState；liveID 为空串表示离开。
+ */
+export function setActiveLiveID(liveID: string, shouldNotify: boolean = true): void {
+  activeLiveID = liveID
+  if (!shouldNotify) return
+  activeLiveListeners.forEach((listener: ActiveLiveListener) => {
+    listener(liveID)
+  })
+}
+
+/** 注册 activeLiveID 变化监听，同一 key 覆盖 */
+export function registerActiveLiveListener(key: string, listener: ActiveLiveListener): void {
+  activeLiveListeners.set(key, listener)
+}
+
+// ============================ pending 结构 ============================
+type PendingStart = {
+  liveID: string
+  desiredTemplateID: number
+  success: ((liveInfo: string) => void) | null
+  fail: ((errCode: number, errMsg: string) => void) | null
+  timer: number
+}
+
+type PendingEnd = {
+  success: ((statisticsData: LiveStatisticsData) => void) | null
+  fail: ((errCode: number, errMsg: string) => void) | null
+  timer: number
+  /** false 表示仍在复位布局，尚未发出 stopPush */
+  stopSent: boolean
+  /** 结束流程序号：liveID 每场相同，用它区分旧一轮遗留的定时器与回调 */
+  seq: number
+}
+
+type HostLayoutSnapshot = {
+  templateID: number
+  signature: string
+}
+
+type PendingUpdate = {
+  success: (() => void) | null
+  fail: ((errCode: number, errMsg: string) => void) | null
+  timer: number
+}
+
+type LiveSession = {
+  role: string
+  liveID: string
+  pendingStart: PendingStart | null
+  pendingEnd: PendingEnd | null
+  pendingUpdates: PendingUpdate[]
+}
+
+type ResolvedModifyFlags = {
+  configFlags: number[]
+  hasLayoutTemplate: boolean
+  unsupported: boolean
+}
+
+function createEmptySession(): LiveSession {
+  return {
+    role: ROLE_NONE,
+    liveID: '',
+    pendingStart: null,
+    pendingEnd: null,
+    pendingUpdates: [],
+  } as LiveSession
+}
+
+function createEmptyPusherStatistics(): PusherStatisticsParam {
+  return {
+    videoWidth: 0,
+    videoHeight: 0,
+    videoFps: 0,
+    videoBitrate: 0,
+    audioBitrate: 0,
+    rtt: 0,
+    packetLossRate: 0,
+  } as PusherStatisticsParam
+}
+
+function createEmptyPlayerStatistics(): PlayerStatisticsParam {
+  return {
+    videoWidth: 0,
+    videoHeight: 0,
+    videoFps: 0,
+    videoBitrate: 0,
+    audioBitrate: 0,
+  } as PlayerStatisticsParam
+}
+
+function createEmptyStatistics(): LiveStatisticsData {
+  return {
+    totalViewers: 0,
+    totalGiftsSent: 0,
+    totalGiftCoins: 0,
+    totalUniqueGiftSenders: 0,
+    totalLikesReceived: 0,
+    totalMessageCount: 0,
+    liveDuration: 0,
+  } as LiveStatisticsData
+}
+
+// ============================ 模块级状态 ============================
+const liveList: Ref<LiveInfoParam[]> = ref<LiveInfoParam[]>([] as LiveInfoParam[])
+const liveListCursor: Ref<string> = ref<string>('')
+export const currentLive: Ref<LiveInfoParam | null> = ref<LiveInfoParam | null>(null)
+const pusherNetworkState: Ref<number> = ref<number>(NET_DISCONNECTED)
+const pusherStatistics: Ref<PusherStatisticsParam> = ref<PusherStatisticsParam>(createEmptyPusherStatistics())
+const playbackStatus: Ref<number> = ref<number>(0)
+const playerStatistics: Ref<PlayerStatisticsParam> = ref<PlayerStatisticsParam>(createEmptyPlayerStatistics())
+
+const session: LiveSession = createEmptySession()
+let endSequence = 0
+const liveEventListeners = new Map<string, ListenerCallback[]>()
+
+let stateSubscriptionID = ''
+let channelSubscriptionIDs: string[] = []
+let isBoundInThisModule = false
+
+// ============================ 工具 ============================
+function clearTimer(timer: number): void {
+  if (timer != 0) {
+    clearTimeout(timer)
+  }
+}
+
+function parsePayload(jsonData: string): UTSJSONObject | null {
+  try {
+    return JSON.parse<UTSJSONObject>(jsonData)
+  } catch (e) {
+    return null
+  }
+}
+
+function getLoginUserInfo(): UserProfileParam | null {
+  return useLoginState().loginUserInfo.value
+}
+
+function findLiveInfo(liveID: string): LiveInfoParam | null {
+  const list = liveList.value
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].liveID == liveID) {
+      return list[i]
+    }
+  }
+  return null
+}
+
+function stringifyCurrentLive(fallbackLiveID: string): string {
+  const c = currentLive.value
+  if (c != null) {
+    return JSON.stringify(c)
+  }
+  return JSON.stringify({ liveID: fallbackLiveID })
+}
+
+/** 深拷贝 LiveInfoParam（替代对象展开，保证 ref 重新赋值触发响应式） */
+function cloneLiveInfo(src: LiveInfoParam): LiveInfoParam {
+  return {
+    liveID: src.liveID,
+    liveName: src.liveName,
+    status: src.status,
+    notice: src.notice,
+    isMessageDisable: src.isMessageDisable,
+    isPublicVisible: src.isPublicVisible,
+    isSeatEnabled: src.isSeatEnabled,
+    keepOwnerOnSeat: src.keepOwnerOnSeat,
+    maxSeatCount: src.maxSeatCount,
+    seatMode: src.seatMode,
+    seatLayoutTemplateID: src.seatLayoutTemplateID,
+    coverURL: src.coverURL,
+    backgroundURL: src.backgroundURL,
+    categoryList: src.categoryList,
+    activityStatus: src.activityStatus,
+    totalViewerCount: src.totalViewerCount,
+    liveOwner: src.liveOwner,
+    createTime: src.createTime,
+    isGiftEnabled: src.isGiftEnabled,
+    metaData: src.metaData,
+  } as LiveInfoParam
+}
+
+/** 将 patch 中非空字段覆盖到 base 之上 */
+function mergeLiveInfo(base: LiveInfoParam, patch: LiveInfoParam): LiveInfoParam {
+  const r = cloneLiveInfo(base)
+  r.liveID = patch.liveID
+  if (patch.liveName != null) r.liveName = patch.liveName
+  if (patch.status != null) r.status = patch.status
+  if (patch.notice != null) r.notice = patch.notice
+  if (patch.isMessageDisable != null) r.isMessageDisable = patch.isMessageDisable
+  if (patch.isPublicVisible != null) r.isPublicVisible = patch.isPublicVisible
+  if (patch.isSeatEnabled != null) r.isSeatEnabled = patch.isSeatEnabled
+  if (patch.keepOwnerOnSeat != null) r.keepOwnerOnSeat = patch.keepOwnerOnSeat
+  if (patch.maxSeatCount != null) r.maxSeatCount = patch.maxSeatCount
+  if (patch.seatMode != null) r.seatMode = patch.seatMode
+  if (patch.seatLayoutTemplateID != null) r.seatLayoutTemplateID = patch.seatLayoutTemplateID
+  if (patch.coverURL != null) r.coverURL = patch.coverURL
+  if (patch.backgroundURL != null) r.backgroundURL = patch.backgroundURL
+  if (patch.categoryList != null) r.categoryList = patch.categoryList
+  if (patch.activityStatus != null) r.activityStatus = patch.activityStatus
+  if (patch.totalViewerCount != null) r.totalViewerCount = patch.totalViewerCount
+  if (patch.liveOwner != null) r.liveOwner = patch.liveOwner
+  if (patch.createTime != null) r.createTime = patch.createTime
+  if (patch.isGiftEnabled != null) r.isGiftEnabled = patch.isGiftEnabled
+  if (patch.metaData != null) r.metaData = patch.metaData
+  return r
+}
+
+function buildPusherConfig(info: LiveInfoParam): UTSJSONObject {
+  const bg = (info.backgroundURL != null && info.backgroundURL!.length > 0) ? info.backgroundURL! : DEFAULT_BACKGROUND_URL
+  const config: UTSJSONObject = {
+    liveID: info.liveID,
+    liveName: info.liveName ?? '',
+    coverURL: info.coverURL ?? '',
+    backgroundURL: bg,
+    notice: info.notice ?? '',
+    categoryList: info.categoryList ?? ([] as number[]),
+    isPublicVisible: info.isPublicVisible ?? true,
+    metaData: info.metaData ?? ({} as UTSJSONObject),
+  } as UTSJSONObject
+  return config
+}
+
+function buildHostLiveInfo(pusherInfo: UTSJSONObject, previous: LiveInfoParam | null): LiveInfoParam {
+  const liveID = pusherInfo.getString('liveID') ?? ''
+  const base = (previous != null && previous!.liveID == liveID) ? previous : null
+  const me = getLoginUserInfo()
+  const owner: LiveUserInfoParam = {
+    userID: me?.userID ?? '',
+    userName: me?.nickname ?? '',
+    avatarURL: me?.avatarURL ?? '',
+    level: me?.level ?? 0,
+  } as LiveUserInfoParam
+
+  const desiredTemplate = session.pendingStart != null ? session.pendingStart!.desiredTemplateID : DEFAULT_SEAT_LAYOUT_TEMPLATE_ID
+  const info: LiveInfoParam = {
+    liveID: liveID,
+    liveName: pusherInfo.getString('liveName') ?? '',
+    status: LiveStatus.RUNNING,
+    notice: pusherInfo.getString('notice') ?? '',
+    coverURL: pusherInfo.getString('coverURL') ?? '',
+    backgroundURL: pusherInfo.getString('backgroundURL') ?? '',
+    categoryList: pusherInfo.getArray<number>('categoryList') ?? ([] as number[]),
+    isPublicVisible: pusherInfo.getBoolean('isPublicVisible') ?? true,
+    metaData: pusherInfo.getJSON('metaData') ?? ({} as UTSJSONObject),
+    createTime: pusherInfo.getNumber('createTime') ?? (base?.createTime ?? 0),
+    isSeatEnabled: true,
+    keepOwnerOnSeat: true,
+    seatMode: TakeSeatMode.APPLY,
+    seatLayoutTemplateID: base?.seatLayoutTemplateID ?? desiredTemplate,
+    maxSeatCount: base?.maxSeatCount ?? -1,
+    totalViewerCount: base?.totalViewerCount ?? 0,
+    isMessageDisable: base?.isMessageDisable ?? false,
+    isGiftEnabled: base?.isGiftEnabled ?? true,
+    liveOwner: owner,
+  } as LiveInfoParam
+  return info
+}
+
+function patchSeatLayoutTemplate(liveID: string, templateID: number): void {
+  const c = currentLive.value
+  if (c == null || c!.liveID != liveID) return
+  const next = cloneLiveInfo(c!)
+  next.seatLayoutTemplateID = templateID
+  currentLive.value = next
+}
+
+function patchTotalViewerCount(liveID: string, count: number): void {
+  const c = currentLive.value
+  if (c == null || c!.liveID != liveID) return
+  const next = cloneLiveInfo(c!)
+  next.totalViewerCount = count
+  currentLive.value = next
+}
+
+/** CoGuestModule.setLayoutTemplate 成功后由 CoGuestState 调用，同步 currentLive 布局模板 */
+export function applySeatLayoutTemplate(liveID: string, templateID: number): void {
+  if (liveID.length == 0 || templateID <= 0) return
+  patchSeatLayoutTemplate(liveID, templateID)
+}
+
+function dispatchLiveEvent(eventName: string, liveID: string, reason: number, message: string): void {
+  const listeners = liveEventListeners.get(eventName)
+  if (listeners == null || listeners!.length == 0) return
+  const eventData = JSON.stringify({ type: eventName, liveID: liveID, reason: reason, message: message })
+  const snapshot: ListenerCallback[] = []
+  listeners!.forEach((l: ListenerCallback) => {
+    snapshot.push(l)
+  })
+  snapshot.forEach((listener: ListenerCallback) => {
+    listener(eventData)
+  })
+}
+
+function clearActiveLive(): void {
+  if (activeLiveID.length > 0) {
+    setActiveLiveID('')
+  }
+}
+
+function resetSession(): void {
+  if (session.pendingStart != null) clearTimer(session.pendingStart!.timer)
+  if (session.pendingEnd != null) clearTimer(session.pendingEnd!.timer)
+  session.pendingUpdates.forEach((pending: PendingUpdate) => {
+    clearTimer(pending.timer)
+  })
+  session.role = ROLE_NONE
+  session.liveID = ''
+  session.pendingStart = null
+  session.pendingEnd = null
+  session.pendingUpdates = []
+  currentLive.value = null
+}
+
+function finishHostSession(): void {
+  resetSession()
+  clearActiveLive()
+  pusherNetworkState.value = NET_DISCONNECTED
+  stopForegroundService()
+}
+
+function finishAudienceSession(): void {
+  resetSession()
+  clearActiveLive()
+}
+
+// ============================ 列表 ============================
+function fetchLiveList(params: FetchLiveListOptions): void {
+  invokeAtomicApi(
+    API_FETCH_LIVE_LIST,
+    JSON.stringify({ cursor: params.cursor, count: params.count }),
+    GLOBAL_SCOPE_ID,
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        params.success?.()
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function fetchLiveInfo(params: FetchLiveInfoOptions): void {
+  invokeAtomicApi(
+    API_FETCH_LIVE_INFO,
+    JSON.stringify({ liveID: params.liveID }),
+    GLOBAL_SCOPE_ID,
+    (code: number, message: string, data: string) => {
+      if (code == 0) {
+        let liveInfo: LiveInfoParam | null = null
+        if (data.length > 0) {
+          try {
+            liveInfo = JSON.parse<LiveInfoParam>(data)
+          } catch (e) {
+            liveInfo = null
+          }
+        }
+        if (liveInfo != null) {
+          params.success?.(liveInfo!)
+        }
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+// ============================ 主播：开播 / 结束 / 更新 ============================
+function resolveServerErrorCode(errCode: number, errMsg: string): number {
+  const trimmed = errMsg.trim()
+  if (trimmed.startsWith('error_code:')) {
+    const rest = trimmed.substring('error_code:'.length).trim()
+    let digits = ''
+    for (let i = 0; i < rest.length; i++) {
+      const c = rest.charCodeAt(i)
+      if (c != null && c >= 48 && c <= 57) {
+        digits += rest.charAt(i)
+      } else {
+        break
+      }
+    }
+    if (digits.length > 0) {
+      return parseInt(digits)
+    }
+  }
+  return errCode
+}
+
+function failPendingStart(errCode: number, errMsg: string): void {
+  const pending = session.pendingStart
+  if (pending == null) return
+  clearTimer(pending!.timer)
+  session.pendingStart = null
+  finishHostSession()
+  pending!.fail?.(resolveServerErrorCode(errCode, errMsg), errMsg)
+}
+
+function onPushConnected(): void {
+  const pending = session.pendingStart
+  if (pending == null || session.role != ROLE_HOST) return
+  clearTimer(pending!.timer)
+  session.pendingStart = null
+  setActiveLiveID(pending!.liveID)
+  startForegroundService()
+  if (pending!.desiredTemplateID > 0) {
+    const liveID = pending!.liveID
+    const desired = pending!.desiredTemplateID
+    invokeAtomicApi(
+      API_SET_LAYOUT_TEMPLATE,
+      JSON.stringify({ templateId: desired }),
+      liveID,
+      (code: number, message: string, _data: string) => {
+        if (code != 0) {
+          console.warn(`[LiveListState] apply seat layout template ${desired} fail: ${code}, ${message}`)
+          patchSeatLayoutTemplate(liveID, DEFAULT_SEAT_LAYOUT_TEMPLATE_ID)
+        }
+      }
+    )
+  }
+  pending!.success?.(stringifyCurrentLive(pending!.liveID))
+}
+
+function startHostSession(
+  config: UTSJSONObject,
+  desiredTemplateID: number,
+  onSuccess: ((liveInfo: string) => void) | null,
+  onFail: ((errCode: number, errMsg: string) => void) | null
+): void {
+  const liveID = config.getString('liveID') ?? ''
+  if (liveID.length == 0) {
+    onFail?.((PusherCodeValue.ERROR_INVALID_PARAMETER), 'liveID is empty')
+    return
+  }
+  if (session.role == ROLE_HOST) {
+    onFail?.((PusherCodeValue.ERROR_INVALID_STATE), 'startPush already in progress, please endLive first')
+    return
+  }
+  if (session.role == ROLE_AUDIENCE) {
+    const audienceLiveID = session.liveID
+    finishAudienceSession()
+    invokeAtomicApi(API_PLAYER_LEAVE_CHANNEL, '{}', audienceLiveID, (_code: number, _message: string, _data: string) => {})
+  }
+
+  session.role = ROLE_HOST
+  session.liveID = liveID
+  const timer = setTimeout(() => {
+    if (session.pendingStart == null || session.pendingStart!.liveID != liveID) return
+    invokeAtomicApi(API_PUSHER_STOP_PUSH, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+    failPendingStart((PusherCodeValue.ERROR_START_PUSH_REQUEST_FAILED), 'start push timeout')
+  }, START_PUSH_TIMEOUT_MS)
+  session.pendingStart = {
+    liveID: liveID,
+    desiredTemplateID: desiredTemplateID,
+    success: onSuccess,
+    fail: onFail,
+    timer: timer,
+  } as PendingStart
+  pusherNetworkState.value = NET_CONNECTING
+  setActiveLiveID(liveID, false)
+  invokeAtomicApi(API_PUSHER_CREATE_MODULE, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+  invokeAtomicApi(
+    API_PUSHER_START_PUSH,
+    JSON.stringify({ config: config }),
+    GLOBAL_SCOPE_ID,
+    (code: number, message: string, _data: string) => {
+      if (code != 0) {
+        failPendingStart(code, message)
+      }
+    }
+  )
+}
+
+function createLive(params: CreateLiveOptions): void {
+  const info = params.liveInfo
+  startHostSession(
+    buildPusherConfig(info),
+    (info.seatLayoutTemplateID != null && info.seatLayoutTemplateID! > 0) ? info.seatLayoutTemplateID! : DEFAULT_SEAT_LAYOUT_TEMPLATE_ID,
+    params.success,
+    params.fail
+  )
+}
+
+function isOwnLive(liveID: string): boolean {
+  const me = getLoginUserInfo()
+  const selfUserID = me?.userID ?? ''
+  if (selfUserID.length == 0) return false
+  if (liveID == ('live_' + selfUserID)) return true
+  const entry = findLiveInfo(liveID)
+  if (entry == null) return false
+  return (entry!.liveOwner?.userID ?? '') == selfUserID
+}
+
+function endLive(params: EndLiveOptions | null = null): void {
+  if (session.role == ROLE_AUDIENCE) {
+    leaveLive({
+      success: () => {
+        params?.success?.(createEmptyStatistics())
+      },
+      fail: params?.fail,
+    } as LeaveLiveOptions)
+    return
+  }
+  if (session.role != ROLE_HOST) {
+    params?.fail?.((PusherCodeValue.ERROR_INVALID_STATE), 'not in live room')
+    return
+  }
+  if (session.pendingStart != null) {
+    const pendingStart = session.pendingStart!
+    invokeAtomicApi(API_PUSHER_STOP_PUSH, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+    clearTimer(pendingStart.timer)
+    session.pendingStart = null
+    finishHostSession()
+    pendingStart.fail?.((PusherCodeValue.ERROR_INVALID_STATE), 'live canceled')
+    params?.success?.(createEmptyStatistics())
+    return
+  }
+  const existing = session.pendingEnd
+  if (existing != null && !existing!.stopSent) {
+    // 正在复位布局，沿用进行中的流程，只更新回调
+    existing!.success = params?.success ?? null
+    existing!.fail = params?.fail ?? null
+    return
+  }
+  endSequence += 1
+  const seq = endSequence
+  const pendingEnd = {
+    success: params?.success ?? null,
+    fail: params?.fail ?? null,
+    timer: 0,
+    stopSent: false,
+    seq: seq,
+  } as PendingEnd
+  if (existing != null) {
+    // stopPush 已发出后的重复结束：保持原行为，直接重发 stopPush 并重新计时，不再复位布局
+    clearTimer(existing!.timer)
+    session.pendingEnd = pendingEnd
+    sendStopPush(pendingEnd)
+    return
+  }
+  const liveID = session.liveID
+  session.pendingEnd = pendingEnd
+  // liveID 每场相同（live_<uid>），旧一轮的定时器/回调必须靠序号识别，不能只比 liveID
+  const isActive = (): boolean => {
+    const pending = session.pendingEnd
+    return pending != null && pending!.seq == seq && !pending!.stopSent && session.role == ROLE_HOST && session.liveID == liveID
+  }
+  resetLayoutBeforeEnd(liveID, isActive, () => {
+    const pending = session.pendingEnd
+    if (pending != null) {
+      sendStopPush(pending!)
+    }
+  })
+}
+
+function sendStopPush(pending: PendingEnd): void {
+  pending.stopSent = true
+  clearTimer(pending.timer)
+  pending.timer = setTimeout(() => {
+    const current = session.pendingEnd
+    if (current == null) return
+    session.pendingEnd = null
+    finishHostSession()
+    current!.success?.(createEmptyStatistics())
+  }, END_PUSH_TIMEOUT_MS)
+  currentLive.value = null
+  clearActiveLive()
+  invokeAtomicApi(API_PUSHER_STOP_PUSH, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => {})
+}
+
+/** 读取引擎当前布局快照；任何失败都返回 null，保证不会阻塞结束流程 */
+function queryHostLayout(): HostLayoutSnapshot | null {
+  try {
+    const result = queryAtomicApi(API_PUSHER_QUERY_LAYOUT, '{}', GLOBAL_SCOPE_ID)
+    const payload = parsePayload(result)
+    if (payload == null) return null
+    const canvas = payload!.getJSON('canvas')
+    const seats = payload!.getArray<SeatInfo>('seatList')
+    if (canvas == null || seats == null) return null
+    let signature = ''
+    for (let i = 0; i < seats!.length; i++) {
+      const seat = seats![i]
+      signature += seat.index.toString() + ',' + (seat.userInfo.userID ?? '') + ',' +
+        seat.region.x.toString() + ',' + seat.region.y.toString() + ',' +
+        seat.region.w.toString() + ',' + seat.region.h.toString() + ';'
+    }
+    return { templateID: canvas!.getNumber('templateID') ?? 0, signature: signature } as HostLayoutSnapshot
+  } catch (e) {
+    return null
+  }
+}
+
+/**
+ * 下播前把座位布局复位为默认模板，并等其收敛后再调用 done。
+ *
+ * 引擎按 liveID 保留布局：同一 liveID 再次开播时，会先重放上一场结束瞬间的座位快照（如九宫格），
+ * 约 1~2 秒后才变回正确布局。结束前先切回默认布局，留下的快照就是默认布局，下一场不再闪现旧座位。
+ *
+ * 已是默认模板时同步调用 done，不增加延迟；复位失败或超时同样继续下播，不阻塞结束流程。
+ * 收敛判定：引擎模板号已是默认，且座位已不同于复位前（模板号先更新、座位后更新属于中间态），
+ * 并且连续两次读到相同座位（排除多步变化）；
+ * 若座位始终与复位前一致（两种布局几何相同，或复位前读不到布局），则模板号稳定 LAYOUT_RESET_STABLE_MS 后视为收敛。
+ */
+function resetLayoutBeforeEnd(liveID: string, isActive: () => boolean, done: () => void): void {
+  const before = queryHostLayout()
+  const beforeTemplateID = before != null ? before!.templateID : (currentLive.value?.seatLayoutTemplateID ?? 0)
+  if (beforeTemplateID <= 0 || beforeTemplateID == DEFAULT_SEAT_LAYOUT_TEMPLATE_ID) {
+    done()
+    return
+  }
+  const hasBefore = before != null
+  const beforeSignature = before != null ? before!.signature : ''
+  let finished = false
+  let guardTimer = 0
+  let pollStartedAt = 0
+  let lastSignature = ''
+
+  function finish(proceed: boolean): void {
+    if (finished) return
+    finished = true
+    clearTimer(guardTimer)
+    if (proceed && isActive()) {
+      done()
+    }
+  }
+
+  function poll(): void {
+    if (finished) return
+    if (!isActive()) {
+      finish(false)
+      return
+    }
+    const elapsed = Date.now() - pollStartedAt
+    const now = queryHostLayout()
+    if (now == null) {
+      // 读不到布局，无法确认收敛：等稳定时长后继续下播，不空等到整体超时
+      if (elapsed >= LAYOUT_RESET_STABLE_MS) {
+        finish(true)
+        return
+      }
+    } else if (now!.templateID == DEFAULT_SEAT_LAYOUT_TEMPLATE_ID) {
+      if (hasBefore && now!.signature != beforeSignature) {
+        if (now!.signature == lastSignature) {
+          finish(true)
+          return
+        }
+      } else if (elapsed >= LAYOUT_RESET_STABLE_MS) {
+        finish(true)
+        return
+      }
+      lastSignature = now!.signature
+    } else {
+      lastSignature = ''
+    }
+    setTimeout((): void => { poll() }, LAYOUT_RESET_POLL_MS)
+  }
+
+  guardTimer = setTimeout((): void => {
+    console.warn(`[LiveListState] reset layout before end timeout, liveID=${liveID}`)
+    finish(true)
+  }, LAYOUT_RESET_TIMEOUT_MS)
+  invokeAtomicApi(
+    API_SET_LAYOUT_TEMPLATE,
+    JSON.stringify({ templateId: DEFAULT_SEAT_LAYOUT_TEMPLATE_ID }),
+    liveID,
+    (code: number, message: string, _data: string) => {
+      if (finished) return
+      if (code != 0) {
+        console.warn(`[LiveListState] reset layout before end fail: ${code}, ${message}`)
+        finish(true)
+        return
+      }
+      patchSeatLayoutTemplate(liveID, DEFAULT_SEAT_LAYOUT_TEMPLATE_ID)
+      pollStartedAt = Date.now()
+      poll()
+    }
+  )
+}
+
+function resolveModifyFlags(modifyFlagList: number[]): ResolvedModifyFlags {
+  const configFlags: number[] = []
+  let hasLayoutTemplate = false
+  let unsupported = false
+  const candidates: number[] = [FLAG_LIVE_NAME, FLAG_NOTICE, FLAG_IS_PUBLIC_VISIBLE, FLAG_COVER_URL, FLAG_BACKGROUND_URL, FLAG_CATEGORY_LIST, FLAG_META_DATA]
+  modifyFlagList.forEach((value: number) => {
+    if ((value & SUPPORTED_MASK) != value) {
+      unsupported = true
+    }
+    if ((value & FLAG_SEAT_LAYOUT_TEMPLATE_ID) != 0) {
+      hasLayoutTemplate = true
+    }
+    candidates.forEach((candidate: number) => {
+      if ((value & candidate) != 0 && configFlags.indexOf(candidate) < 0) {
+        configFlags.push(candidate)
+      }
+    })
+  })
+  return { configFlags: configFlags, hasLayoutTemplate: hasLayoutTemplate, unsupported: unsupported } as ResolvedModifyFlags
+}
+
+function updatePusherConfig(
+  info: LiveInfoParam,
+  configFlags: number[],
+  onSuccess: (() => void) | null,
+  onFail: ((errCode: number, errMsg: string) => void) | null
+): void {
+  if (configFlags.length == 0) {
+    onSuccess?.()
+    return
+  }
+  const pending: PendingUpdate = {
+    success: onSuccess,
+    fail: onFail,
+    timer: 0,
+  } as PendingUpdate
+  const timer = setTimeout(() => {
+    const index = session.pendingUpdates.indexOf(pending)
+    if (index < 0) return
+    session.pendingUpdates.splice(index, 1)
+    pending.success?.()
+  }, UPDATE_CONFIG_TIMEOUT_MS)
+  pending.timer = timer
+  session.pendingUpdates.push(pending)
+  invokeAtomicApi(
+    API_PUSHER_UPDATE_CONFIG,
+    JSON.stringify({ config: buildPusherConfig(info), modifyFlagList: configFlags }),
+    GLOBAL_SCOPE_ID,
+    (code: number, message: string, _data: string) => {
+      if (code != 0) {
+        const index = session.pendingUpdates.indexOf(pending)
+        if (index < 0) return
+        session.pendingUpdates.splice(index, 1)
+        clearTimer(pending.timer)
+        pending.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function resolvePendingUpdates(): void {
+  const pendings = session.pendingUpdates
+  session.pendingUpdates = []
+  pendings.forEach((pending: PendingUpdate) => {
+    clearTimer(pending.timer)
+    pending.success?.()
+  })
+}
+
+function failFirstPendingUpdate(errCode: number, errMsg: string): void {
+  if (session.pendingUpdates.length == 0) return
+  const pending = session.pendingUpdates.shift()
+  if (pending == null) return
+  clearTimer(pending!.timer)
+  pending!.fail?.(errCode, errMsg)
+}
+
+function updateLiveInfo(params: UpdateLiveInfoOptions): void {
+  if (session.role != ROLE_HOST || session.pendingStart != null) {
+    params.fail?.((PusherCodeValue.ERROR_INVALID_STATE), 'only the host of a connected live can update live info')
+    return
+  }
+  const resolved = resolveModifyFlags(params.modifyFlagList)
+  if (resolved.unsupported) {
+    params.fail?.((PusherCodeValue.ERROR_INVALID_PARAMETER), 'modifyFlagList contains flags not supported by AtomicPusher.updateConfig')
+    return
+  }
+  const baseInfo = currentLive.value != null ? currentLive.value! : ({ liveID: session.liveID } as LiveInfoParam)
+  const liveInfo = mergeLiveInfo(baseInfo, params.liveInfo)
+  const configFlags = resolved.configFlags
+
+  if (!resolved.hasLayoutTemplate) {
+    updatePusherConfig(liveInfo, configFlags, params.success, params.fail)
+    return
+  }
+  const templateID = params.liveInfo.seatLayoutTemplateID ?? 0
+  if (templateID <= 0) {
+    params.fail?.((PusherCodeValue.ERROR_INVALID_PARAMETER), 'seatLayoutTemplateID is empty')
+    return
+  }
+  invokeAtomicApi(
+    API_SET_LAYOUT_TEMPLATE,
+    JSON.stringify({ templateId: templateID }),
+    session.liveID,
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        patchSeatLayoutTemplate(session.liveID, templateID)
+        updatePusherConfig(liveInfo, configFlags, params.success, params.fail)
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function queryMetaData(params: QueryMetaDataOptions): void {
+  const metaData = currentLive.value?.metaData ?? ({} as UTSJSONObject)
+  const keys = params.keys
+  if (keys.length == 0) {
+    params.success?.(metaData)
+    return
+  }
+  const result: UTSJSONObject = {} as UTSJSONObject
+  keys.forEach((key: string) => {
+    const v = metaData.getString(key)
+    if (v != null) {
+      result[key] = v!
+    }
+  })
+  params.success?.(result)
+}
+
+function updateLiveMetaData(params: UpdateLiveMetaDataOptions): void {
+  if (session.role != ROLE_HOST || session.pendingStart != null) {
+    params.fail?.((PusherCodeValue.ERROR_INVALID_STATE), 'only the host of a connected live can update metaData')
+    return
+  }
+  let incoming: UTSJSONObject = {} as UTSJSONObject
+  const parsed = parsePayload(params.metaData)
+  if (parsed != null) {
+    incoming = parsed!
+  }
+  const current = currentLive.value?.metaData ?? ({} as UTSJSONObject)
+  const merged: UTSJSONObject = {} as UTSJSONObject
+  const currentMap = JSON.parse<Map<string, any | null>>(JSON.stringify(current) ?? '{}')
+  if (currentMap != null) {
+    currentMap!.forEach((value: any | null, key: string) => {
+      merged[key] = value
+    })
+  }
+  const incomingMap = JSON.parse<Map<string, any | null>>(JSON.stringify(incoming) ?? '{}')
+  if (incomingMap != null) {
+    incomingMap!.forEach((value: any | null, key: string) => {
+      merged[key] = value
+    })
+  }
+  const baseInfo = currentLive.value != null ? currentLive.value! : ({ liveID: session.liveID } as LiveInfoParam)
+  const liveInfo = cloneLiveInfo(baseInfo)
+  liveInfo.metaData = merged
+  updatePusherConfig(liveInfo, [FLAG_META_DATA], params.success, params.fail)
+}
+
+function refreshAudienceLiveInfo(liveID: string, done: (() => void) | null): void {
+  invokeAtomicApi(
+    API_FETCH_LIVE_INFO,
+    JSON.stringify({ liveID: liveID }),
+    GLOBAL_SCOPE_ID,
+    (code: number, message: string, data: string) => {
+      if (code != 0) {
+        console.warn(`[LiveListState] fetchLiveInfo fail: ${code}, ${message}`)
+        if (session.role == ROLE_AUDIENCE && session.liveID == liveID) {
+          done?.()
+        }
+        return
+      }
+      let liveInfo: LiveInfoParam | null = null
+      if (data.length > 0) {
+        try {
+          liveInfo = JSON.parse<LiveInfoParam>(data)
+        } catch (e) {
+          liveInfo = null
+        }
+      }
+      if (session.role == ROLE_AUDIENCE && session.liveID == liveID && liveInfo != null) {
+        const previous = currentLive.value
+        const merged = previous != null ? mergeLiveInfo(previous!, liveInfo!) : cloneLiveInfo(liveInfo!)
+        merged.liveID = liveID
+        if (liveInfo!.totalViewerCount != null) {
+          merged.totalViewerCount = liveInfo!.totalViewerCount
+        } else if (previous != null && previous!.totalViewerCount != null) {
+          merged.totalViewerCount = previous!.totalViewerCount
+        } else {
+          merged.totalViewerCount = 0
+        }
+        currentLive.value = merged
+      }
+      if (session.role == ROLE_AUDIENCE && session.liveID == liveID) {
+        done?.()
+      }
+    }
+  )
+}
+
+function joinLive(params: JoinLiveOptions): void {
+  const liveID = params.liveID
+  if (liveID.length == 0) {
+    params.fail?.((PusherCodeValue.ERROR_INVALID_PARAMETER), 'liveID is empty')
+    return
+  }
+
+  if (isOwnLive(liveID)) {
+    const entry = findLiveInfo(liveID)
+    const baseInfo = entry != null ? cloneLiveInfo(entry!) : ({ liveID: liveID } as LiveInfoParam)
+    baseInfo.liveID = liveID
+    startHostSession(
+      buildPusherConfig(baseInfo),
+      (entry?.seatLayoutTemplateID != null && entry!.seatLayoutTemplateID! > 0) ? entry!.seatLayoutTemplateID! : DEFAULT_SEAT_LAYOUT_TEMPLATE_ID,
+      params.success,
+      params.fail
+    )
+    return
+  }
+
+  if (session.role == ROLE_HOST) {
+    params.fail?.((PusherCodeValue.ERROR_INVALID_STATE), 'already hosting a live, please endLive first')
+    return
+  }
+  const isRejoin = session.role == ROLE_AUDIENCE && session.liveID == liveID
+  if (session.role == ROLE_AUDIENCE && !isRejoin) {
+    const previousLiveID = session.liveID
+    finishAudienceSession()
+    invokeAtomicApi(API_PLAYER_LEAVE_CHANNEL, '{}', previousLiveID, (_code: number, _message: string, _data: string) => {})
+  }
+  if (!isRejoin) {
+    session.role = ROLE_AUDIENCE
+    session.liveID = liveID
+    const entry = findLiveInfo(liveID)
+    currentLive.value = entry != null ? cloneLiveInfo(entry!) : ({ liveID: liveID } as LiveInfoParam)
+  }
+  setActiveLiveID(liveID, false)
+
+  invokeAtomicApi(
+    API_PLAYER_JOIN_CHANNEL,
+    JSON.stringify({ liveID: liveID }),
+    liveID,
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        if (session.role != ROLE_AUDIENCE || session.liveID != liveID) {
+          invokeAtomicApi(API_PLAYER_LEAVE_CHANNEL, '{}', liveID, (_c: number, _m: string, _d: string) => {})
+          return
+        }
+        setActiveLiveID(liveID)
+        startForegroundService()
+        refreshAudienceLiveInfo(liveID, () => {
+          params.success?.(stringifyCurrentLive(liveID))
+        })
+      } else {
+        if (session.role == ROLE_AUDIENCE && session.liveID == liveID) {
+          finishAudienceSession()
+        }
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function leaveLive(params: LeaveLiveOptions | null = null): void {
+  if (session.role == ROLE_HOST) {
+    endLive({
+      success: () => {
+        params?.success?.()
+      },
+      fail: params?.fail,
+    } as EndLiveOptions)
+    return
+  }
+  if (session.role != ROLE_AUDIENCE) {
+    params?.success?.()
+    return
+  }
+  const liveID = session.liveID
+  finishAudienceSession()
+  invokeAtomicApi(
+    API_PLAYER_LEAVE_CHANNEL,
+    '{}',
+    liveID,
+    (code: number, message: string, _data: string) => {
+      stopForegroundService()
+      if (code == 0) {
+        params?.success?.()
+      } else {
+        params?.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function callExperimentalAPI(params: CallExperimentalAPIOptions): void {
+  let request: UTSJSONObject | null = null
+  if (params.jsonData.length > 0) {
+    request = parsePayload(params.jsonData)
+  }
+  const api = request?.getString('api') ?? ''
+  if (request == null || api.length == 0) {
+    params.onResponse?.('')
+    return
+  }
+  const inner = request!.getJSON('params')
+  const paramsJson = inner != null ? JSON.stringify(inner!) : '{}'
+  invokeAtomicApi(api, paramsJson, getActiveLiveID(), (_code: number, _message: string, data: string) => {
+    params.onResponse?.(data)
+  })
+}
+
+function addLiveListListener(eventName: string, listener: ListenerCallback): void {
+  let listeners = liveEventListeners.get(eventName)
+  if (listeners == null) {
+    listeners = [] as ListenerCallback[]
+    liveEventListeners.set(eventName, listeners!)
+  }
+  if (listeners!.indexOf(listener) < 0) {
+    listeners!.push(listener)
+  }
+}
+
+function removeLiveListListener(eventName: string, listener: ListenerCallback): void {
+  const listeners = liveEventListeners.get(eventName)
+  if (listeners == null) return
+  const idx = listeners!.indexOf(listener)
+  if (idx >= 0) {
+    listeners!.splice(idx, 1)
+  }
+  if (listeners!.length == 0) {
+    liveEventListeners.delete(eventName)
+  }
+}
+
+// ============================ native 推送处理 ============================
+function onLiveListStateChanged(payload: UTSJSONObject): void {
+  if ((payload.getString('property') ?? '') != 'liveList') return
+  const incoming = payload.getArray<LiveInfoParam>('liveList') ?? ([] as LiveInfoParam[])
+  liveList.value = mergeListByModifyType<LiveInfoParam>(
+    liveList.value,
+    incoming,
+    payload.getNumber('listModifyType'),
+    (item: LiveInfoParam): string => item.liveID
+  )
+  liveListCursor.value = payload.getString('liveListCursor') ?? ''
+}
+
+function parsePusherStatistics(obj: UTSJSONObject | null): PusherStatisticsParam {
+  const r = createEmptyPusherStatistics()
+  if (obj != null) {
+    r.videoWidth = obj!.getNumber('videoWidth') ?? 0
+    r.videoHeight = obj!.getNumber('videoHeight') ?? 0
+    r.videoFps = obj!.getNumber('videoFps') ?? 0
+    r.videoBitrate = obj!.getNumber('videoBitrate') ?? 0
+    r.audioBitrate = obj!.getNumber('audioBitrate') ?? 0
+    r.rtt = obj!.getNumber('rtt') ?? 0
+    r.packetLossRate = obj!.getNumber('packetLossRate') ?? 0
+  }
+  return r
+}
+
+function parsePlayerStatistics(obj: UTSJSONObject | null): PlayerStatisticsParam {
+  const r = createEmptyPlayerStatistics()
+  if (obj != null) {
+    r.videoWidth = obj!.getNumber('videoWidth') ?? 0
+    r.videoHeight = obj!.getNumber('videoHeight') ?? 0
+    r.videoFps = obj!.getNumber('videoFps') ?? 0
+    r.videoBitrate = obj!.getNumber('videoBitrate') ?? 0
+    r.audioBitrate = obj!.getNumber('audioBitrate') ?? 0
+  }
+  return r
+}
+
+function onPusherStateChanged(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'networkState') {
+    const networkState = payload.getNumber('networkState') ?? 0
+    pusherNetworkState.value = networkState
+    if (networkState == NET_CONNECTED) {
+      onPushConnected()
+    }
+  } else if (property == 'pusherInfo') {
+    const info = payload.getJSON('pusherInfo')
+    if (session.role != ROLE_HOST || info == null) return
+    const infoLiveID = info!.getString('liveID') ?? ''
+    if (infoLiveID.length == 0 || infoLiveID != session.liveID) return
+    if (session.pendingEnd != null) return
+    currentLive.value = buildHostLiveInfo(info!, currentLive.value)
+    resolvePendingUpdates()
+  } else if (property == 'totalViewerCount') {
+    if (session.role != ROLE_HOST) return
+    patchTotalViewerCount(session.liveID, payload.getNumber('totalViewerCount') ?? 0)
+  } else if (property == 'statistics') {
+    pusherStatistics.value = parsePusherStatistics(payload.getJSON('statistics'))
+  } else if (property == 'resetState') {
+    pusherNetworkState.value = NET_DISCONNECTED
+    pusherStatistics.value = createEmptyPusherStatistics()
+  }
+}
+
+function onPusherEvent(payload: UTSJSONObject): void {
+  const type = payload.getString('type') ?? ''
+  if (type == 'onPusherError') {
+    const code = payload.getNumber('code') ?? 0
+    const message = payload.getString('message') ?? ''
+    if (code == PusherCodeValue.ERROR_UPDATE_CONFIG_REQUEST_FAILED) {
+      failFirstPendingUpdate(code, message)
+    } else if (session.pendingStart != null && code != PusherCodeValue.OK) {
+      failPendingStart(code, message)
+    }
+    dispatchLiveEvent('onPusherError', session.liveID, code, message)
+  } else if (type == 'onLiveEnded') {
+    if (session.role != ROLE_HOST || session.pendingStart != null) return
+    const liveID = session.liveID
+    const pendingEnd = session.pendingEnd
+    if (pendingEnd != null) {
+      session.pendingEnd = null
+      clearTimer(pendingEnd!.timer)
+      finishHostSession()
+      const stat = parseStatistics(payload.getJSON('statisticsData'))
+      pendingEnd!.success?.(stat)
+      return
+    }
+    dispatchLiveEvent('onLiveEnded', liveID, payload.getNumber('reason') ?? 0, payload.getString('message') ?? '')
+    finishHostSession()
+  } else if (type == 'onKickedOut') {
+    if (session.role != ROLE_HOST) return
+    const liveID = session.liveID
+    if (session.pendingStart != null) {
+      failPendingStart((PusherCodeValue.ERROR_START_PUSH_REQUEST_FAILED), payload.getString('message') ?? 'kicked out')
+      return
+    }
+    dispatchLiveEvent('onKickedOutOfLive', liveID, payload.getNumber('reason') ?? 0, payload.getString('message') ?? '')
+    finishHostSession()
+  }
+}
+
+function parseStatistics(obj: UTSJSONObject | null): LiveStatisticsData {
+  const r = createEmptyStatistics()
+  if (obj != null) {
+    r.totalViewers = obj!.getNumber('totalViewers') ?? 0
+    r.totalGiftsSent = obj!.getNumber('totalGiftsSent') ?? 0
+    r.totalGiftCoins = obj!.getNumber('totalGiftCoins') ?? 0
+    r.totalUniqueGiftSenders = obj!.getNumber('totalUniqueGiftSenders') ?? 0
+    r.totalLikesReceived = obj!.getNumber('totalLikesReceived') ?? 0
+    r.totalMessageCount = obj!.getNumber('totalMessageCount') ?? 0
+    r.liveDuration = obj!.getNumber('liveDuration') ?? 0
+  }
+  return r
+}
+
+function onPlayerStateChanged(id: string, payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'playbackStatus') {
+    playbackStatus.value = payload.getNumber('playbackStatus') ?? 0
+  } else if (property == 'statistics') {
+    playerStatistics.value = parsePlayerStatistics(payload.getJSON('statistics'))
+  } else if (property == 'totalViewerCount') {
+    if (session.role == ROLE_AUDIENCE && session.liveID == id) {
+      patchTotalViewerCount(id, payload.getNumber('totalViewerCount') ?? 0)
+    }
+  }
+}
+
+function onPlayerEvent(id: string, payload: UTSJSONObject): void {
+  const type = payload.getString('type') ?? ''
+  if (type == 'onLiveEnded') {
+    if (session.role != ROLE_AUDIENCE || session.liveID != id) return
+    dispatchLiveEvent('onLiveEnded', id, payload.getNumber('reason') ?? 0, payload.getString('message') ?? '')
+    finishAudienceSession()
+    stopForegroundService()
+  } else if (type == 'onKickedOut') {
+    if (session.role != ROLE_AUDIENCE || session.liveID != id) return
+    dispatchLiveEvent('onKickedOutOfLive', id, payload.getNumber('reason') ?? 0, payload.getString('message') ?? '')
+    finishAudienceSession()
+    stopForegroundService()
+  } else if (type == 'onPlayerError') {
+    dispatchLiveEvent('onPlayerError', id, payload.getNumber('code') ?? 0, payload.getString('message') ?? '')
+  }
+}
+
+function onSeatStateChanged(_id: string, _payload: UTSJSONObject): void {
+  // 模板同步交由 LiveLayoutState.applySeatLayoutTemplate 完成，这里仅保留订阅入口。
+}
+
+// ============================ 事件绑定 ============================
+function bindEvent(): void {
+  if (isBoundInThisModule) {
+    return
+  }
+  isBoundInThisModule = true
+  unbindEvent()
+
+  stateSubscriptionID = subscribeAtomicEvent(CH_LIVE_LIST_STATE, (_id: string, jsonData: string) => {
+    const payload = parsePayload(jsonData)
+    if (payload == null) return
+    onLiveListStateChanged(payload!)
+  })
+  channelSubscriptionIDs = [
+    subscribeAtomicEvent(CH_PUSHER_STATE, (_id: string, jsonData: string) => {
+      const payload = parsePayload(jsonData)
+      if (payload == null) return
+      onPusherStateChanged(payload!)
+    }),
+    subscribeAtomicEvent(CH_PUSHER_EVENT, (_id: string, jsonData: string) => {
+      const payload = parsePayload(jsonData)
+      if (payload == null) return
+      onPusherEvent(payload!)
+    }),
+    subscribeAtomicEvent(CH_PLAYER_STATE, (id: string, jsonData: string) => {
+      const payload = parsePayload(jsonData)
+      if (payload == null) return
+      onPlayerStateChanged(id, payload!)
+    }),
+    subscribeAtomicEvent(CH_PLAYER_EVENT, (id: string, jsonData: string) => {
+      const payload = parsePayload(jsonData)
+      if (payload == null) return
+      onPlayerEvent(id, payload!)
+    }),
+    subscribeAtomicEvent(CH_SEAT_STATE, (id: string, jsonData: string) => {
+      const payload = parsePayload(jsonData)
+      if (payload == null) return
+      onSeatStateChanged(id, payload!)
+    }),
+  ]
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+  channelSubscriptionIDs.forEach((subscriptionID: string) => {
+    unsubscribeAtomicEvent(subscriptionID)
+  })
+  channelSubscriptionIDs = []
+}
+
+function clearLiveListState(): void {
+  unbindEvent()
+  resetSession()
+  liveList.value = [] as LiveInfoParam[]
+  liveListCursor.value = ''
+  currentLive.value = null
+  pusherNetworkState.value = NET_DISCONNECTED
+  pusherStatistics.value = createEmptyPusherStatistics()
+  playbackStatus.value = 0
+  playerStatistics.value = createEmptyPlayerStatistics()
+  isBoundInThisModule = false
+}
+
+export type LiveListStateExports = {
+  liveList: Ref<LiveInfoParam[]>
+  liveListCursor: Ref<string>
+  currentLive: Ref<LiveInfoParam | null>
+  pusherNetworkState: Ref<number>
+  pusherStatistics: Ref<PusherStatisticsParam>
+  playbackStatus: Ref<number>
+  playerStatistics: Ref<PlayerStatisticsParam>
+  fetchLiveList: (params: FetchLiveListOptions) => void
+  fetchLiveInfo: (params: FetchLiveInfoOptions) => void
+  createLive: (params: CreateLiveOptions) => void
+  joinLive: (params: JoinLiveOptions) => void
+  leaveLive: (params: LeaveLiveOptions | null) => void
+  endLive: (params: EndLiveOptions | null) => void
+  updateLiveInfo: (params: UpdateLiveInfoOptions) => void
+  queryMetaData: (params: QueryMetaDataOptions) => void
+  updateLiveMetaData: (params: UpdateLiveMetaDataOptions) => void
+  callExperimentalAPI: (params: CallExperimentalAPIOptions) => void
+  addLiveListListener: (eventName: string, listener: ListenerCallback) => void
+  removeLiveListListener: (eventName: string, listener: ListenerCallback) => void
+  clearLiveListState: () => void
+}
+
+export function useLiveListState(_liveID: string = ''): LiveListStateExports {
+  bindEvent()
+  return {
+    liveList: liveList,
+    liveListCursor: liveListCursor,
+    currentLive: currentLive,
+    pusherNetworkState: pusherNetworkState,
+    pusherStatistics: pusherStatistics,
+    playbackStatus: playbackStatus,
+    playerStatistics: playerStatistics,
+    fetchLiveList: (params: FetchLiveListOptions): void => { fetchLiveList(params); },
+    fetchLiveInfo: (params: FetchLiveInfoOptions): void => { fetchLiveInfo(params); },
+    createLive: (params: CreateLiveOptions): void => { createLive(params); },
+    joinLive: (params: JoinLiveOptions): void => { joinLive(params); },
+    leaveLive: (params: LeaveLiveOptions | null): void => { leaveLive(params); },
+    endLive: (params: EndLiveOptions | null): void => { endLive(params); },
+    updateLiveInfo: (params: UpdateLiveInfoOptions): void => { updateLiveInfo(params); },
+    queryMetaData: (params: QueryMetaDataOptions): void => { queryMetaData(params); },
+    updateLiveMetaData: (params: UpdateLiveMetaDataOptions): void => { updateLiveMetaData(params); },
+    callExperimentalAPI: (params: CallExperimentalAPIOptions): void => { callExperimentalAPI(params); },
+    addLiveListListener: (eventName: string, listener: ListenerCallback): void => { addLiveListListener(eventName, listener); },
+    removeLiveListListener: (eventName: string, listener: ListenerCallback): void => { removeLiveListListener(eventName, listener); },
+    clearLiveListState: (): void => { clearLiveListState(); },
+  } as LiveListStateExports
+}
+
+export default useLiveListState

@@ -1,0 +1,114 @@
+<template>
+  <view v-if="visible" class="trophy-layer">
+    <view class="trophy-burst" :style="burstStyle">
+      <view class="trophy-ring"></view>
+      <view class="trophy-base"></view>
+      <image class="trophy-cup" :src="cupIcon" mode="aspectFit"></image>
+      <view class="trophy-label">
+        <view class="trophy-tail trophy-tail-left"></view>
+        <view class="trophy-tail trophy-tail-right"></view>
+        <view class="trophy-body">
+          <text class="trophy-text" :style="textStyle">
+            <text>{{ leadText }}</text>
+            <text class="trophy-name" :style="nameStyle">{{ targetText }}</text>
+            <text>{{ tailText }}</text>
+          </text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onUnmounted, ref, watch } from 'vue'
+import { t } from '../../../../i18n/index.uts'
+import { getColoredIcon } from '../../../../utils/iconSrc.uts'
+import { BANNER_LEAD_SIZE, BANNER_LEAD_SPACING, BANNER_NAME_SIZE, BANNER_NAME_SPACING, getBannerFit } from '../../../../utils/trophyBanner.uts'
+import { useTrophyState } from '../../../../state/trophyState.uts'
+
+const trophy = useTrophyState()
+
+const FADE_IN_MS: number = 150
+const FADE_OUT_MS: number = 225
+const HOLD_UNTIL_MS: number = 1275
+const ARM_LEAD_MS: number = 60
+const TOTAL_MS: number = 1500
+const HIDE_PADDING_MS: number = 80
+const TRANSITION_PROPERTY: string = 'opacity,transform'
+
+const visible = ref<boolean>(false)
+const phase = ref<number>(0)
+let timers: number[] = []
+
+const cupIcon: string = getColoredIcon('trophy-cup')
+
+const leadText = computed((): string => t('education.trophy.bannerLead'))
+const tailText = computed((): string => t('education.trophy.bannerTail'))
+const targetText = computed((): string => trophy.self.value ? t('education.trophy.you') : trophy.name.value)
+
+const fit = computed((): number => getBannerFit(leadText.value, targetText.value, tailText.value))
+
+const textStyle = computed((): UTSJSONObject => {
+  return {
+    fontSize: (BANNER_LEAD_SIZE * fit.value) + 'px',
+    letterSpacing: (BANNER_LEAD_SPACING * fit.value) + 'px'
+  } as UTSJSONObject
+})
+
+const nameStyle = computed((): UTSJSONObject => {
+  return {
+    fontSize: (BANNER_NAME_SIZE * fit.value) + 'px',
+    letterSpacing: (BANNER_NAME_SPACING * fit.value) + 'px'
+  } as UTSJSONObject
+})
+
+const burstStyle = computed((): UTSJSONObject => {
+  if (phase.value == 0) {
+    return { opacity: 0, transform: 'scale(0.82)', transitionProperty: TRANSITION_PROPERTY, transitionDuration: '0ms' } as UTSJSONObject
+  }
+  if (phase.value == 1) {
+    return { opacity: 1, transform: 'scale(1)', transitionProperty: TRANSITION_PROPERTY, transitionDuration: FADE_IN_MS + 'ms', transitionTimingFunction: 'ease' } as UTSJSONObject
+  }
+  if (phase.value == 2) {
+    return { opacity: 1, transform: 'scale(1)', transitionProperty: TRANSITION_PROPERTY, transitionDuration: FADE_OUT_MS + 'ms', transitionTimingFunction: 'ease' } as UTSJSONObject
+  }
+  return { opacity: 0, transform: 'scale(1)', transitionProperty: TRANSITION_PROPERTY, transitionDuration: FADE_OUT_MS + 'ms', transitionTimingFunction: 'ease' } as UTSJSONObject
+})
+
+const clearTimers = (): void => {
+  timers.forEach((id: number): void => {
+    clearTimeout(id)
+  })
+  timers = []
+}
+
+watch((): number => trophy.event.value, (value: number): void => {
+  if (value <= 0) {
+    return
+  }
+  clearTimers()
+  visible.value = true
+  phase.value = 0
+  timers.push(setTimeout((): void => {
+    phase.value = 1
+  }, 30))
+  timers.push(setTimeout((): void => {
+    phase.value = 2
+  }, HOLD_UNTIL_MS - ARM_LEAD_MS))
+  timers.push(setTimeout((): void => {
+    phase.value = 3
+  }, HOLD_UNTIL_MS))
+  timers.push(setTimeout((): void => {
+    visible.value = false
+    phase.value = 0
+  }, TOTAL_MS + HIDE_PADDING_MS))
+})
+
+onUnmounted((): void => {
+  clearTimers()
+})
+</script>
+
+<style lang="scss">
+@import './EduTrophyFx.scss';
+</style>
