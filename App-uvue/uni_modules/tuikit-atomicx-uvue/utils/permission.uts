@@ -1,0 +1,80 @@
+/**
+ * 设备权限工具（由 tuikit-atomicx-uvue/utils/permission.ts 迁移为 UTS，精简为 DeviceState 所需能力）。
+ *
+ * 说明：原 nvue 版基于 plus.android / plus.ios 桥接，uni-app x 下不可用；
+ * 这里用 UTSAndroid 动态权限 API 实现 Android 权限请求，其余平台直接放行
+ * （iOS 的系统授权框由 SDK 调用设备时触发，结果经 openLocalCamera/openLocalMicrophone 的回调兜底）。
+ *
+ * 返回值：1 = 已授权 / 0 = 本次拒绝 / -1 = 永久拒绝（需去系统设置开启）。
+ */
+
+// 正在等待系统权限框结果的请求计数：Android 弹框期间应用会短暂 App Hide（假后台），
+// 期间打标记避免被当成“用户切后台”而关闭刚打开的摄像头 / 麦克风。
+let permissionPromptCount = 0
+
+/** 是否正在等待系统权限框结果（此时应用可能处于“假后台”）。 */
+export function isPermissionPrompting(): boolean {
+  return permissionPromptCount > 0
+}
+
+export function requestAndroidPermission(permissionID: string): Promise<number> {
+  return new Promise<number>((resolve, _reject) => {
+    // #ifdef APP-ANDROID
+    permissionPromptCount += 1
+    try {
+      UTSAndroid.requestSystemPermission(
+        UTSAndroid.getUniActivity()!,
+        [permissionID] as string[],
+        (allRight: boolean, _grantedList: string[]) => {
+          permissionPromptCount = Math.max(0, permissionPromptCount - 1)
+          resolve(allRight ? 1 : 0)
+        },
+        (doNotAskAgain: boolean, _grantedList: string[]) => {
+          permissionPromptCount = Math.max(0, permissionPromptCount - 1)
+          resolve(doNotAskAgain ? -1 : 0)
+        }
+      )
+    } catch (e) {
+      permissionPromptCount = Math.max(0, permissionPromptCount - 1)
+      console.error('[permission] requestSystemPermission failed: ' + permissionID + ', ' + `${e}`)
+      resolve(0)
+    }
+    // #endif
+    // #ifndef APP-ANDROID
+    resolve(1)
+    // #endif
+  })
+}
+
+/**
+ * 媒体权限是否被明确拒绝（camera / microphone）。
+ * 读 uni.getAppAuthorizeSetting() 的授权态，'denied' 视为拒绝；取值异常放行（返回 false）。
+ */
+export function isMediaPermissionDenied(kind: string): boolean {
+  try {
+    const setting = uni.getAppAuthorizeSetting()
+    const value = kind == 'camera' ? setting.cameraAuthorized : setting.microphoneAuthorized
+    return value == 'denied'
+  } catch (e) {
+    return false
+  }
+}
+
+export function ensureAndroidPermission(permissionID: string): Promise<number> {
+  return requestAndroidPermission(permissionID)
+}
+
+/**
+ * 开设备前确认单个媒体权限。
+ * kind: 'camera' | 'microphone'。返回 1 可用 / 0 本次拒绝 / -1 永久拒绝。
+ * Android 走系统动态权限；iOS 等其余平台一律放行（系统授权框由 SDK 调用设备触发，失败经回调兜底）。
+ */
+export function ensureMediaPermission(kind: string): Promise<number> {
+  // #ifdef APP-ANDROID
+  const permissionID = kind == 'camera' ? 'android.permission.CAMERA' : 'android.permission.RECORD_AUDIO'
+  return ensureAndroidPermission(permissionID)
+  // #endif
+  // #ifndef APP-ANDROID
+  return Promise.resolve(1)
+  // #endif
+}

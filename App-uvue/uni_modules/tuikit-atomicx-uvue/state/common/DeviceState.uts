@@ -1,0 +1,481 @@
+
+import { ref, type Ref } from "vue";
+import { invokeAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from "@/uni_modules/tuikit-atomicx-uvue";
+import { safeParseObject } from "../../utils/utsUtils.uts";
+import { ensureMediaPermission } from "../../utils/permission.uts";
+import { DeviceStatus, DeviceError, AudioOutput, MirrorType, OpenLocalMicrophoneOptions, OpenLocalCameraOptions, SwitchCameraOptions, StartCameraTestOptions, SetAudioRouteOptions, VolumeOptions, SwitchMirrorOptions, UpdateVideoQualityOptions } from "../../types/device";
+import { NetworkQualityValue } from "../../types/live/enumValues";
+
+// ==================== 常量：API / 事件通道 ====================
+
+// 全局 Module（非 live 作用域）使用空串作为 id，native 不做 id 过滤
+const GLOBAL_SCOPE_ID: string = '';
+
+// native API keys（DeviceStoreImpl）
+const API_OPEN_LOCAL_MICROPHONE: string = 'DeviceModule.openLocalMicrophone';
+const API_CLOSE_LOCAL_MICROPHONE: string = 'DeviceModule.closeLocalMicrophone';
+const API_SET_CAPTURE_VOLUME: string = 'DeviceModule.setCaptureVolume';
+const API_SET_AUDIO_ROUTE: string = 'DeviceModule.setAudioRoute';
+const API_OPEN_LOCAL_CAMERA: string = 'DeviceModule.openLocalCamera';
+const API_CLOSE_LOCAL_CAMERA: string = 'DeviceModule.closeLocalCamera';
+const API_SWITCH_CAMERA: string = 'DeviceModule.switchCamera';
+const API_START_CAMERA_TEST: string = 'DeviceModule.startCameraTest';
+const API_STOP_CAMERA_TEST: string = 'DeviceModule.stopCameraTest';
+const API_SWITCH_MIRROR: string = 'DeviceModule.switchMirror';
+const API_UPDATE_VIDEO_QUALITY: string = 'DeviceModule.updateVideoQuality';
+
+// native 事件通道
+const CH_DEVICE_STATE: string = 'DeviceModule.stateChanged';
+const CH_ON_MICROPHONE_STATE_CHANGED: string = 'DeviceModule.onMicrophoneStateChanged';
+const CH_ON_CAMERA_STATE_CHANGED: string = 'DeviceModule.onCameraStateChanged';
+const CH_ON_IS_FRONT_CAMERA_CHANGED: string = 'DeviceModule.onIsFrontCameraChanged';
+const CH_ON_CURRENT_AUDIO_ROUTE_CHANGED: string = 'DeviceModule.onCurrentAudioRouteChanged';
+
+// native VideoOrientation：LANDSCAPE=0, PORTRAIT=1
+const DEFAULT_VIDEO_ORIENTATION: number = 1;
+
+// ensureMediaPermission 的授权结果：1 = 已授权 / 0 = 本次拒绝 / -1 = 永久拒绝
+const PERMISSION_GRANTED: number = 1;
+const ERR_PERMISSION_DENIED: number = -1;
+
+// ==================== 枚举与选项类型 ====================
+// 统一复用 types/device 的定义（见顶部 import），避免与之同名不同源导致 UTS error17。
+
+/** 原生上报的设备错误码（number）映射为 DeviceError 枚举 */
+function toDeviceError(code: number): DeviceError {
+	if (code == 1) return DeviceError.NO_DEVICE_DETECTED;
+	if (code == 2) return DeviceError.NO_SYSTEM_PERMISSION;
+	if (code == 3) return DeviceError.NOT_SUPPORT_CAPTURE;
+	if (code == 4) return DeviceError.OCCUPIED_ERROR;
+	if (code == 5) return DeviceError.UNKNOWN_ERROR;
+	return DeviceError.NO_ERROR;
+}
+
+function readNetworkQuality(info: UTSJSONObject): number {
+	const quality = info.getNumber('quality');
+	if (quality != null) return quality!;
+	const name = (info.getString('quality') ?? '').toUpperCase();
+	if (name == 'UNKNOWN') return NetworkQualityValue.Unknown;
+	if (name == 'EXCELLENT') return NetworkQualityValue.Excellent;
+	if (name == 'GOOD') return NetworkQualityValue.Good;
+	if (name == 'POOR') return NetworkQualityValue.Poor;
+	if (name == 'BAD') return NetworkQualityValue.Bad;
+	if (name == 'VERY_BAD' || name == 'VERYBAD') return NetworkQualityValue.VeryBad;
+	if (name == 'DOWN') return NetworkQualityValue.Down;
+	return -1;
+}
+
+// ==================== 全局状态（防热重载丢失） ====================
+
+type DeviceGlobalState = {
+	microphoneStatus: Ref<DeviceStatus>;
+	cameraStatus: Ref<DeviceStatus>;
+	isFrontCamera: Ref<boolean>;
+	currentAudioRoute: Ref<AudioOutput>;
+	cameraLastError: Ref<DeviceError>;
+	microphoneLastError: Ref<DeviceError>;
+	captureVolume: Ref<number>;
+	microphoneInputLevel: Ref<number>;
+	/** 本地麦克风实时输入音量（对应原生 DeviceState.currentMicVolume / microphoneInputLevel） */
+	currentMicVolume: Ref<number>;
+	networkInfo: Ref<UTSJSONObject | null>;
+	networkQuality: Ref<number>;
+	localMirrorType: Ref<MirrorType>;
+	bindEventDone: boolean;
+}
+
+const _deviceStateCache: Map<string, DeviceGlobalState> = new Map<string, DeviceGlobalState>();
+
+function getGlobalState(): DeviceGlobalState {
+	const key: string = 'default';
+	const cached: DeviceGlobalState | null = _deviceStateCache.get(key) ?? null;
+	if (cached != null) {
+		return cached;
+	}
+	const state: DeviceGlobalState = {
+		microphoneStatus: ref<DeviceStatus>(DeviceStatus.OFF),
+		cameraStatus: ref<DeviceStatus>(DeviceStatus.OFF),
+		isFrontCamera: ref<boolean>(true),
+		currentAudioRoute: ref<AudioOutput>(AudioOutput.SPEAKERPHONE),
+		cameraLastError: ref<DeviceError>(DeviceError.NO_ERROR),
+		microphoneLastError: ref<DeviceError>(DeviceError.NO_ERROR),
+		captureVolume: ref<number>(0),
+		microphoneInputLevel: ref<number>(0),
+		currentMicVolume: ref<number>(0),
+		networkInfo: ref<UTSJSONObject | null>(null),
+		networkQuality: ref<number>(-1),
+		localMirrorType: ref<MirrorType>(MirrorType.AUTO),
+		bindEventDone: false
+	};
+	_deviceStateCache.set(key, state);
+	return state;
+}
+
+// ==================== 事件监听 ====================
+
+// 当前订阅 ID 列表（bindEventDone 为全局标志，ID 随之保持）
+let subscriptionIDs: string[] = [];
+
+/**
+ * 应用 DeviceModule.stateChanged：payload 形如 { property, <property>: value }
+ */
+function applyDeviceState(payload: UTSJSONObject): void {
+	const property: string = payload.getString('property') ?? '';
+	const globalState = getGlobalState();
+	if (property == 'microphoneStatus') {
+		const v = payload.getNumber('microphoneStatus') ?? 0
+		globalState.microphoneStatus.value = v == 1 ? DeviceStatus.ON : DeviceStatus.OFF;
+	} else if (property == 'cameraStatus') {
+		const v = payload.getNumber('cameraStatus') ?? 0
+		globalState.cameraStatus.value = v == 1 ? DeviceStatus.ON : DeviceStatus.OFF;
+	} else if (property == 'isFrontCamera') {
+		const v = payload.getBoolean('isFrontCamera') ?? true
+		globalState.isFrontCamera.value = v;
+	} else if (property == 'currentAudioRoute') {
+		const v = payload.getNumber('currentAudioRoute') ?? 0
+		globalState.currentAudioRoute.value = v == 1 ? AudioOutput.EARPIECE : AudioOutput.SPEAKERPHONE;
+	} else if (property == 'cameraLastError') {
+		const v = payload.getNumber('cameraLastError') ?? 0
+		globalState.cameraLastError.value = toDeviceError(v);
+	} else if (property == 'microphoneLastError') {
+		const v = payload.getNumber('microphoneLastError') ?? 0
+		globalState.microphoneLastError.value = toDeviceError(v);
+	} else if (property == 'captureVolume' || property == 'microphoneVolume') {
+		const v = payload.getNumber(property) ?? 0
+		globalState.captureVolume.value = v;
+	} else if (property == 'microphoneInputLevel' || property == 'currentMicVolume') {
+		const v = payload.getNumber(property) ?? 0
+		globalState.microphoneInputLevel.value = v;
+		globalState.currentMicVolume.value = v;
+	} else if (property == 'networkInfo') {
+		const info = payload.getJSON('networkInfo');
+		if (info != null) {
+			globalState.networkQuality.value = readNetworkQuality(info!);
+			globalState.networkInfo.value = info;
+		}
+	}
+}
+
+function bindEvent(): void {
+	const globalState = getGlobalState();
+	if (globalState.bindEventDone) return;
+	globalState.bindEventDone = true;
+
+	// 主通道：stateChanged（property 分发）
+	subscriptionIDs.push(subscribeAtomicEvent(CH_DEVICE_STATE, (_id: string, jsonData: string) => {
+		const payload = safeParseObject(jsonData);
+		if (payload == null) return;
+		applyDeviceState(payload);
+	}));
+
+	// 被动事件：与 stateChanged 同步更新对应状态
+	subscriptionIDs.push(subscribeAtomicEvent(CH_ON_MICROPHONE_STATE_CHANGED, (_id: string, jsonData: string) => {
+		const payload = safeParseObject(jsonData);
+		if (payload == null) return;
+		const isOpen = payload.getBoolean('isOpen');
+		if (isOpen != null) {
+			globalState.microphoneStatus.value = isOpen! ? DeviceStatus.ON : DeviceStatus.OFF;
+		}
+	}));
+	subscriptionIDs.push(subscribeAtomicEvent(CH_ON_CAMERA_STATE_CHANGED, (_id: string, jsonData: string) => {
+		const payload = safeParseObject(jsonData);
+		if (payload == null) return;
+		const isOpen = payload.getBoolean('isOpen');
+		if (isOpen != null) {
+			globalState.cameraStatus.value = isOpen! ? DeviceStatus.ON : DeviceStatus.OFF;
+		}
+	}));
+	subscriptionIDs.push(subscribeAtomicEvent(CH_ON_IS_FRONT_CAMERA_CHANGED, (_id: string, jsonData: string) => {
+		const payload = safeParseObject(jsonData);
+		if (payload == null) return;
+		const isFront = payload.getBoolean('isFront');
+		if (isFront != null) {
+			globalState.isFrontCamera.value = isFront!;
+			applyEffectiveMirror();
+		}
+	}));
+	subscriptionIDs.push(subscribeAtomicEvent(CH_ON_CURRENT_AUDIO_ROUTE_CHANGED, (_id: string, jsonData: string) => {
+		const payload = safeParseObject(jsonData);
+		if (payload == null) return;
+		const route = payload.getNumber('route');
+		if (route != null) {
+			globalState.currentAudioRoute.value = route! == 1 ? AudioOutput.EARPIECE : AudioOutput.SPEAKERPHONE;
+		}
+	}));
+}
+
+function unbindEvent(): void {
+	subscriptionIDs.forEach((id: string) => {
+		unsubscribeAtomicEvent(id);
+	});
+	subscriptionIDs = [];
+	const globalState = getGlobalState();
+	globalState.bindEventDone = false;
+}
+
+// ==================== 方法 ====================
+
+/**
+ * 打开本地麦克风
+ */
+function openLocalMicrophone(params?: OpenLocalMicrophoneOptions): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		const globalState = getGlobalState();
+		globalState.microphoneLastError.value = DeviceError.NO_ERROR;
+		ensureMediaPermission('microphone').then((result: number) => {
+			if (result != PERMISSION_GRANTED) {
+				globalState.microphoneLastError.value = DeviceError.NO_SYSTEM_PERMISSION;
+				const denied: string = 'microphone permission denied';
+				params?.fail?.(ERR_PERMISSION_DENIED, denied);
+				reject(new Error(denied));
+				return;
+			}
+			invokeAtomicApi(API_OPEN_LOCAL_MICROPHONE, '{}', GLOBAL_SCOPE_ID, (code: number, message: string, _data: string) => {
+				if (code == 0) {
+					params?.success?.();
+				} else {
+					params?.fail?.(code, message);
+				}
+				resolve();
+			});
+		}).catch((e: any | null) => {
+			const message: string = 'microphone permission failed: ' + `${e}`;
+			console.error('[DeviceState] ' + message);
+			params?.fail?.(-1, message);
+			reject(new Error(message));
+		});
+	});
+}
+
+/**
+ * 关闭本地麦克风
+ */
+function closeLocalMicrophone(): void {
+	invokeAtomicApi(API_CLOSE_LOCAL_MICROPHONE, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+}
+
+/**
+ * 打开本地摄像头
+ */
+function openLocalCamera(params?: OpenLocalCameraOptions): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		const globalState = getGlobalState();
+		globalState.cameraLastError.value = DeviceError.NO_ERROR;
+		ensureMediaPermission('camera').then((result: number) => {
+			if (result != PERMISSION_GRANTED) {
+				globalState.cameraLastError.value = DeviceError.NO_SYSTEM_PERMISSION;
+				const denied: string = 'camera permission denied';
+				params?.fail?.(ERR_PERMISSION_DENIED, denied);
+				reject(new Error(denied));
+				return;
+			}
+			const paramsJson: string = JSON.stringify({ isFront: params?.isFront ?? true }) ?? '{}';
+			invokeAtomicApi(API_OPEN_LOCAL_CAMERA, paramsJson, GLOBAL_SCOPE_ID, (code: number, message: string, _data: string) => {
+				if (code == 0) {
+					params?.success?.();
+				} else {
+					params?.fail?.(code, message);
+				}
+				resolve();
+			});
+		}).catch((e: any | null) => {
+			const message: string = 'camera permission failed: ' + `${e}`;
+			console.error('[DeviceState] ' + message);
+			params?.fail?.(-1, message);
+			reject(new Error(message));
+		});
+	});
+}
+
+/**
+ * 关闭本地摄像头
+ */
+function closeLocalCamera(): void {
+	invokeAtomicApi(API_CLOSE_LOCAL_CAMERA, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+}
+
+/**
+ * 启动摄像头预览测试
+ *
+ * native 的 cameraView 需要真实视图指针，桥接层按 viewID 查找已挂载的 camera-test-view。
+ * 视图尚未挂载或被其他调用占用时返回 -1，由调用方自行重试。
+ */
+function startCameraTest(params: StartCameraTestOptions): Promise<void> {
+	return new Promise<void>((resolve, reject) => {
+		const globalState = getGlobalState();
+		globalState.cameraLastError.value = DeviceError.NO_ERROR;
+		ensureMediaPermission('camera').then((result: number) => {
+			if (result != PERMISSION_GRANTED) {
+				globalState.cameraLastError.value = DeviceError.NO_SYSTEM_PERMISSION;
+				const denied: string = 'camera permission denied';
+				params.fail?.(ERR_PERMISSION_DENIED, denied);
+				reject(new Error(denied));
+				return;
+			}
+			const paramsJson: string = JSON.stringify({ view: params.cameraView }) ?? '{}';
+			invokeAtomicApi(API_START_CAMERA_TEST, paramsJson, GLOBAL_SCOPE_ID, (code: number, message: string, _data: string) => {
+				if (code == 0) {
+					params.success?.();
+					resolve();
+				} else {
+					params.fail?.(code, message);
+					reject(new Error(message.length > 0 ? message : 'startCameraTest failed'));
+				}
+			});
+		}).catch((e: any | null) => {
+			const message: string = 'camera permission failed: ' + `${e}`;
+			console.error('[DeviceState] ' + message);
+			params.fail?.(-1, message);
+			reject(new Error(message));
+		});
+	});
+}
+
+/**
+ * 停止摄像头预览测试
+ */
+function stopCameraTest(): void {
+	invokeAtomicApi(API_STOP_CAMERA_TEST, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+}
+
+/**
+ * 切换前后摄像头
+ */
+function switchCamera(params: SwitchCameraOptions): void {
+	const paramsJson: string = JSON.stringify({ isFront: params.isFront }) ?? '{}';
+	invokeAtomicApi(API_SWITCH_CAMERA, paramsJson, GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+}
+
+/**
+ * 设置音频路由（扬声器/听筒）
+ * native 参数名为 route，不是 audioRoute
+ */
+function setAudioRoute(params: SetAudioRouteOptions): void {
+	const routeValue: number = params.audioRoute == AudioOutput.EARPIECE ? 1 : 0;
+	const paramsJson: string = JSON.stringify({ route: routeValue }) ?? '{}';
+	invokeAtomicApi(API_SET_AUDIO_ROUTE, paramsJson, GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+}
+
+/**
+ * 设置采集音量
+ */
+function setCaptureVolume(params: VolumeOptions): void {
+	const paramsJson: string = JSON.stringify({ volume: params.volume }) ?? '{}';
+	invokeAtomicApi(API_SET_CAPTURE_VOLUME, paramsJson, GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+}
+
+/**
+ * 切换本地镜像
+ * native 参数为数字（AUTO=0, ENABLE=1, DISABLE=2）；枚举直接 JSON.stringify 在 Android 上会变成 {}
+ */
+function switchMirror(params: SwitchMirrorOptions): void {
+	getGlobalState().localMirrorType.value = params.mirrorType;
+	applyEffectiveMirror();
+}
+
+/**
+ * 后置摄像头只允许常规视角：下发给 native 的镜像强制为 DISABLE；
+ * localMirrorType 仍保存用户为前置设置的值，切回前置时恢复
+ */
+function applyEffectiveMirror(): void {
+	const globalState = getGlobalState();
+	const effective: MirrorType = globalState.isFrontCamera.value ? globalState.localMirrorType.value : MirrorType.DISABLE;
+	const mirrorValue: number = effective == MirrorType.ENABLE ? 1 : (effective == MirrorType.DISABLE ? 2 : 0);
+	const paramsJson: string = JSON.stringify({ mirrorType: mirrorValue }) ?? '{}';
+	invokeAtomicApi(API_SWITCH_MIRROR, paramsJson, GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+}
+
+function updateVideoQuality(params: UpdateVideoQualityOptions): void {
+	const paramsJson: string = JSON.stringify({
+		quality: params.quality,
+		orientation: params.orientation ?? DEFAULT_VIDEO_ORIENTATION
+	}) ?? '{}';
+	invokeAtomicApi(API_UPDATE_VIDEO_QUALITY, paramsJson, GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+}
+
+// ==================== Hook ====================
+
+/**
+ * useDeviceState Hook 返回值
+ *
+ * 注意：函数类型字段在 Kotlin 中不支持可选/默认参数，可选入参统一写成 `X | null`，调用方需显式传 null。
+ */
+export type UseDeviceStateReturn = {
+	microphoneStatus: Ref<DeviceStatus>;
+	cameraStatus: Ref<DeviceStatus>;
+	isFrontCamera: Ref<boolean>;
+	currentAudioRoute: Ref<AudioOutput>;
+	cameraLastError: Ref<DeviceError>;
+	microphoneLastError: Ref<DeviceError>;
+	/** 采集增益设置值（0-100），由 setCaptureVolume 写入后回推，不是实时电平 */
+	captureVolume: Ref<number>;
+	/** 本地麦克风实时输入电平（0-100），开启本地采集后由引擎按固定间隔上报 */
+	microphoneInputLevel: Ref<number>;
+	currentMicVolume: Ref<number>;
+	networkInfo: Ref<UTSJSONObject | null>;
+	networkQuality: Ref<number>;
+	localMirrorType: Ref<MirrorType>;
+	openLocalMicrophone: (params: OpenLocalMicrophoneOptions | null) => Promise<void>;
+	closeLocalMicrophone: () => void;
+	openLocalCamera: (params: OpenLocalCameraOptions | null) => Promise<void>;
+	closeLocalCamera: () => void;
+	startCameraTest: (params: StartCameraTestOptions) => Promise<void>;
+	stopCameraTest: () => void;
+	switchCamera: (params: SwitchCameraOptions) => void;
+	setAudioRoute: (params: SetAudioRouteOptions) => void;
+	setCaptureVolume: (params: VolumeOptions) => void;
+	switchMirror: (params: SwitchMirrorOptions) => void;
+	updateVideoQuality: (params: UpdateVideoQualityOptions) => void;
+}
+
+/**
+ * 设备状态 Hook
+ */
+export function useDeviceState(): UseDeviceStateReturn {
+	const globalState = getGlobalState();
+	bindEvent();
+	return {
+		microphoneStatus: globalState.microphoneStatus,
+		cameraStatus: globalState.cameraStatus,
+		isFrontCamera: globalState.isFrontCamera,
+		currentAudioRoute: globalState.currentAudioRoute,
+		cameraLastError: globalState.cameraLastError,
+		microphoneLastError: globalState.microphoneLastError,
+		captureVolume: globalState.captureVolume,
+		microphoneInputLevel: globalState.microphoneInputLevel,
+		currentMicVolume: globalState.currentMicVolume,
+		networkInfo: globalState.networkInfo,
+		networkQuality: globalState.networkQuality,
+		localMirrorType: globalState.localMirrorType,
+		openLocalMicrophone: (params: OpenLocalMicrophoneOptions | null): Promise<void> => { return openLocalMicrophone(params); },
+		closeLocalMicrophone: (): void => { closeLocalMicrophone(); },
+		openLocalCamera: (params: OpenLocalCameraOptions | null): Promise<void> => { return openLocalCamera(params); },
+		closeLocalCamera: (): void => { closeLocalCamera(); },
+		startCameraTest: (params: StartCameraTestOptions): Promise<void> => { return startCameraTest(params); },
+		stopCameraTest: (): void => { stopCameraTest(); },
+		switchCamera: (params: SwitchCameraOptions): void => { switchCamera(params); },
+		setAudioRoute: (params: SetAudioRouteOptions): void => { setAudioRoute(params); },
+		setCaptureVolume: (params: VolumeOptions): void => { setCaptureVolume(params); },
+		switchMirror: (params: SwitchMirrorOptions): void => { switchMirror(params); },
+		updateVideoQuality: (params: UpdateVideoQualityOptions): void => { updateVideoQuality(params); }
+	} as UseDeviceStateReturn;
+}
+
+export function clearDeviceState(): void {
+	unbindEvent();
+	const globalState = getGlobalState();
+	globalState.microphoneStatus.value = DeviceStatus.OFF;
+	globalState.cameraStatus.value = DeviceStatus.OFF;
+	globalState.isFrontCamera.value = true;
+	globalState.currentAudioRoute.value = AudioOutput.SPEAKERPHONE;
+	globalState.cameraLastError.value = DeviceError.NO_ERROR;
+	globalState.microphoneLastError.value = DeviceError.NO_ERROR;
+	globalState.captureVolume.value = 0;
+	globalState.microphoneInputLevel.value = 0;
+	globalState.currentMicVolume.value = 0;
+	globalState.networkInfo.value = null;
+	globalState.networkQuality.value = -1;
+	globalState.localMirrorType.value = MirrorType.AUTO;
+}
+
+export default useDeviceState;

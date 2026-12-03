@@ -1,0 +1,262 @@
+/**
+ * @module BarrageState
+ * 弹幕管理（由 tuikit-atomicx-uvue/state/live/BarrageState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core BarrageStore，经 EngineBridge invoke / query / subscribe 交互。
+ */
+import { ref, type Ref } from 'vue'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { getActiveLiveID, registerActiveLiveListener } from './LiveListState'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { AppendLocalTipOptions, BarrageParam, SendCustomMessageOptions, SendTextMessageOptions, SetMessageDisableOptions } from '../../types/live/barrage'
+
+const API_SEND_TEXT_MESSAGE = 'BarrageModule.sendTextMessage'
+const API_SEND_CUSTOM_MESSAGE = 'BarrageModule.sendCustomMessage'
+const API_APPEND_LOCAL_TIP = 'BarrageModule.appendLocalTip'
+const API_SET_MESSAGE_DISABLE = 'BarrageModule.setMessageDisable'
+const API_QUERY_STATE = 'BarrageModule.queryState'
+const CH_BARRAGE_EVENT = 'BarrageModule.event'
+const CH_BARRAGE_STATE = 'BarrageModule.stateChanged'
+const REGISTER_KEY = 'BarrageState'
+
+const LIST_MODIFY_ADD = 2 // ListModifyType.ADD
+
+/** 弹幕消息列表 */
+const messageList: Ref<BarrageParam[]> = ref<BarrageParam[]>([] as BarrageParam[])
+/** 当前用户是否被禁止发送弹幕 */
+const isMessageDisable: Ref<boolean> = ref<boolean>(false)
+
+type ListenerCallback = (eventData: string) => void
+const listenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+
+function parseObject(json: string): UTSJSONObject | null {
+  if (json.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(json)
+  } catch (e) {
+    return null
+  }
+}
+
+// native 期望 extensionInfo 为 Map<String,String>；入参为 JSON string，解析为 UTSJSONObject
+function normalizeExtensionInfo(ext: string | null): UTSJSONObject {
+  if (ext == null || ext!.length == 0) return {} as UTSJSONObject
+  const parsed = parseObject(ext!)
+  return parsed != null ? parsed! : ({} as UTSJSONObject)
+}
+
+function resolveLiveID(liveID: string): string {
+  return liveID.length > 0 ? liveID : getActiveLiveID()
+}
+
+function sendTextMessage(params: SendTextMessageOptions): void {
+  invokeAtomicApi(
+    API_SEND_TEXT_MESSAGE,
+    JSON.stringify({
+      textContent: params.text,
+      extensionInfo: normalizeExtensionInfo(params.extensionInfo ?? null),
+    }),
+    resolveLiveID(params.liveID),
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        params.success?.()
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function sendCustomMessage(params: SendCustomMessageOptions): void {
+  invokeAtomicApi(
+    API_SEND_CUSTOM_MESSAGE,
+    JSON.stringify({ businessID: params.businessID, data: params.data }),
+    resolveLiveID(params.liveID),
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        params.success?.()
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function appendLocalTip(params: AppendLocalTipOptions): void {
+  invokeAtomicApi(
+    API_APPEND_LOCAL_TIP,
+    JSON.stringify({ message: params.message }),
+    resolveLiveID(params.liveID),
+    (_code: number, _message: string, _data: string) => {}
+  )
+}
+
+function setMessageDisable(params: SetMessageDisableOptions): void {
+  invokeAtomicApi(
+    API_SET_MESSAGE_DISABLE,
+    JSON.stringify({ disable: params.disable }),
+    resolveLiveID(params.liveID),
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        params.success?.()
+      } else {
+        params.fail?.(code, message)
+      }
+    }
+  )
+}
+
+function addBarrageListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  let subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) {
+    subscriptionsByEvent = new Map<string, string>()
+  }
+  if (subscriptionsByEvent!.has(eventName)) return
+
+  const targetLiveID = resolveLiveID(liveID)
+  const subscriptionID = subscribeAtomicEvent(CH_BARRAGE_EVENT, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    if (id != targetLiveID) return
+    if ((payload!.getString('type') ?? '') == eventName) {
+      listener(JSON.stringify(payload!))
+    }
+  })
+  subscriptionsByEvent!.set(eventName, subscriptionID)
+  listenerSubscriptionMap.set(listener, subscriptionsByEvent!)
+}
+
+function removeBarrageListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  const subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) return
+  const subscriptionID = subscriptionsByEvent!.get(eventName)
+  if (subscriptionID == null) return
+  unsubscribeAtomicEvent(subscriptionID!)
+  subscriptionsByEvent!.delete(eventName)
+  if (subscriptionsByEvent!.size == 0) {
+    listenerSubscriptionMap.delete(listener)
+  }
+}
+
+function resetBarrageState(): void {
+  messageList.value = [] as BarrageParam[]
+  isMessageDisable.value = false
+}
+
+function applyBarrageState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'reset') {
+    resetBarrageState()
+  } else if (property == 'messageList') {
+    const incoming = payload.getArray<BarrageParam>('messageList') ?? ([] as BarrageParam[])
+    const modifyType = payload.getNumber('listModifyType')
+    if (modifyType != null && modifyType! == LIST_MODIFY_ADD) {
+      const merged: BarrageParam[] = []
+      messageList.value.forEach((item: BarrageParam) => {
+        merged.push(item)
+      })
+      incoming.forEach((item: BarrageParam) => {
+        merged.push(item)
+      })
+      messageList.value = merged
+    } else {
+      messageList.value = mergeListByModifyType<BarrageParam>(
+        messageList.value,
+        incoming,
+        modifyType,
+        (item: BarrageParam): string => item.sequence.toString()
+      )
+    }
+  } else if (property == 'isMessageDisable') {
+    isMessageDisable.value = payload.getBoolean('isMessageDisable') ?? false
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  const stateText = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+  if (stateText.length == 0) return
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    stateList = JSON.parseArray<UTSJSONObject>(stateText)
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applyBarrageState(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_BARRAGE_STATE, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applyBarrageState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetBarrageState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type BarrageStateExports = {
+  messageList: Ref<BarrageParam[]>
+  isMessageDisable: Ref<boolean>
+  sendTextMessage: (params: SendTextMessageOptions) => void
+  sendCustomMessage: (params: SendCustomMessageOptions) => void
+  appendLocalTip: (params: AppendLocalTipOptions) => void
+  setMessageDisable: (params: SetMessageDisableOptions) => void
+  addBarrageListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeBarrageListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+}
+
+export function useBarrageState(liveID: string): BarrageStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return {
+    messageList: messageList,
+    isMessageDisable: isMessageDisable,
+    sendTextMessage: (params: SendTextMessageOptions): void => { sendTextMessage(params); },
+    sendCustomMessage: (params: SendCustomMessageOptions): void => { sendCustomMessage(params); },
+    appendLocalTip: (params: AppendLocalTipOptions): void => { appendLocalTip(params); },
+    setMessageDisable: (params: SetMessageDisableOptions): void => { setMessageDisable(params); },
+    addBarrageListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addBarrageListener(liveID, eventName, listener); },
+    removeBarrageListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeBarrageListener(liveID, eventName, listener); },
+  } as BarrageStateExports
+}
+
+export default useBarrageState

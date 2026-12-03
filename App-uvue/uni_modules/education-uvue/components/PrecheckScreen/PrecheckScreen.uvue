@@ -1,0 +1,150 @@
+<template>
+  <view class="pc" :class="'pc-' + theme" :style="rootStyle">
+    <view class="pc-head" :class="landscape ? 'pc-head-ls' : ''">
+      <view class="pc-nav" :class="landscape ? 'pc-nav-ls' : ''">
+        <view v-if="!landscape" class="pc-back" @click="onBack">
+          <image class="pc-back-icon" :src="backIcon" mode="aspectFit"></image>
+        </view>
+        <text class="pc-title" :class="['pc-title-' + theme, landscape ? 'pc-title-ls' : '']">{{ title }}</text>
+        <view v-if="!landscape" class="pc-back"></view>
+      </view>
+      <text class="pc-tip" :class="['pc-tip-' + theme, landscape ? 'pc-tip-ls' : 'pc-tip-pt']">{{ tip }}</text>
+      <view v-if="landscape" class="pc-back pc-back-ls" @click="onBack">
+        <image class="pc-back-icon" :src="backIcon" mode="aspectFit"></image>
+      </view>
+    </view>
+
+    <view class="pc-body" :class="landscape ? 'pc-body-ls' : 'pc-body-pt'" :style="bodyStyle">
+      <EduPrecheckPreview :width="previewWidth" :height="previewHeight" />
+      <scroll-view class="pc-scroll" :class="landscape ? 'pc-scroll-ls' : 'pc-scroll-pt'" direction="vertical" :show-scrollbar="false">
+        <EduPrecheckDevices :compact="landscape" />
+      </scroll-view>
+    </view>
+
+    <view class="pc-foot" :class="landscape ? 'pc-foot-ls' : ''" :style="footStyle">
+      <view class="pc-hint" :class="landscape ? 'pc-hint-ls' : ''">
+        <image class="pc-hint-icon" :src="hintIcon" mode="aspectFit"></image>
+        <text class="pc-hint-text" :class="'pc-hint-text-' + theme">{{ hint }}</text>
+      </view>
+      <view class="pc-start" :class="landscape ? 'pc-start-ls' : 'pc-start-pt'" @click="onEnterClass">
+        <text class="pc-start-text">{{ startText }}</text>
+      </view>
+    </view>
+
+    <EduPrecheckMenu />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onMounted } from 'vue'
+import { t } from '../../i18n/index.uts'
+import { getThemedIcon } from '../../utils/iconSrc.uts'
+import { useEduSettings } from '../../state/eduSettings.uts'
+import { useWindowMetrics } from '../../state/windowMetrics.uts'
+import EduPrecheckPreview from './EduPrecheckPreview/EduPrecheckPreview.uvue'
+import EduPrecheckDevices from './EduPrecheckDevices/EduPrecheckDevices.uvue'
+import EduPrecheckMenu from './EduPrecheckMenu/EduPrecheckMenu.uvue'
+
+type Emits = {
+  back: void
+  start: void
+}
+
+const emit = defineEmits<Emits>()
+
+const HEADER_PORTRAIT: number = 84
+const FOOTER_PORTRAIT: number = 90
+const BODY_TOP_GAP: number = 8
+const BODY_BOTTOM_PORTRAIT: number = 18
+const LIST_HEIGHT_PORTRAIT: number = 370
+const SIDE_PADDING_PORTRAIT: number = 16
+const HEADER_LANDSCAPE: number = 54
+const FOOTER_LANDSCAPE: number = 48
+const BODY_BOTTOM_LANDSCAPE: number = 12
+const SIDE_PADDING_LANDSCAPE: number = 20
+const LANDSCAPE_COLUMN_GAP: number = 10
+const LANDSCAPE_LIST_MIN: number = 200
+const PREVIEW_MIN: number = 120
+
+const theme = useEduSettings().theme
+const metrics = useWindowMetrics()
+
+const landscape = metrics.landscape
+
+const title = computed((): string => t('education.precheck.title'))
+const tip = computed((): string => t('education.precheck.tip'))
+const hint = computed((): string => t('education.precheck.hint'))
+const startText = computed((): string => t('education.precheck.start'))
+const backIcon = computed((): string => getThemedIcon(theme.value, 'chevron-right-mobile'))
+const hintIcon = computed((): string => getThemedIcon(theme.value, 'info-tertiary'))
+
+const rootStyle = computed((): UTSJSONObject => {
+  const box = metrics.box.value
+  return {
+    paddingTop: box.safeTop + 'px',
+    paddingLeft: box.safeLeft + 'px',
+    paddingRight: box.safeRight + 'px'
+  } as UTSJSONObject
+})
+
+const footStyle = computed((): UTSJSONObject => {
+  const box = metrics.box.value
+  const base: number = landscape.value ? 10 : 12
+  const side: number = landscape.value ? SIDE_PADDING_LANDSCAPE : SIDE_PADDING_PORTRAIT
+  return {
+    paddingBottom: (base + box.safeBottom) + 'px',
+    paddingLeft: side + 'px',
+    paddingRight: side + 'px'
+  } as UTSJSONObject
+})
+
+const previewSize = computed((): number[] => {
+  const box = metrics.box.value
+  if (!landscape.value) {
+    const width: number = Math.max(PREVIEW_MIN, box.width - SIDE_PADDING_PORTRAIT * 2)
+    return [width, Math.round(width * 3 / 4 * 10) / 10]
+  }
+  const bodyHeight: number = box.height - box.safeTop - box.safeBottom - HEADER_LANDSCAPE - BODY_TOP_GAP - BODY_BOTTOM_LANDSCAPE - FOOTER_LANDSCAPE
+  const room: number = box.width - box.safeLeft - box.safeRight - SIDE_PADDING_LANDSCAPE * 2 - LANDSCAPE_COLUMN_GAP - LANDSCAPE_LIST_MIN
+  const width: number = Math.max(PREVIEW_MIN, Math.min(bodyHeight * 16 / 9, room))
+  return [Math.round(width * 10) / 10, Math.round(width * 9 / 16 * 10) / 10]
+})
+
+const previewWidth = computed((): number => previewSize.value[0])
+const previewHeight = computed((): number => previewSize.value[1])
+
+const bodyStyle = computed((): UTSJSONObject => {
+  if (landscape.value) {
+    return {} as UTSJSONObject
+  }
+  const box = metrics.box.value
+  const area: number = box.height - box.safeTop - box.safeBottom - HEADER_PORTRAIT - FOOTER_PORTRAIT - BODY_TOP_GAP - BODY_BOTTOM_PORTRAIT
+  const content: number = previewHeight.value + LIST_HEIGHT_PORTRAIT
+  const spare: number = Math.max(0, (area - content) / 2)
+  return {
+    paddingTop: (BODY_TOP_GAP + spare) + 'px'
+  } as UTSJSONObject
+})
+
+const onBack = (): void => {
+  emit('back')
+}
+
+const onEnterClass = (): void => {
+  emit('start')
+}
+
+onResize((options: OnResizeOptions): void => {
+  metrics.refresh(options.size.windowWidth, options.size.windowHeight)
+})
+
+onMounted((): void => {
+  setTimeout((): void => {
+    metrics.refresh(0, 0)
+  }, 60)
+})
+</script>
+
+<style lang="scss">
+@import './PrecheckScreen.scss';
+</style>

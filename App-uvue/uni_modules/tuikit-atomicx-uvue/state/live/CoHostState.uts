@@ -1,0 +1,304 @@
+/**
+ * @module CoHostState
+ * 连线主播管理（由 tuikit-atomicx-uvue/state/live/CoHostState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core CoHostStore，经 EngineBridge invoke / query / subscribe 交互。
+ */
+import { ref, type Ref } from 'vue'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { getActiveLiveID, registerActiveLiveListener } from './LiveListState'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import { AcceptHostConnectionOptions, CancelHostConnectionOptions, CoHostStatusType, ExitHostConnectionOptions, GetCoHostCandidatesOptions, MuteRemoteHostAudioOptions, RejectHostConnectionOptions, RequestHostConnectionOptions } from '../../types/live/coHost'
+import { SeatUserInfoParam } from '../../types/live/liveSeat'
+
+const API_REQUEST_HOST_CONNECTION = 'CoHostModule.requestHostConnection'
+const API_CANCEL_HOST_CONNECTION = 'CoHostModule.cancelHostConnection'
+const API_ACCEPT_HOST_CONNECTION = 'CoHostModule.acceptHostConnection'
+const API_REJECT_HOST_CONNECTION = 'CoHostModule.rejectHostConnection'
+const API_EXIT_HOST_CONNECTION = 'CoHostModule.exitHostConnection'
+const API_GET_COHOST_CANDIDATES = 'CoHostModule.getCoHostCandidates'
+const API_MUTE_REMOTE_HOST_AUDIO = 'CoHostModule.muteRemoteHostAudio'
+const API_QUERY_STATE = 'CoHostModule.queryState'
+const CH_CO_HOST_EVENT = 'CoHostModule.event'
+const CH_CO_HOST_STATE = 'CoHostModule.stateChanged'
+const REGISTER_KEY = 'CoHostState'
+
+const STATUS_CONNECTED = 0
+const STATUS_DISCONNECTED = 1
+
+const connected: Ref<SeatUserInfoParam[]> = ref<SeatUserInfoParam[]>([] as SeatUserInfoParam[])
+const invitees: Ref<SeatUserInfoParam[]> = ref<SeatUserInfoParam[]>([] as SeatUserInfoParam[])
+const applicant: Ref<SeatUserInfoParam | null> = ref<SeatUserInfoParam | null>(null)
+const candidates: Ref<SeatUserInfoParam[]> = ref<SeatUserInfoParam[]>([] as SeatUserInfoParam[])
+const candidatesCursor: Ref<string> = ref<string>('')
+const coHostStatus: Ref<number> = ref<number>(STATUS_DISCONNECTED)
+
+type ListenerCallback = (eventData: string) => void
+const listenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+
+function parseObject(json: string): UTSJSONObject | null {
+  if (json.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(json)
+  } catch (e) {
+    return null
+  }
+}
+
+function resolveLiveID(liveID: string): string {
+  return liveID.length > 0 ? liveID : getActiveLiveID()
+}
+
+function requestHostConnection(params: RequestHostConnectionOptions): void {
+  const requestParams = {
+    targetHostLiveID: params.targetHostLiveID,
+    layoutTemplate: params.layoutTemplate,
+    timeout: params.timeout,
+    extraInfo: params.extraInfo ?? '',
+  }
+  invokeAtomicApi(API_REQUEST_HOST_CONNECTION, JSON.stringify(requestParams), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function cancelHostConnection(params: CancelHostConnectionOptions): void {
+  invokeAtomicApi(API_CANCEL_HOST_CONNECTION, JSON.stringify({ toHostLiveID: params.toHostLiveID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function acceptHostConnection(params: AcceptHostConnectionOptions): void {
+  invokeAtomicApi(API_ACCEPT_HOST_CONNECTION, JSON.stringify({ fromHostLiveID: params.fromHostLiveID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function rejectHostConnection(params: RejectHostConnectionOptions): void {
+  invokeAtomicApi(API_REJECT_HOST_CONNECTION, JSON.stringify({ fromHostLiveID: params.fromHostLiveID }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function exitHostConnection(params: ExitHostConnectionOptions): void {
+  invokeAtomicApi(API_EXIT_HOST_CONNECTION, '{}', resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function getCoHostCandidates(params: GetCoHostCandidatesOptions): void {
+  invokeAtomicApi(API_GET_COHOST_CANDIDATES, JSON.stringify({ cursor: params.cursor ?? '' }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function muteRemoteHostAudio(params: MuteRemoteHostAudioOptions): void {
+  invokeAtomicApi(API_MUTE_REMOTE_HOST_AUDIO, JSON.stringify({ liveID: params.remoteLiveID, isMuted: params.isMuted }), resolveLiveID(params.liveID), (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function addCoHostListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  let subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) {
+    subscriptionsByEvent = new Map<string, string>()
+  }
+  if (subscriptionsByEvent!.has(eventName)) return
+
+  const targetLiveID = resolveLiveID(liveID)
+  const subscriptionID = subscribeAtomicEvent(CH_CO_HOST_EVENT, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    if (id != targetLiveID) return
+    if ((payload!.getString('type') ?? '') == eventName) {
+      listener(JSON.stringify(payload!))
+    }
+  })
+  subscriptionsByEvent!.set(eventName, subscriptionID)
+  listenerSubscriptionMap.set(listener, subscriptionsByEvent!)
+}
+
+function removeCoHostListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  const subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) return
+  const subscriptionID = subscriptionsByEvent!.get(eventName)
+  if (subscriptionID == null) return
+  unsubscribeAtomicEvent(subscriptionID!)
+  subscriptionsByEvent!.delete(eventName)
+  if (subscriptionsByEvent!.size == 0) {
+    listenerSubscriptionMap.delete(listener)
+  }
+}
+
+function resetCoHostState(): void {
+  coHostStatus.value = STATUS_DISCONNECTED
+  connected.value = [] as SeatUserInfoParam[]
+  invitees.value = [] as SeatUserInfoParam[]
+  applicant.value = null
+  candidatesCursor.value = ''
+  candidates.value = [] as SeatUserInfoParam[]
+}
+
+function applyCoHostState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  const modifyType = payload.getNumber('listModifyType')
+  if (property == 'reset') {
+    resetCoHostState()
+  } else if (property == 'coHostStatus') {
+    const s = payload.getNumber('coHostStatus') ?? STATUS_DISCONNECTED
+    coHostStatus.value = s == STATUS_CONNECTED ? STATUS_CONNECTED : STATUS_DISCONNECTED
+  } else if (property == 'connected') {
+    const incoming = payload.getArray<SeatUserInfoParam>('connected') ?? ([] as SeatUserInfoParam[])
+    connected.value = mergeListByModifyType<SeatUserInfoParam>(connected.value, incoming, modifyType, (item: SeatUserInfoParam): string => item.userID ?? '')
+  } else if (property == 'invitees') {
+    const incoming = payload.getArray<SeatUserInfoParam>('invitees') ?? ([] as SeatUserInfoParam[])
+    invitees.value = mergeListByModifyType<SeatUserInfoParam>(invitees.value, incoming, modifyType, (item: SeatUserInfoParam): string => item.liveID ?? '')
+  } else if (property == 'applicant') {
+    const inc = payload.getJSON('applicant')
+    const isEmpty = inc == null || JSON.stringify(inc!) == '{}'
+    if (isEmpty) {
+      applicant.value = null
+    } else {
+      try {
+        applicant.value = JSON.parse<SeatUserInfoParam>(JSON.stringify(inc!))
+      } catch (e) {
+        applicant.value = null
+      }
+    }
+  } else if (property == 'candidatesCursor') {
+    candidatesCursor.value = payload.getString('candidatesCursor') ?? ''
+  } else if (property == 'candidates') {
+    const incoming = payload.getArray<SeatUserInfoParam>('candidates') ?? ([] as SeatUserInfoParam[])
+    candidates.value = mergeListByModifyType<SeatUserInfoParam>(candidates.value, incoming, modifyType, (item: SeatUserInfoParam): string => item.userID ?? '')
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  const stateText = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+  if (stateText.length == 0) return
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    stateList = JSON.parseArray<UTSJSONObject>(stateText)
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applyCoHostState(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_CO_HOST_STATE, (id: string, jsonData: string) => {
+    const payload = parseObject(jsonData)
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applyCoHostState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetCoHostState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type CoHostStateExports = {
+  coHostStatus: Ref<number>
+  connected: Ref<SeatUserInfoParam[]>
+  invitees: Ref<SeatUserInfoParam[]>
+  applicant: Ref<SeatUserInfoParam | null>
+  candidates: Ref<SeatUserInfoParam[]>
+  candidatesCursor: Ref<string>
+  requestHostConnection: (params: RequestHostConnectionOptions) => void
+  cancelHostConnection: (params: CancelHostConnectionOptions) => void
+  acceptHostConnection: (params: AcceptHostConnectionOptions) => void
+  rejectHostConnection: (params: RejectHostConnectionOptions) => void
+  exitHostConnection: (params: ExitHostConnectionOptions) => void
+  getCoHostCandidates: (params: GetCoHostCandidatesOptions) => void
+  muteRemoteHostAudio: (params: MuteRemoteHostAudioOptions) => void
+  addCoHostListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeCoHostListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+}
+
+export function useCoHostState(liveID: string): CoHostStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return {
+    coHostStatus: coHostStatus,
+    connected: connected,
+    invitees: invitees,
+    applicant: applicant,
+    candidates: candidates,
+    candidatesCursor: candidatesCursor,
+    requestHostConnection: (params: RequestHostConnectionOptions): void => { requestHostConnection(params); },
+    cancelHostConnection: (params: CancelHostConnectionOptions): void => { cancelHostConnection(params); },
+    acceptHostConnection: (params: AcceptHostConnectionOptions): void => { acceptHostConnection(params); },
+    rejectHostConnection: (params: RejectHostConnectionOptions): void => { rejectHostConnection(params); },
+    exitHostConnection: (params: ExitHostConnectionOptions): void => { exitHostConnection(params); },
+    getCoHostCandidates: (params: GetCoHostCandidatesOptions): void => { getCoHostCandidates(params); },
+    muteRemoteHostAudio: (params: MuteRemoteHostAudioOptions): void => { muteRemoteHostAudio(params); },
+    addCoHostListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addCoHostListener(liveID, eventName, listener); },
+    removeCoHostListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeCoHostListener(liveID, eventName, listener); },
+  } as CoHostStateExports
+}
+
+export default useCoHostState

@@ -1,0 +1,120 @@
+/**
+ * 组件库共享 i18n 机制（由 tuikit-atomicx-uvue/i18n/index.ts 迁移为 UTS，供 uni-app x / uvue 使用）。
+ *
+ * 用法（与 nvue 版一致）：
+ *   1. 组件目录建 locales/{zh-CN.uts,en.uts,index.uts}，各语言词条导出为 Map<string,string>；
+ *   2. 组件 uvue 的 <script setup lang="uts"> 顶部 import 词条并调用
+ *      registerLocale(zhCN, en) 注册（setup 执行即注册，合并幂等）；
+ *   3. 模板/脚本内用 t('key') 或 t('key', params) 查询。
+ *
+ * 迁移要点（严格 UTS）：
+ * - Record<string,...> → Map；
+ * - 正则替换 → 字符串 split/join 替换；
+ * - params 由调用方传入对象字面量，uni-app x 自动推断为 UTSJSONObject。
+ */
+
+// 聚合词条表：lang -> (key -> text)
+const languageData: Map<string, Map<string, string>> = new Map<string, Map<string, string>>()
+
+/**
+ * 取系统语言。
+ * 不用 uni.getSystemInfoSync().language 的原因见 nvue 版注释（应用语言 ≠ 系统语言），
+ * 但 uni-app x 下 plus 不可用，这里统一取 systemInfo.language 并兜底 zh-CN。
+ */
+export function getSystemLanguage(): string {
+  try {
+    const lang = uni.getSystemInfoSync().language
+    return (typeof lang == 'string' && (lang as string).length > 0) ? (lang as string) : 'zh-CN'
+  } catch (e) {
+    return 'zh-CN'
+  }
+}
+
+// 系统语言 → SDK 语言（zh-Hans/zh-Hant/en）
+const SDK_LANGUAGE_MAP: Map<string, string> = new Map<string, string>()
+SDK_LANGUAGE_MAP.set('zh-CN', 'zh-Hans')
+SDK_LANGUAGE_MAP.set('zh-TW', 'zh-Hant')
+SDK_LANGUAGE_MAP.set('zh-Hans-US', 'zh-Hans')
+SDK_LANGUAGE_MAP.set('en', 'en')
+
+export function resolveSdkLanguage(language: string): string {
+  const direct = SDK_LANGUAGE_MAP.get(language)
+  if (direct != null) return direct!
+  const prefix = (language.length > 0 ? language : '').split('-')[0]
+  const byPrefix = SDK_LANGUAGE_MAP.get(prefix)
+  if (byPrefix != null) return byPrefix!
+  return SDK_LANGUAGE_MAP.get('zh-CN')!
+}
+
+/** 注册组件词条，合并进聚合表（同 key 覆盖） */
+export function registerComponentLocale(messages: Map<string, Map<string, string>>): void {
+  messages.forEach((table: Map<string, string>, lang: string) => {
+    let target = languageData.get(lang)
+    if (target == null) {
+      target = new Map<string, string>()
+      languageData.set(lang, target!)
+    }
+    table.forEach((value: string, key: string) => {
+      target!.set(key, value)
+    })
+  })
+}
+
+/** 注册组件词条：中文词条同时挂在 zh-CN / zh-Hans / zh，英文词条挂在 en */
+export function registerLocale(zhCN: Map<string, string>, en: Map<string, string>): void {
+  const messages: Map<string, Map<string, string>> = new Map<string, Map<string, string>>()
+  messages.set('zh-CN', zhCN)
+  messages.set('zh-Hans', zhCN)
+  messages.set('zh', zhCN)
+  messages.set('en', en)
+  registerComponentLocale(messages)
+}
+
+function template(key: string): string {
+  const lang = getSystemLanguage()
+
+  const direct = languageData.get(lang)?.get(key)
+  if (direct != null) return direct!
+
+  const parts = lang.split('-')
+  for (let i = parts.length - 1; i >= 1; i--) {
+    const prefix = parts.slice(0, i).join('-')
+    const v = languageData.get(prefix)?.get(key)
+    if (v != null) return v!
+  }
+
+  const zh = languageData.get('zh-CN')?.get(key)
+  return zh != null ? zh! : key
+}
+
+function anyToString(v: any | null): string {
+  if (v == null) return ''
+  if (typeof v == 'string') return v as string
+  if (typeof v == 'number') return (v as number).toString()
+  if (typeof v == 'boolean') return (v as boolean) ? 'true' : 'false'
+  return ''
+}
+
+/**
+ * 查询词条并做 {name} 占位替换。
+ * @param params 对象字面量（如 { count: 3 }），uni-app x 自动推断为 UTSJSONObject
+ */
+export function t(key: string, params: UTSJSONObject | null = null): string {
+  let result = template(key)
+  if (params == null) return result
+  try {
+    const reparsed = JSON.parse<Map<string, any | null>>(JSON.stringify(params!) ?? '{}')
+    if (reparsed != null) {
+      reparsed!.forEach((value: any | null, name: string) => {
+        result = result.split('{' + name + '}').join(anyToString(value))
+      })
+    }
+  } catch (e) {
+  }
+  return result
+}
+
+// 模板里只能调用 const 箭头函数（编译为 Function1、有 invoke），不能直调 export function t
+// 组件模板使用 {{ tt('key') }} / {{ ttp('key', {...}) }}
+export const tt = (k: string): string => t(k)
+export const ttp = (k: string, p: UTSJSONObject): string => t(k, p)

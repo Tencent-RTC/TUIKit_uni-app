@@ -1,0 +1,79 @@
+<template>
+  <view class="sel">
+    <view ref="fieldRef" class="sel-field" :class="['sel-field-' + theme, compact ? 'sel-field-compact' : '', opened ? 'sel-field-open' : '']" @click="toggleMenu">
+      <text class="sel-text" :class="'sel-text-' + theme">{{ currentLabel }}</text>
+      <image class="sel-caret" :class="opened ? 'sel-caret-open' : ''" :src="caretIcon" mode="aspectFit"></image>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref } from 'vue'
+import { getThemedIcon } from '../../../utils/iconSrc.uts'
+import { useEduSettings } from '../../../state/eduSettings.uts'
+import { MENU_OFFSET, getMenuHeight, getMenuWidth, usePrecheckMenu } from '../../../state/precheckMenu.uts'
+import { useWindowMetrics } from '../../../state/windowMetrics.uts'
+
+type Props = {
+  options: string[]
+  index: number
+  compact?: boolean
+}
+
+type Emits = {
+  select: number
+}
+
+const theme = useEduSettings().theme
+const props = withDefaults(defineProps<Props>(), {
+  compact: false
+})
+const emit = defineEmits<Emits>()
+
+const menu = usePrecheckMenu()
+const metrics = useWindowMetrics()
+const selfId: number = menu.nextId()
+const fieldRef = ref<UniElement | null>(null)
+
+const opened = computed((): boolean => menu.activeId.value == selfId)
+
+const currentLabel = computed((): string => {
+  if (props.index >= 0 && props.index < props.options.length) {
+    return props.options[props.index]
+  }
+  return ''
+})
+
+const caretIcon = computed((): string => getThemedIcon(theme.value, 'chevron-right-mobile'))
+
+const onPickOption = (position: number): void => {
+  if (position != props.index) {
+    emit('select', position)
+  }
+}
+
+const toggleMenu = (): void => {
+  if (opened.value) {
+    menu.close()
+    return
+  }
+  const field: UniElement | null = fieldRef.value
+  if (field == null || props.options.length == 0) {
+    return
+  }
+  const rect = field!.getBoundingClientRect()
+  const box = metrics.box.value
+  const menuHeight: number = getMenuHeight(props.options.length)
+  const below: number = rect.top + rect.height + MENU_OFFSET
+  const fitsBelow: boolean = below + menuHeight <= box.height
+  const top: number = fitsBelow ? below : Math.max(box.safeTop, rect.top - MENU_OFFSET - menuHeight)
+  const menuWidth: number = getMenuWidth(rect.width)
+  const maxLeft: number = box.width - box.safeRight - menuWidth
+  const left: number = Math.max(box.safeLeft, Math.min(rect.left, maxLeft))
+  menu.show(selfId, props.options, props.index, left, top, menuWidth, onPickOption)
+}
+</script>
+
+<style lang="scss">
+@import './EduPrecheckSelect.scss';
+</style>

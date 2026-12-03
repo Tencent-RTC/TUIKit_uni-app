@@ -1,0 +1,120 @@
+import { ref, type Ref } from 'vue'
+import { getActiveLiveID, registerActiveLiveListener } from './LiveListState'
+import { queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { LiveSummaryDataParam } from '../../types/live/liveSummary'
+
+const API_QUERY_STATE = 'LiveSummaryModule.queryState'
+const CH_LIVE_SUMMARY_STATE = 'LiveSummaryModule.stateChanged'
+const REGISTER_KEY = 'LiveSummaryState'
+
+/** 直播间统计信息 */
+const summaryData: Ref<LiveSummaryDataParam | null> = ref<LiveSummaryDataParam | null>(null)
+
+function resetSummaryState(): void {
+  summaryData.value = null
+}
+
+function parseSummary(o: UTSJSONObject): LiveSummaryDataParam {
+  try {
+    const parsed = JSON.parse<LiveSummaryDataParam>(JSON.stringify(o) ?? '{}')
+    if (parsed != null) return parsed!
+  } catch (e) {}
+  return {
+    totalDuration: 0,
+    totalViewers: 0,
+    totalGiftsSent: 0,
+    totalGiftUniqueSenders: 0,
+    totalGiftCoins: 0,
+    totalLikesReceived: 0,
+    totalMessageSent: 0,
+  } as LiveSummaryDataParam
+}
+
+function applySummaryState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'reset') {
+    resetSummaryState()
+  } else if (property == 'summaryData') {
+    const sd = payload.getJSON('summaryData')
+    summaryData.value = sd != null ? parseSummary(sd!) : null
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  const stateText = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+  if (stateText.length == 0) return
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    stateList = JSON.parseArray<UTSJSONObject>(stateText)
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applySummaryState(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_LIVE_SUMMARY_STATE, (id: string, jsonData: string) => {
+    let payload: UTSJSONObject | null = null
+    try {
+      payload = JSON.parse<UTSJSONObject>(jsonData)
+    } catch (e) {
+      payload = null
+    }
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applySummaryState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetSummaryState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type LiveSummaryStateExports = {
+  summaryData: Ref<LiveSummaryDataParam | null>
+}
+
+export function useLiveSummaryState(liveID: string): LiveSummaryStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return { summaryData: summaryData } as LiveSummaryStateExports
+}
+
+export default useLiveSummaryState

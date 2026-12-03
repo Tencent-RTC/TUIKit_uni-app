@@ -1,0 +1,122 @@
+<template>
+  <view class="lobby-root">
+    <EduPreclassView @join="onJoin" />
+
+    <EduConfirmDialog :open="noticeOpen" :title="noticeTitle" :body="noticeBody" :confirmText="noticeConfirm" :closeOnMask="true" @confirm="onNoticeConfirm" @cancel="onNoticeConfirm" />
+  </view>
+</template>
+
+<script setup lang="uts">
+  import { computed, ref, watch } from 'vue'
+  import { t, translateWithParam } from '@/uni_modules/education-uvue/i18n/index.uts'
+  import '@/uni_modules/education-uvue/locales/index.uts'
+  import EduPreclassView from '@/uni_modules/education-uvue/components/entry/EduPreclassView/EduPreclassView.uvue'
+  import EduConfirmDialog from '@/uni_modules/education-uvue/components/shared/EduConfirmDialog/EduConfirmDialog.uvue'
+  import { isLandscapeSize, syncStatusBarByOrientation } from '@/uni_modules/education-uvue/utils/statusBar.uts'
+  import { getExitNoticeKey, getExitNoticeTitleKey } from '@/uni_modules/education-uvue/state/eduSession.uts'
+  import { useEduSettings, type ClassroomEntryOptions } from '@/uni_modules/education-uvue/state/eduSettings.uts'
+  import { usePreclassState } from '@/uni_modules/education-uvue/state/preclassState.uts'
+  import { setCourseLink } from '@/uni_modules/education-uvue/utils/courseLink.uts'
+  import { type CourseGroup, type ClassCourse } from '@/uni_modules/education-uvue/state/types.uts'
+
+  setCourseLink('https://web.sdk.qcloud.com/edu/class/{roomId}')
+
+  const settings = useEduSettings()
+  const preclass = usePreclassState()
+
+  const noticeOpen = ref<boolean>(false)
+  const noticeReason = ref<string>('')
+
+  const noticeTitle = computed((): string => t(getExitNoticeTitleKey(noticeReason.value)))
+  const noticeConfirm = computed((): string => t('education.exit.confirm'))
+  const noticeBody = computed((): string => translateWithParam(getExitNoticeKey(noticeReason.value), 'actor', t('education.teacher')))
+
+  const applyStatusBar = (): void => {
+    const dark: boolean = settings.isDarkTheme.value
+    uni.setNavigationBarColor({
+      frontColor: dark ? '#ffffff' : '#000000',
+      backgroundColor: dark ? '#0a0a0a' : '#f5f4f5'
+    })
+  }
+
+  watch((): string => settings.theme.value, (): void => {
+    applyStatusBar()
+  })
+
+  const showPendingNotice = (): void => {
+    const reason: string = settings.takeExitNotice()
+    if (reason.length > 0) {
+      noticeReason.value = reason
+      noticeOpen.value = true
+    }
+  }
+
+  const applyStatusBarByOrientation = (landscape: boolean): void => {
+    syncStatusBarByOrientation(landscape)
+  }
+
+  const applyStatusBarByWindow = (): void => {
+    const info = uni.getWindowInfo()
+    applyStatusBarByOrientation(isLandscapeSize(info.windowWidth, info.windowHeight))
+  }
+
+  onReady((): void => {
+    applyStatusBar()
+    applyStatusBarByWindow()
+  })
+
+  onResize((options: OnResizeOptions): void => {
+    applyStatusBarByOrientation(isLandscapeSize(options.size.windowWidth, options.size.windowHeight))
+  })
+
+  onShow((): void => {
+    applyStatusBar()
+    applyStatusBarByWindow()
+    showPendingNotice()
+    preclass.reload()
+    preclass.enterPreclass()
+  })
+
+
+
+  onHide((): void => {
+    preclass.leavePreclass()
+  })
+
+  onUnload((): void => {
+    preclass.leavePreclass()
+  })
+
+  const findCourse = (roomId: string): ClassCourse | null => {
+    const groups: CourseGroup[] = preclass.groups.value
+    for (let i = 0; i < groups.length; i++) {
+      for (let j = 0; j < groups[i].courses.length; j++) {
+        if (groups[i].courses[j].roomId == roomId) {
+          return groups[i].courses[j]
+        }
+      }
+    }
+    return null
+  }
+
+  const onJoin = (roomId: string): void => {
+    const course: ClassCourse | null = findCourse(roomId)
+    settings.setClassroomEntry({
+      roomID: roomId,
+      title: course != null ? course!.title : roomId,
+      durationMinutes: course != null ? Math.round((course!.end - course!.start) / 60) : 0,
+      startAt: course != null ? course!.start : 0,
+      openCamera: true,
+      openMic: true
+    } as ClassroomEntryOptions)
+    uni.navigateTo({ url: '/uni_modules/education-uvue/pages/education/index' })
+  }
+
+  const onNoticeConfirm = (): void => {
+    noticeOpen.value = false
+  }
+</script>
+
+<style lang="scss">
+  @import './lobby.scss';
+</style>

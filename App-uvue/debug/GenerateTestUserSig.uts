@@ -1,0 +1,556 @@
+/**
+ * 本地测试用 UserSig 生成器（UTS 版，与 GenerateTestUserSig.js 对外接口一致）。
+ *
+ * 仅用于开发调试：secretKey 不应出现在正式包里，正式环境必须由服务端签发 UserSig。
+ *
+ * 算法：userSig = escape(base64(zlib(utf8(json))))，
+ *   json.TLS.sig = base64(HMAC-SHA256(secretKey, 待签名串))。
+ *
+ * 跨端一致性设计（重要）：
+ *   UTS 的 number 在 Kotlin 端是 Number 泛型、Swift 端是 NSNumber，Int 与 Double 混算时
+ *   可能发生 32 位溢出回绕，且 `>>>` 对大于 2^31 的值语义不确定。因此 SHA-256 的 32 位字
+ *   统一拆成两个 16 位半字（hi / lo）存储：
+ *     - 任何中间值都不超过 2^31，Int / Double 两种语义下结果相同；
+ *     - 移位、取模全部用「除以 2 的幂 + Math.floor」「取模、乘以 2 的幂」的纯算术完成；
+ *     - 位运算只对 16 位值使用 `&` 和 `^`，不使用 `~`、`<<`、`>>>`。
+ *   除法一律配合 Math.floor，保证 Int 整除与浮点除法结果一致（操作数均为非负）。
+ */
+
+/** genTestUserSig 的入参 */
+export type GenTestUserSigOptions = {
+  userID: string
+  SDKAppID: number
+  secretKey: string
+}
+
+/** genTestUserSig 的返回值；校验失败或出错时 userSig 为空串 */
+export type GenTestUserSigResult = {
+  userID: string
+  SDKAppID: number
+  userSig: string
+}
+
+/** 32 位无符号整数，拆成两个 16 位半字，取值范围均为 [0, 65535] */
+type Word32 = {
+  hi: number
+  lo: number
+}
+
+/** UserSig 有效期（秒），与原库保持一致：7 天 */
+const USER_SIG_EXPIRE_SECONDS: number = 604800
+
+const HALF_WORD_MODULUS: number = 65536
+const HALF_WORD_MAX: number = 65535
+const SHA256_BLOCK_SIZE_BYTES: number = 64
+const SHA256_LENGTH_FIELD_OFFSET: number = 56
+const ZLIB_STORED_BLOCK_MAX_BYTES: number = 65535
+const ADLER32_MODULUS: number = 65521
+const UTF8_REPLACEMENT_CHAR_CODE: number = 0xfffd
+
+const BASE64_ALPHABET: string = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+const HEX_DIGITS: string = '0123456789abcdef'
+
+/** 2 的 0~16 次幂，用于算术移位 */
+const POWERS_OF_TWO: number[] = [
+  1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+]
+
+/** SHA-256 轮常量 K 的高 16 位 */
+const SHA256_K_HI: number[] = [
+  0x428a, 0x7137, 0xb5c0, 0xe9b5, 0x3956, 0x59f1, 0x923f, 0xab1c,
+  0xd807, 0x1283, 0x2431, 0x550c, 0x72be, 0x80de, 0x9bdc, 0xc19b,
+  0xe49b, 0xefbe, 0x0fc1, 0x240c, 0x2de9, 0x4a74, 0x5cb0, 0x76f9,
+  0x983e, 0xa831, 0xb003, 0xbf59, 0xc6e0, 0xd5a7, 0x06ca, 0x1429,
+  0x27b7, 0x2e1b, 0x4d2c, 0x5338, 0x650a, 0x766a, 0x81c2, 0x9272,
+  0xa2bf, 0xa81a, 0xc24b, 0xc76c, 0xd192, 0xd699, 0xf40e, 0x106a,
+  0x19a4, 0x1e37, 0x2748, 0x34b0, 0x391c, 0x4ed8, 0x5b9c, 0x682e,
+  0x748f, 0x78a5, 0x84c8, 0x8cc7, 0x90be, 0xa450, 0xbef9, 0xc671,
+]
+
+/** SHA-256 轮常量 K 的低 16 位 */
+const SHA256_K_LO: number[] = [
+  0x2f98, 0x4491, 0xfbcf, 0xdba5, 0xc25b, 0x11f1, 0x82a4, 0x5ed5,
+  0xaa98, 0x5b01, 0x85be, 0x7dc3, 0x5d74, 0xb1fe, 0x06a7, 0xf174,
+  0x69c1, 0x4786, 0x9dc6, 0xa1cc, 0x2c6f, 0x84aa, 0xa9dc, 0x88da,
+  0x5152, 0xc66d, 0x27c8, 0x7fc7, 0x0bf3, 0x9147, 0x6351, 0x2967,
+  0x0a85, 0x2138, 0x6dfc, 0x0d13, 0x7354, 0x0abb, 0xc92e, 0x2c85,
+  0xe8a1, 0x664b, 0x8b70, 0x51a3, 0xe819, 0x0624, 0x3585, 0xa070,
+  0xc116, 0x6c08, 0x774c, 0xbcb5, 0x0cb3, 0xaa4a, 0xca4f, 0x6ff3,
+  0x82ee, 0x636f, 0x7814, 0x0208, 0xfffa, 0x6ceb, 0xa3f7, 0x78f2,
+]
+
+/** SHA-256 初始哈希值的高 16 位 */
+const SHA256_INITIAL_HI: number[] = [
+  0x6a09, 0xbb67, 0x3c6e, 0xa54f, 0x510e, 0x9b05, 0x1f83, 0x5be0,
+]
+
+/** SHA-256 初始哈希值的低 16 位 */
+const SHA256_INITIAL_LO: number[] = [
+  0xe667, 0xae85, 0xf372, 0xf53a, 0x527f, 0x688c, 0xd9ab, 0xcd19,
+]
+
+// ---------------------------------------------------------------------------
+// 文本与数字格式化
+// ---------------------------------------------------------------------------
+
+/**
+ * 把非负整数格式化为十进制字符串。
+ * 不直接用模板字符串插值 number：Kotlin 端 Double 会输出 `1.4E9` 这类科学计数法，
+ * 而签名 JSON 与待签名串必须是纯十进制整数。
+ */
+function formatIntegerToDecimal(value: number): string {
+  let remaining: number = Math.floor(value)
+  if (remaining <= 0) {
+    return '0'
+  }
+  const digits: string[] = []
+  while (remaining > 0) {
+    const digit: number = remaining % 10
+    digits.push(HEX_DIGITS.charAt(digit))
+    remaining = Math.floor(remaining / 10)
+  }
+  digits.reverse()
+  return digits.join('')
+}
+
+/** 转义 JSON 字符串内容（不含两侧引号），行为对齐 JSON.stringify：处理 " \ 与控制字符 */
+function escapeJsonString(text: string): string {
+  const parts: string[] = []
+  for (let i: number = 0; i < text.length; i++) {
+    const code: number = text.charCodeAt(i) as number
+    if (code === 0x22) {
+      parts.push('\\"')
+    } else if (code === 0x5c) {
+      parts.push('\\\\')
+    } else if (code === 0x08) {
+      parts.push('\\b')
+    } else if (code === 0x0c) {
+      parts.push('\\f')
+    } else if (code === 0x0a) {
+      parts.push('\\n')
+    } else if (code === 0x0d) {
+      parts.push('\\r')
+    } else if (code === 0x09) {
+      parts.push('\\t')
+    } else if (code < 0x20) {
+      const highDigit: string = HEX_DIGITS.charAt(Math.floor(code / 16))
+      const lowDigit: string = HEX_DIGITS.charAt(code % 16)
+      parts.push('\\' + 'u00' + highDigit + lowDigit)
+    } else {
+      parts.push(text.charAt(i))
+    }
+  }
+  return parts.join('')
+}
+
+/** 把字符串编码为 UTF-8 字节；支持 BMP 与代理对，孤立代理项按 TextEncoder 行为替换为 U+FFFD */
+function encodeStringToUtf8Bytes(text: string): number[] {
+  const bytes: number[] = []
+  let i: number = 0
+  while (i < text.length) {
+    let codePoint: number = text.charCodeAt(i) as number
+    i += 1
+    if (codePoint >= 0xd800 && codePoint <= 0xdbff) {
+      const nextUnit: number = i < text.length ? (text.charCodeAt(i) as number) : 0
+      if (nextUnit >= 0xdc00 && nextUnit <= 0xdfff) {
+        codePoint = 0x10000 + (codePoint - 0xd800) * 1024 + (nextUnit - 0xdc00)
+        i += 1
+      } else {
+        codePoint = UTF8_REPLACEMENT_CHAR_CODE
+      }
+    } else if (codePoint >= 0xdc00 && codePoint <= 0xdfff) {
+      codePoint = UTF8_REPLACEMENT_CHAR_CODE
+    }
+
+    if (codePoint < 0x80) {
+      bytes.push(codePoint)
+    } else if (codePoint < 0x800) {
+      bytes.push(0xc0 + Math.floor(codePoint / 64))
+      bytes.push(0x80 + (codePoint % 64))
+    } else if (codePoint < 0x10000) {
+      bytes.push(0xe0 + Math.floor(codePoint / 4096))
+      bytes.push(0x80 + (Math.floor(codePoint / 64) % 64))
+      bytes.push(0x80 + (codePoint % 64))
+    } else {
+      bytes.push(0xf0 + Math.floor(codePoint / 262144))
+      bytes.push(0x80 + (Math.floor(codePoint / 4096) % 64))
+      bytes.push(0x80 + (Math.floor(codePoint / 64) % 64))
+      bytes.push(0x80 + (codePoint % 64))
+    }
+  }
+  return bytes
+}
+
+// ---------------------------------------------------------------------------
+// 32 位字运算（hi/lo 两个 16 位半字）
+// ---------------------------------------------------------------------------
+
+function createWord(hi: number, lo: number): Word32 {
+  const word: Word32 = { hi: hi, lo: lo }
+  return word
+}
+
+/** 模 2^32 加法 */
+function addWords(left: Word32, right: Word32): Word32 {
+  let lo: number = left.lo + right.lo
+  let carry: number = 0
+  if (lo >= HALF_WORD_MODULUS) {
+    lo -= HALF_WORD_MODULUS
+    carry = 1
+  }
+  const hi: number = (left.hi + right.hi + carry) % HALF_WORD_MODULUS
+  return createWord(hi, lo)
+}
+
+function xorWords(left: Word32, right: Word32): Word32 {
+  return createWord(left.hi ^ right.hi, left.lo ^ right.lo)
+}
+
+/** 循环右移，bitCount 取值 1~31 */
+function rotateWordRight(word: Word32, bitCount: number): Word32 {
+  let hi: number = word.hi
+  let lo: number = word.lo
+  let shift: number = bitCount
+  if (shift >= 16) {
+    const swapped: number = hi
+    hi = lo
+    lo = swapped
+    shift -= 16
+  }
+  if (shift === 0) {
+    return createWord(hi, lo)
+  }
+  const divisor: number = POWERS_OF_TWO[shift] as number
+  const multiplier: number = POWERS_OF_TWO[16 - shift] as number
+  const nextLo: number = Math.floor(lo / divisor) + (hi % divisor) * multiplier
+  const nextHi: number = Math.floor(hi / divisor) + (lo % divisor) * multiplier
+  return createWord(nextHi, nextLo)
+}
+
+/** 逻辑右移，bitCount 取值 1~15（SHA-256 只需要 3 与 10） */
+function shiftWordRight(word: Word32, bitCount: number): Word32 {
+  const divisor: number = POWERS_OF_TWO[bitCount] as number
+  const multiplier: number = POWERS_OF_TWO[16 - bitCount] as number
+  const nextLo: number = Math.floor(word.lo / divisor) + (word.hi % divisor) * multiplier
+  const nextHi: number = Math.floor(word.hi / divisor)
+  return createWord(nextHi, nextLo)
+}
+
+// ---------------------------------------------------------------------------
+// SHA-256 / HMAC-SHA256
+// ---------------------------------------------------------------------------
+
+function computeSigmaUpper0(word: Word32): Word32 {
+  return xorWords(
+    xorWords(rotateWordRight(word, 2), rotateWordRight(word, 13)),
+    rotateWordRight(word, 22),
+  )
+}
+
+function computeSigmaUpper1(word: Word32): Word32 {
+  return xorWords(
+    xorWords(rotateWordRight(word, 6), rotateWordRight(word, 11)),
+    rotateWordRight(word, 25),
+  )
+}
+
+function computeSigmaLower0(word: Word32): Word32 {
+  return xorWords(
+    xorWords(rotateWordRight(word, 7), rotateWordRight(word, 18)),
+    shiftWordRight(word, 3),
+  )
+}
+
+function computeSigmaLower1(word: Word32): Word32 {
+  return xorWords(
+    xorWords(rotateWordRight(word, 17), rotateWordRight(word, 19)),
+    shiftWordRight(word, 10),
+  )
+}
+
+/** Ch(e, f, g) = (e & f) ^ (~e & g)；~x 对 16 位半字等价于 65535 - x */
+function computeChoose(e: Word32, f: Word32, g: Word32): Word32 {
+  const hi: number = (e.hi & f.hi) ^ ((HALF_WORD_MAX - e.hi) & g.hi)
+  const lo: number = (e.lo & f.lo) ^ ((HALF_WORD_MAX - e.lo) & g.lo)
+  return createWord(hi, lo)
+}
+
+/** Maj(a, b, c) = (a & b) ^ (a & c) ^ (b & c) */
+function computeMajority(a: Word32, b: Word32, c: Word32): Word32 {
+  const hi: number = (a.hi & b.hi) ^ (a.hi & c.hi) ^ (b.hi & c.hi)
+  const lo: number = (a.lo & b.lo) ^ (a.lo & c.lo) ^ (b.lo & c.lo)
+  return createWord(hi, lo)
+}
+
+/** 把填充后消息中从 offset 开始的 64 字节块展开为 64 个消息调度字 */
+function expandMessageSchedule(paddedBytes: number[], offset: number): Word32[] {
+  const schedule: Word32[] = []
+  for (let t: number = 0; t < 16; t++) {
+    const base: number = offset + t * 4
+    const hi: number = (paddedBytes[base] as number) * 256 + (paddedBytes[base + 1] as number)
+    const lo: number = (paddedBytes[base + 2] as number) * 256 + (paddedBytes[base + 3] as number)
+    schedule.push(createWord(hi, lo))
+  }
+  for (let t: number = 16; t < 64; t++) {
+    const sigma0: Word32 = computeSigmaLower0(schedule[t - 15] as Word32)
+    const sigma1: Word32 = computeSigmaLower1(schedule[t - 2] as Word32)
+    const partial: Word32 = addWords(schedule[t - 16] as Word32, sigma0)
+    schedule.push(addWords(addWords(partial, schedule[t - 7] as Word32), sigma1))
+  }
+  return schedule
+}
+
+/** 对一个 64 字节块做压缩，返回新的 8 个哈希状态字（不修改入参） */
+function compressSha256Block(state: Word32[], paddedBytes: number[], offset: number): Word32[] {
+  const schedule: Word32[] = expandMessageSchedule(paddedBytes, offset)
+  let a: Word32 = state[0] as Word32
+  let b: Word32 = state[1] as Word32
+  let c: Word32 = state[2] as Word32
+  let d: Word32 = state[3] as Word32
+  let e: Word32 = state[4] as Word32
+  let f: Word32 = state[5] as Word32
+  let g: Word32 = state[6] as Word32
+  let h: Word32 = state[7] as Word32
+
+  for (let t: number = 0; t < 64; t++) {
+    const roundConstant: Word32 = createWord(SHA256_K_HI[t] as number, SHA256_K_LO[t] as number)
+    let temp1: Word32 = addWords(h, computeSigmaUpper1(e))
+    temp1 = addWords(temp1, computeChoose(e, f, g))
+    temp1 = addWords(temp1, roundConstant)
+    temp1 = addWords(temp1, schedule[t] as Word32)
+    const temp2: Word32 = addWords(computeSigmaUpper0(a), computeMajority(a, b, c))
+    h = g
+    g = f
+    f = e
+    e = addWords(d, temp1)
+    d = c
+    c = b
+    b = a
+    a = addWords(temp1, temp2)
+  }
+
+  const working: Word32[] = [a, b, c, d, e, f, g, h]
+  const nextState: Word32[] = []
+  for (let i: number = 0; i < 8; i++) {
+    nextState.push(addWords(state[i] as Word32, working[i] as Word32))
+  }
+  return nextState
+}
+
+/** 按 SHA-256 规则填充消息：0x80、补零至 56 mod 64、8 字节大端位长度 */
+function padSha256Message(message: number[]): number[] {
+  const padded: number[] = []
+  for (let i: number = 0; i < message.length; i++) {
+    padded.push(message[i] as number)
+  }
+  padded.push(0x80)
+  while (padded.length % SHA256_BLOCK_SIZE_BYTES !== SHA256_LENGTH_FIELD_OFFSET) {
+    padded.push(0)
+  }
+  const lengthBytes: number[] = []
+  let bitLength: number = message.length * 8
+  for (let i: number = 0; i < 8; i++) {
+    lengthBytes.push(bitLength % 256)
+    bitLength = Math.floor(bitLength / 256)
+  }
+  lengthBytes.reverse()
+  for (let i: number = 0; i < lengthBytes.length; i++) {
+    padded.push(lengthBytes[i] as number)
+  }
+  return padded
+}
+
+/** 计算 SHA-256，返回 32 字节摘要 */
+function computeSha256Bytes(message: number[]): number[] {
+  const padded: number[] = padSha256Message(message)
+  let state: Word32[] = []
+  for (let i: number = 0; i < 8; i++) {
+    state.push(createWord(SHA256_INITIAL_HI[i] as number, SHA256_INITIAL_LO[i] as number))
+  }
+  for (let offset: number = 0; offset < padded.length; offset += SHA256_BLOCK_SIZE_BYTES) {
+    state = compressSha256Block(state, padded, offset)
+  }
+  const digest: number[] = []
+  for (let i: number = 0; i < 8; i++) {
+    const word: Word32 = state[i] as Word32
+    digest.push(Math.floor(word.hi / 256))
+    digest.push(word.hi % 256)
+    digest.push(Math.floor(word.lo / 256))
+    digest.push(word.lo % 256)
+  }
+  return digest
+}
+
+/** 计算 HMAC-SHA256，返回 32 字节摘要 */
+function computeHmacSha256Bytes(keyBytes: number[], messageBytes: number[]): number[] {
+  let normalizedKey: number[] = keyBytes
+  if (normalizedKey.length > SHA256_BLOCK_SIZE_BYTES) {
+    normalizedKey = computeSha256Bytes(normalizedKey)
+  }
+  const innerPad: number[] = []
+  const outerPad: number[] = []
+  for (let i: number = 0; i < SHA256_BLOCK_SIZE_BYTES; i++) {
+    const keyByte: number = i < normalizedKey.length ? (normalizedKey[i] as number) : 0
+    innerPad.push(keyByte ^ 0x36)
+    outerPad.push(keyByte ^ 0x5c)
+  }
+  for (let i: number = 0; i < messageBytes.length; i++) {
+    innerPad.push(messageBytes[i] as number)
+  }
+  const innerDigest: number[] = computeSha256Bytes(innerPad)
+  for (let i: number = 0; i < innerDigest.length; i++) {
+    outerPad.push(innerDigest[i] as number)
+  }
+  return computeSha256Bytes(outerPad)
+}
+
+// ---------------------------------------------------------------------------
+// Base64 与 zlib
+// ---------------------------------------------------------------------------
+
+/** 标准 Base64 编码（含 '=' 填充）。用数组 join 而不是反复 += ，避免长数据的 O(n^2) 拷贝 */
+function encodeBytesToBase64(bytes: number[]): string {
+  const parts: string[] = []
+  for (let i: number = 0; i < bytes.length; i += 3) {
+    const remaining: number = bytes.length - i
+    const first: number = bytes[i] as number
+    const second: number = remaining > 1 ? (bytes[i + 1] as number) : 0
+    const third: number = remaining > 2 ? (bytes[i + 2] as number) : 0
+    const group: number = first * 65536 + second * 256 + third
+    const char0: string = BASE64_ALPHABET.charAt(Math.floor(group / 262144) % 64)
+    const char1: string = BASE64_ALPHABET.charAt(Math.floor(group / 4096) % 64)
+    const char2: string = remaining > 1 ? BASE64_ALPHABET.charAt(Math.floor(group / 64) % 64) : '='
+    const char3: string = remaining > 2 ? BASE64_ALPHABET.charAt(group % 64) : '='
+    parts.push(char0 + char1 + char2 + char3)
+  }
+  return parts.join('')
+}
+
+/** 腾讯云 UserSig 的 URL 安全转换：'+'→'*'，'/'→'-'，'='→'_' */
+function escapeUserSigBase64(base64Text: string): string {
+  const parts: string[] = []
+  for (let i: number = 0; i < base64Text.length; i++) {
+    const char: string = base64Text.charAt(i)
+    if (char === '+') {
+      parts.push('*')
+    } else if (char === '/') {
+      parts.push('-')
+    } else if (char === '=') {
+      parts.push('_')
+    } else {
+      parts.push(char)
+    }
+  }
+  return parts.join('')
+}
+
+/** 计算 Adler-32 校验值（无符号 32 位，最大 4294967295，number 可精确表示） */
+function computeAdler32(bytes: number[]): number {
+  let sumLow: number = 1
+  let sumHigh: number = 0
+  for (let i: number = 0; i < bytes.length; i++) {
+    sumLow = (sumLow + (bytes[i] as number)) % ADLER32_MODULUS
+    sumHigh = (sumHigh + sumLow) % ADLER32_MODULUS
+  }
+  return sumHigh * HALF_WORD_MODULUS + sumLow
+}
+
+/**
+ * 构造 zlib 流（stored 块，不压缩）。
+ * 头 0x78 0x01；数据按每块最多 65535 字节切分，仅最后一块置 BFINAL；末尾追加大端 Adler-32。
+ * 服务端 inflate 兼容 stored 块，且免去在端上实现 deflate 的体积与风险。
+ */
+function buildZlibStoredStream(rawBytes: number[]): number[] {
+  const stream: number[] = [0x78, 0x01]
+  let offset: number = 0
+  if (rawBytes.length === 0) {
+    stream.push(0x01)
+    stream.push(0x00)
+    stream.push(0x00)
+    stream.push(0xff)
+    stream.push(0xff)
+  }
+  while (offset < rawBytes.length) {
+    const remaining: number = rawBytes.length - offset
+    const blockLength: number = remaining < ZLIB_STORED_BLOCK_MAX_BYTES ? remaining : ZLIB_STORED_BLOCK_MAX_BYTES
+    const isFinalBlock: boolean = offset + blockLength >= rawBytes.length
+    const complement: number = HALF_WORD_MAX - blockLength
+    stream.push(isFinalBlock ? 1 : 0)
+    stream.push(blockLength % 256)
+    stream.push(Math.floor(blockLength / 256))
+    stream.push(complement % 256)
+    stream.push(Math.floor(complement / 256))
+    for (let i: number = 0; i < blockLength; i++) {
+      stream.push(rawBytes[offset + i] as number)
+    }
+    offset += blockLength
+  }
+  const adler: number = computeAdler32(rawBytes)
+  const adlerHigh: number = Math.floor(adler / HALF_WORD_MODULUS)
+  const adlerLow: number = adler % HALF_WORD_MODULUS
+  stream.push(Math.floor(adlerHigh / 256))
+  stream.push(adlerHigh % 256)
+  stream.push(Math.floor(adlerLow / 256))
+  stream.push(adlerLow % 256)
+  return stream
+}
+
+// ---------------------------------------------------------------------------
+// UserSig 组装
+// ---------------------------------------------------------------------------
+
+/** 以指定签发时间（秒）生成 UserSig；单独抽出以便固定 time 做可复现验证 */
+function createUserSigAtTime(userID: string, sdkAppId: number, secretKey: string, timeSeconds: number): string {
+  const sdkAppIdText: string = formatIntegerToDecimal(sdkAppId)
+  const timeText: string = formatIntegerToDecimal(timeSeconds)
+  const expireText: string = formatIntegerToDecimal(USER_SIG_EXPIRE_SECONDS)
+
+  // userbuf 为 null，待签名串不含 TLS.userbuf 行；末尾的换行是签名内容的一部分
+  const contentToSign: string =
+    `TLS.identifier:${userID}\nTLS.sdkappid:${sdkAppIdText}\nTLS.time:${timeText}\nTLS.expire:${expireText}\n`
+  const signatureBytes: number[] = computeHmacSha256Bytes(
+    encodeStringToUtf8Bytes(secretKey),
+    encodeStringToUtf8Bytes(contentToSign),
+  )
+  const signature: string = encodeBytesToBase64(signatureBytes)
+
+  // 手工拼接而非 UTSJSONObject：保证字段顺序与原库 JSON.stringify 的紧凑输出完全一致
+  const json: string =
+    `{"TLS.ver":"2.0","TLS.identifier":"${escapeJsonString(userID)}","TLS.sdkappid":${sdkAppIdText},` +
+    `"TLS.time":${timeText},"TLS.expire":${expireText},"TLS.sig":"${escapeJsonString(signature)}"}`
+
+  const zlibBytes: number[] = buildZlibStoredStream(encodeStringToUtf8Bytes(json))
+  return escapeUserSigBase64(encodeBytesToBase64(zlibBytes))
+}
+
+/**
+ * 生成测试用 UserSig，有效期 7 天。仅限本地调试使用。
+ * 入参非法时 console.error 并返回 userSig 为空串。
+ */
+export function genTestUserSig(options: GenTestUserSigOptions): GenTestUserSigResult {
+  const failed: GenTestUserSigResult = {
+    userID: options.userID,
+    SDKAppID: options.SDKAppID,
+    userSig: '',
+  }
+  if (options.userID.length === 0) {
+    console.error('[genTestUserSig] userID 不能为空')
+    return failed
+  }
+  if (options.SDKAppID <= 0) {
+    console.error('[genTestUserSig] SDKAppID 必须大于 0')
+    return failed
+  }
+  if (options.secretKey.length === 0) {
+    console.error('[genTestUserSig] secretKey 不能为空')
+    return failed
+  }
+
+  const issuedAtSeconds: number = Math.round(Date.now() / 1000)
+  const result: GenTestUserSigResult = {
+    userID: options.userID,
+    SDKAppID: options.SDKAppID,
+    userSig: createUserSigAtTime(options.userID, options.SDKAppID, options.secretKey, issuedAtSeconds),
+  }
+  return result
+}

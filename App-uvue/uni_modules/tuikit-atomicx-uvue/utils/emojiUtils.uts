@@ -1,0 +1,139 @@
+/**
+ * 表情文本工具（由 tuikit-atomicx-uvue/utils/emojiUtils.ts 迁移为 UTS）。
+ * 以手写扫描替代正则，规避 UTS 正则差异；字符切分处理 surrogate pair。
+ */
+import { emojiUrlMap, emojiBaseUrl, emojiNameMap } from '../constants/emoji'
+
+const EMOJI_PREFIX = '[TUIEmoji_'
+
+/** 文本段：type 为 'char' 或 'emoji'，按 type 取用对应字段。 */
+export type TextOrEmojiSegment = {
+  type: string
+  text: string
+  src: string
+  key: string
+}
+
+// emoji 中文名 -> key 反查表（模块级缓存）
+let nameToKeyMap: Map<string, string> | null = null
+function getNameToKeyMap(): Map<string, string> {
+  if (nameToKeyMap != null) return nameToKeyMap!
+  const map = new Map<string, string>()
+  emojiNameMap.forEach((value: string, key: string) => {
+    map.set(value, key)
+  })
+  nameToKeyMap = map
+  return map
+}
+
+/** 把 [TUIEmoji_Xxx] 替换为中文名 [xxx]。 */
+export function transformEmojiKeyToName(text: string): string {
+  if (text.length == 0) return ''
+  let result = ''
+  let i = 0
+  while (i < text.length) {
+    if (startsWithEmojiPrefix(text, i)) {
+      const close = text.indexOf(']', i)
+      if (close > i) {
+        const key = text.substring(i, close + 1)
+        const name = emojiNameMap.get(key)
+        result += name != null ? name! : key
+        i = close + 1
+        continue
+      }
+    }
+    result += text.charAt(i)
+    i += 1
+  }
+  return result
+}
+
+/** 把中文名 [xxx] 反查回 [TUIEmoji_Xxx]。 */
+export function transformEmojiNameToKey(text: string): string {
+  if (text.length == 0) return ''
+  const nameToKey = getNameToKeyMap()
+  let result = ''
+  let i = 0
+  while (i < text.length) {
+    if (text.charAt(i) == '[') {
+      const close = text.indexOf(']', i)
+      if (close > i) {
+        const name = text.substring(i, close + 1)
+        const key = nameToKey.get(name)
+        if (key != null) {
+          result += key!
+          i = close + 1
+          continue
+        }
+      }
+    }
+    result += text.charAt(i)
+    i += 1
+  }
+  return result
+}
+
+/** 文本是否含表情 key。 */
+export function hasEmoji(text: string): boolean {
+  return text.indexOf(EMOJI_PREFIX) >= 0
+}
+
+function startsWithEmojiPrefix(text: string, index: number): boolean {
+  if (index + EMOJI_PREFIX.length > text.length) return false
+  return text.substring(index, index + EMOJI_PREFIX.length) == EMOJI_PREFIX
+}
+
+function pushChars(segments: TextOrEmojiSegment[], plain: string): void {
+  if (plain.length == 0) return
+  let i = 0
+  while (i < plain.length) {
+    const code = plain.charCodeAt(i) ?? 0
+    let ch = plain.charAt(i)
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < plain.length) {
+      ch = plain.substring(i, i + 2)
+      i += 2
+    } else {
+      i += 1
+    }
+    segments.push({ type: 'char', text: ch, src: '', key: '' } as TextOrEmojiSegment)
+  }
+}
+
+/**
+ * 解析文本为字符级 + emoji 段数组，用于 flex-wrap 图文混排自渲染。
+ * 例：'你好[TUIEmoji_Smile]hi' → ['你','好', emoji, 'h','i']
+ */
+export function parseTextToSegments(text: string): TextOrEmojiSegment[] {
+  const segments: TextOrEmojiSegment[] = []
+  if (text.length == 0) return segments
+
+  // 丢弃末尾未闭合的残缺 [TUIEmoji_...，避免残段被逐字渲染
+  let source = text
+  const lastOpen = source.lastIndexOf(EMOJI_PREFIX)
+  if (lastOpen >= 0 && source.indexOf(']', lastOpen) < 0) {
+    source = source.substring(0, lastOpen)
+  }
+  if (source.length == 0) return segments
+
+  let i = 0
+  let plainStart = 0
+  while (i < source.length) {
+    if (startsWithEmojiPrefix(source, i)) {
+      const close = source.indexOf(']', i)
+      if (close > i) {
+        const key = source.substring(i, close + 1)
+        const fileName = emojiUrlMap.get(key)
+        if (fileName != null) {
+          pushChars(segments, source.substring(plainStart, i))
+          segments.push({ type: 'emoji', text: '', src: emojiBaseUrl + fileName!, key: key } as TextOrEmojiSegment)
+          i = close + 1
+          plainStart = i
+          continue
+        }
+      }
+    }
+    i += 1
+  }
+  pushChars(segments, source.substring(plainStart))
+  return segments
+}

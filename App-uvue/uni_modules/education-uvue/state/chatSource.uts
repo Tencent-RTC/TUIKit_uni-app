@@ -1,0 +1,245 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { ref, watch, type Ref } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useMessageListState, type MessageListStateExports } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageListState'
+import { useMessageInputState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageInputState'
+import { MessageInfo, MessageStatus, MessageType } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/message'
+import { RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { getCurrentRoomID, getLoginUserID } from './identity.uts'
+import { t } from '../i18n/index.uts'
+import { showEduToast } from './eduToast.uts'
+import { type ChatMessage } from './types.uts'
+import { type ChatSource } from './sourceTypes.uts'
+import {
+  EDU_CLASS_EVENT_ID,
+  EDU_TROPHY_EVENT_ID,
+  MIC_MUTE_ALL_EVENT_ID,
+  SILENCE_ALL_EVENT_ID,
+  buildConversationID,
+  findLatestProtocolEvent,
+  parseEnvelope,
+  type CustomEnvelope
+} from './protocol.uts'
+import { sendEnterNotice } from './memberNotice.uts'
+
+let instance: ChatSource | null = null
+
+function getSenderName(item: MessageInfo): string {
+  const from = item.from
+  if (from.nameCard.length > 0) {
+    return from.nameCard
+  }
+  if (from.friendRemark.length > 0) {
+    return from.friendRemark
+  }
+  if (from.nickname.length > 0) {
+    return from.nickname
+  }
+  return from.userID
+}
+
+function convertToMillis(timestamp: number): number {
+  return timestamp > 0 && timestamp < 1000000000000 ? timestamp * 1000 : timestamp
+}
+
+function getNoticeKey(envelope: CustomEnvelope, item: MessageInfo): string {
+  const business: string = envelope.businessID
+  const event: string = envelope.event
+  if (business == MIC_MUTE_ALL_EVENT_ID) {
+    if (item.status != MessageStatus.SEND_SUCCESS) {
+      return ''
+    }
+    if (event == 'mic-disabled') {
+      return 'education.sync.muteAllOn'
+    }
+    if (event == 'mic-allowed') {
+      return 'education.sync.muteAllOff'
+    }
+    return ''
+  }
+  if (business == SILENCE_ALL_EVENT_ID) {
+    if (event == 'chat-disabled') {
+      return 'education.sync.chatDisabled'
+    }
+    if (event == 'chat-allowed') {
+      return 'education.sync.chatAllowed'
+    }
+    return ''
+  }
+  if (business == EDU_CLASS_EVENT_ID) {
+    if (event == 'member-enter' || event == 'member-leave') {
+      if (item.isSentBySelf) {
+        return ''
+      }
+      return event == 'member-enter' ? 'education.sync.enteredRoom' : 'education.sync.leftRoom'
+    }
+    if (event == 'notice-update') {
+      return 'education.sync.noticeUpdated'
+    }
+  }
+  return ''
+}
+
+function buildSystemMessage(item: MessageInfo, noticeKey: string, name: string): ChatMessage {
+  return {
+    id: item.msgID,
+    kind: 'system',
+    senderID: '',
+    senderName: name,
+    senderAvatar: '',
+    isSelf: false,
+    isTeacher: false,
+    text: '',
+    noticeKey: noticeKey,
+    at: convertToMillis(item.timestamp)
+  } as ChatMessage
+}
+
+function buildChatMessage(item: MessageInfo, ownerUserID: string): ChatMessage | null {
+  if (item.messageType == MessageType.TIPS || item.status == MessageStatus.DELETED) {
+    return null
+  }
+  if (item.status == MessageStatus.REVOKED) {
+    return buildSystemMessage(item, item.isSentBySelf ? 'education.chat.youRecalled' : 'education.chat.recalled', getSenderName(item))
+  }
+  if (item.messageType == MessageType.CUSTOM) {
+    const envelope: CustomEnvelope | null = parseEnvelope(item)
+    if (envelope == null || envelope!.businessID == EDU_TROPHY_EVENT_ID) {
+      return null
+    }
+    const key: string = getNoticeKey(envelope!, item)
+    if (key.length == 0) {
+      return null
+    }
+    return buildSystemMessage(item, key, envelope!.data.getString('targetName') ?? '')
+  }
+  if (item.messageType != MessageType.TEXT || item.textContent.length == 0) {
+    return null
+  }
+  return {
+    id: item.msgID,
+    kind: 'text',
+    senderID: item.from.userID,
+    senderName: getSenderName(item),
+    senderAvatar: item.from.avatarURL,
+    isSelf: item.isSentBySelf,
+    isTeacher: ownerUserID.length > 0 && item.from.userID == ownerUserID,
+    text: item.textContent,
+    noticeKey: '',
+    at: convertToMillis(item.timestamp)
+  } as ChatMessage
+}
+
+function isChatSilenced(list: MessageInfo[]): boolean {
+  const envelope: CustomEnvelope | null = findLatestProtocolEvent(list, SILENCE_ALL_EVENT_ID, ['chat-disabled', 'chat-allowed'])
+  return envelope != null && envelope!.event == 'chat-disabled'
+}
+
+function buildChatSource(): ChatSource {
+  const room = useRoomState()
+  const participants = useRoomParticipantState()
+
+  const messages: Ref<ChatMessage[]> = ref<ChatMessage[]>([] as ChatMessage[])
+  const silenceAll: Ref<boolean> = ref<boolean>(false)
+  const selfMuted: Ref<boolean> = ref<boolean>(false)
+  const timelineSilenced: Ref<boolean> = ref<boolean>(false)
+  const storeVersion: Ref<number> = ref<number>(0)
+  let listStore: MessageListStateExports | null = null
+  let boundRoomID: string = ''
+
+  const getOwnerID = (): string => {
+    const info: RoomInfo | null = room.currentRoom.value
+    return info != null ? info!.roomOwner.userID : ''
+  }
+
+  const getCurrentList = (): MessageInfo[] => {
+    return storeVersion.value >= 0 && listStore != null ? listStore!.messageList.value : ([] as MessageInfo[])
+  }
+
+  const rebuildChatRows = (list: MessageInfo[]): void => {
+    const ownerUserID: string = getOwnerID()
+    const rows: ChatMessage[] = []
+    list.forEach((item: MessageInfo): void => {
+      const row: ChatMessage | null = buildChatMessage(item, ownerUserID)
+      if (row != null) {
+        rows.push(row!)
+      }
+    })
+    messages.value = rows
+    timelineSilenced.value = isChatSilenced(list)
+  }
+
+  watch((): string => getCurrentRoomID(), (roomID: string): void => {
+    if (roomID == boundRoomID) {
+      return
+    }
+    boundRoomID = roomID
+    listStore = roomID.length > 0 ? useMessageListState(buildConversationID(roomID)) : null
+    storeVersion.value = storeVersion.value + 1
+    if (roomID.length > 0) {
+      sendEnterNotice(roomID)
+    }
+  }, { immediate: true })
+
+  watch((): MessageInfo[] => getCurrentList(), (list: MessageInfo[]): void => {
+    rebuildChatRows(list)
+  }, { immediate: true })
+
+  watch((): string => getOwnerID(), (): void => {
+    rebuildChatRows(getCurrentList())
+  })
+
+  watch((): boolean => {
+    const info: RoomInfo | null = room.currentRoom.value
+    const allDisabled: boolean = info != null ? info!.isAllMessageDisabled : false
+    const owner: string = getOwnerID()
+    const isOwner: boolean = owner.length > 0 && owner == getLoginUserID()
+    return !isOwner && (timelineSilenced.value || allDisabled)
+  }, (value: boolean): void => {
+    silenceAll.value = value
+  }, { immediate: true })
+
+  watch((): boolean => {
+    const local = participants.localParticipant.value
+    return local != null ? local!.isMessageDisabled : false
+  }, (value: boolean): void => {
+    selfMuted.value = value
+  }, { immediate: true })
+
+  const requestSendText = async (roomID: string, text: string): Promise<void> => {
+    try {
+      await useMessageInputState(buildConversationID(roomID)).sendText(text)
+    } catch (e) {
+      console.error('[education] send text failed', e)
+      showEduToast(t('education.chat.sendFailed'))
+    }
+  }
+
+  const sendText = (text: string): void => {
+    const roomID: string = getCurrentRoomID()
+    if (roomID.length == 0 || silenceAll.value || selfMuted.value || text.length == 0) {
+      return
+    }
+    requestSendText(roomID, text)
+  }
+
+  return {
+    messages: messages,
+    silenceAll: silenceAll,
+    selfMuted: selfMuted,
+    sendText: sendText
+  } as ChatSource
+}
+
+export function useChatSource(): ChatSource {
+  if (instance != null) {
+    return instance!
+  }
+  let created: ChatSource | null = null
+  runInSingletonScope((): void => {
+    created = buildChatSource()
+  })
+  instance = created
+  return created!
+}

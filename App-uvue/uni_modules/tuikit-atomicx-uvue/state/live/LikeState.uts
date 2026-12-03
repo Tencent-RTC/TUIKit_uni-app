@@ -1,0 +1,170 @@
+/**
+ * @module LikeState
+ * 点赞互动管理（由 tuikit-atomicx-uvue/state/live/LikeState.ts 迁移为 UTS）。
+ * 对齐 atomicx-core LikeStore，经 EngineBridge invoke / query / subscribe 交互。
+ */
+import { ref, type Ref } from 'vue'
+import { getActiveLiveID, registerActiveLiveListener } from './LiveListState'
+import { invokeAtomicApi, queryAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { SendLikeOptions } from '../../types/live/like'
+
+const API_SEND_LIKE = 'LikeModule.sendLike'
+const API_QUERY_STATE = 'LikeModule.queryState'
+const CH_LIKE_EVENT = 'LikeModule.event'
+const CH_LIKE_STATE = 'LikeModule.stateChanged'
+const REGISTER_KEY = 'LikeState'
+
+/** 总点赞数量 */
+const totalLikeCount: Ref<number> = ref<number>(0)
+
+type ListenerCallback = (eventData: string) => void
+// listener -> (eventName -> subscriptionID)
+const listenerSubscriptionMap = new Map<ListenerCallback, Map<string, string>>()
+
+function sendLike(params: SendLikeOptions): void {
+  const targetLiveID = params.liveID.length > 0 ? params.liveID : getActiveLiveID()
+  invokeAtomicApi(API_SEND_LIKE, JSON.stringify({ count: params.count }), targetLiveID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function addLikeListener(liveID: string, eventName: string, listener: ListenerCallback): void {
+  let subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) {
+    subscriptionsByEvent = new Map<string, string>()
+  }
+  if (subscriptionsByEvent!.has(eventName)) return
+
+  const targetLiveID = liveID.length > 0 ? liveID : getActiveLiveID()
+  const subscriptionID = subscribeAtomicEvent(CH_LIKE_EVENT, (id: string, jsonData: string) => {
+    let payload: UTSJSONObject | null = null
+    try {
+      payload = JSON.parse<UTSJSONObject>(jsonData)
+    } catch (e) {
+      payload = null
+    }
+    if (payload == null) return
+    if (id != targetLiveID) return
+    if ((payload!.getString('type') ?? '') == eventName) {
+      listener(JSON.stringify(payload!))
+    }
+  })
+  subscriptionsByEvent!.set(eventName, subscriptionID)
+  listenerSubscriptionMap.set(listener, subscriptionsByEvent!)
+}
+
+function removeLikeListener(_liveID: string, eventName: string, listener: ListenerCallback): void {
+  const subscriptionsByEvent = listenerSubscriptionMap.get(listener)
+  if (subscriptionsByEvent == null) return
+  const subscriptionID = subscriptionsByEvent!.get(eventName)
+  if (subscriptionID == null) return
+  unsubscribeAtomicEvent(subscriptionID!)
+  subscriptionsByEvent!.delete(eventName)
+  if (subscriptionsByEvent!.size == 0) {
+    listenerSubscriptionMap.delete(listener)
+  }
+}
+
+function resetLikeState(): void {
+  totalLikeCount.value = 0
+}
+
+function applyLikeState(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'reset') {
+    resetLikeState()
+  } else if (property == 'totalLikeCount') {
+    totalLikeCount.value = payload.getNumber('totalLikeCount') ?? 0
+  }
+}
+
+function queryInitialState(liveID: string): void {
+  const stateText = queryAtomicApi(API_QUERY_STATE, '{}', liveID)
+  if (stateText.length == 0) return
+  let stateList: UTSJSONObject[] | null = null
+  try {
+    stateList = JSON.parseArray<UTSJSONObject>(stateText)
+  } catch (e) {
+    stateList = null
+  }
+  if (stateList == null) return
+  stateList!.forEach((item: UTSJSONObject) => {
+    applyLikeState(item)
+  })
+}
+
+let stateSubscriptionID = ''
+let syncedLiveID = ''
+
+function bindEvent(): void {
+  if (stateSubscriptionID.length > 0) return
+  stateSubscriptionID = subscribeAtomicEvent(CH_LIKE_STATE, (id: string, jsonData: string) => {
+    let payload: UTSJSONObject | null = null
+    try {
+      payload = JSON.parse<UTSJSONObject>(jsonData)
+    } catch (e) {
+      payload = null
+    }
+    if (payload == null) return
+    const active = getActiveLiveID()
+    if (active.length == 0 || id != active) return
+    applyLikeState(payload!)
+  })
+}
+
+function unbindEvent(): void {
+  if (stateSubscriptionID.length > 0) {
+    unsubscribeAtomicEvent(stateSubscriptionID)
+    stateSubscriptionID = ''
+  }
+}
+
+function onActiveLiveChanged(liveID: string): void {
+  resetLikeState()
+  if (liveID.length == 0) {
+    syncedLiveID = ''
+    unbindEvent()
+    return
+  }
+  bindEvent()
+  syncedLiveID = liveID
+  queryInitialState(liveID)
+}
+
+let isActiveLiveListenerRegistered = false
+
+export type LikeStateExports = {
+  totalLikeCount: Ref<number>
+  sendLike: (params: SendLikeOptions) => void
+  addLikeListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+  removeLikeListener: (liveID: string, eventName: string, listener: ListenerCallback) => void
+}
+
+export function useLikeState(liveID: string): LikeStateExports {
+  if (!isActiveLiveListenerRegistered) {
+    isActiveLiveListenerRegistered = true
+    registerActiveLiveListener(REGISTER_KEY, (liveID: string): void => { onActiveLiveChanged(liveID) })
+  }
+  const active = getActiveLiveID()
+  if (active.length > 0) {
+    bindEvent()
+    if (syncedLiveID != active) {
+      syncedLiveID = active
+      queryInitialState(active)
+    }
+  } else if (liveID.length > 0) {
+    bindEvent()
+  }
+  return {
+    totalLikeCount: totalLikeCount,
+    sendLike: (params: SendLikeOptions): void => { sendLike(params); },
+    addLikeListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { addLikeListener(liveID, eventName, listener); },
+    removeLikeListener: (liveID: string, eventName: string, listener: ListenerCallback): void => { removeLikeListener(liveID, eventName, listener); },
+  } as LikeStateExports
+}
+
+export default useLikeState

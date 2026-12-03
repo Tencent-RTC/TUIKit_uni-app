@@ -1,0 +1,164 @@
+<template>
+  <view class="chat" :class="'chat-' + theme">
+    <view class="chat-body">
+      <scroll-view
+        ref="scrollRef"
+        class="chat-scroll"
+        direction="vertical"
+        :scroll-into-view="anchor"
+        :scroll-with-animation="false"
+        :show-scrollbar="false"
+        @scroll="updatePinnedOnScroll"
+        @touchstart="markScrollTouched"
+      >
+        <view v-if="rows.length == 0" class="chat-empty">
+          <image class="chat-empty-art" :src="emptyArt" mode="aspectFit"></image>
+          <text class="chat-empty-text" :class="'chat-empty-text-' + theme">{{ emptyText }}</text>
+        </view>
+        <view v-for="row in rows" :key="row.id" :id="'row-' + row.id" class="chat-row" :class="row.kind == 'system' ? 'chat-row-system' : ''">
+          <view v-if="row.kind == 'system'" class="chat-system">
+            <text class="chat-system-text" :class="'chat-system-text-' + theme">{{ row.text }}</text>
+          </view>
+          <view v-else class="chat-msg" :class="row.isSelf ? 'chat-msg-self' : ''">
+            <view class="chat-avatar" :class="'chat-avatar-' + theme">
+              <EduAvatar :url="row.avatarUrl" :initial="getNameInitial(row.name)" :size="28" :fontSize="11" />
+            </view>
+            <view class="chat-col" :class="row.isSelf ? 'chat-col-self' : ''" :style="{ maxWidth: colMaxWidth + 'px' }">
+              <view class="chat-who" :class="row.isSelf ? 'chat-who-self' : ''">
+                <text class="chat-name" :class="'chat-name-' + theme">{{ row.name }}</text>
+                <view v-if="row.isTeacher" class="chat-tag" :class="row.isSelf ? 'chat-tag-self' : ''">
+                  <text class="chat-tag-text">{{ teacherText }}</text>
+                </view>
+              </view>
+              <view class="chat-bubble" :class="row.isSelf ? 'chat-bubble-self chat-bubble-self-' + theme : 'chat-bubble-other chat-bubble-' + theme" :style="{ maxWidth: colMaxWidth + 'px' }">
+                <text class="chat-bubble-text" :class="'chat-bubble-text-' + theme">{{ row.text }}</text>
+              </view>
+            </view>
+          </view>
+        </view>
+        <view :id="'row-end'" class="chat-end" :style="{ height: endGap + 'px' }"></view>
+      </scroll-view>
+
+      <view v-if="unread > 0" class="chat-pill" :class="'chat-pill-' + theme" @click="jumpToLatest">
+        <text class="chat-pill-text">{{ pillText }}</text>
+        <image class="chat-pill-icon" :src="pillIcon" mode="aspectFit"></image>
+      </view>
+      <view v-else-if="!pinned" class="chat-jump" :class="'chat-pill-' + theme" @click="jumpToLatest">
+        <image class="chat-jump-icon" :src="jumpIcon" mode="aspectFit"></image>
+      </view>
+    </view>
+
+    <view class="chat-composer-gap"></view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, nextTick, ref, watch } from 'vue'
+import { t, translateWithParam } from '../../../../i18n/index.uts'
+import { getColoredIcon, getThemedIcon } from '../../../../utils/iconSrc.uts'
+import { buildChatRows, countUnreadMessages } from '../../../../utils/chatRows.uts'
+import { isNearBottom, measureHeight } from '../../../../utils/chatScroll.uts'
+import { getInitial } from '../../../../utils/scheduleTime.uts'
+import { type ChatRow } from '../../../../state/types.uts'
+import EduAvatar from '../../../shared/EduAvatar/EduAvatar.uvue'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { useChatState } from '../../../../state/chatState.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+import { useKeyboardState } from '../../../../state/keyboardState.uts'
+
+const SCROLL_PADDING: number = 20
+const AVATAR_BLOCK: number = 36
+const ROW_RATIO: number = 0.92
+
+const theme = useEduSettings().theme
+const metrics = useWindowMetrics()
+const chat = useChatState()
+const getNameInitial = (name: string): string => getInitial(name)
+const colMaxWidth = computed((): number => {
+  const content: number = metrics.layout.value.chat.width - SCROLL_PADDING
+  return Math.max(Math.floor(content * ROW_RATIO - AVATAR_BLOCK), 80)
+})
+
+const COMPOSER_HEIGHT: number = 56
+const KEYBOARD_FOLLOW_DELAY: number = 60
+const keyboard = useKeyboardState()
+const END_GAP: number = 4
+const endGap = computed((): number => keyboard.height.value > 0 ? keyboard.height.value + COMPOSER_HEIGHT : END_GAP)
+const scrollRef = ref<UniElement | null>(null)
+let touched: boolean = false
+const rows = computed((): ChatRow[] => buildChatRows(chat.messages.value))
+const anchor = ref<string>('')
+const unread = ref<number>(0)
+const pinned = ref<boolean>(true)
+let lastCount: number = chat.messages.value.length
+
+const emptyArt = computed((): string => getThemedIcon(theme.value, 'chat-empty'))
+const pillIcon: string = getColoredIcon('collapse-accent')
+const jumpIcon = computed((): string => getThemedIcon(theme.value, 'collapse'))
+const emptyText = computed((): string => t('education.chat.empty'))
+const teacherText = computed((): string => t('education.teacher'))
+const pillText = computed((): string => translateWithParam('education.chat.newMessages', 'count', unread.value > 99 ? '99+' : unread.value.toString()))
+
+const scrollToEnd = (): void => {
+  anchor.value = ''
+  nextTick((): void => {
+    anchor.value = 'row-end'
+  })
+}
+
+const markScrollTouched = (): void => {
+  touched = true
+}
+
+const updatePinnedOnScroll = (event: UniScrollEvent): void => {
+  const detail = event.detail
+  if (detail.scrollHeight <= 0 || !touched) {
+    return
+  }
+  const fallback: number = metrics.layout.value.chat.height - COMPOSER_HEIGHT
+  const viewport: number = measureHeight(scrollRef.value, fallback)
+  pinned.value = isNearBottom(detail.scrollHeight, detail.scrollTop, viewport)
+  if (pinned.value) {
+    unread.value = 0
+  }
+}
+
+watch((): number => chat.messages.value.length, (count: number): void => {
+  const added: number = count - lastCount
+  lastCount = count
+  if (added <= 0) {
+    return
+  }
+  const list = chat.messages.value
+  if (pinned.value || list[count - 1].isSelf) {
+    pinned.value = true
+    unread.value = 0
+    scrollToEnd()
+    return
+  }
+  unread.value = unread.value + countUnreadMessages(list, count - added)
+})
+
+watch((): number => keyboard.height.value, (): void => {
+  if (!pinned.value) {
+    return
+  }
+  setTimeout((): void => {
+    scrollToEnd()
+  }, KEYBOARD_FOLLOW_DELAY)
+})
+
+const jumpToLatest = (): void => {
+  unread.value = 0
+  pinned.value = true
+  scrollToEnd()
+}
+
+setTimeout((): void => {
+  scrollToEnd()
+}, 80)
+</script>
+
+<style lang="scss">
+@import './EduChatPanel.scss';
+</style>

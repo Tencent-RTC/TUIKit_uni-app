@@ -1,0 +1,74 @@
+import { runInSingletonScope } from '../utils/singletonScope.uts'
+import { ref, watch, type Ref } from 'vue'
+import { useMessageListState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageListState'
+import { MessageEvent, MessageEventType } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/message'
+import { EDU_TROPHY_EVENT_ID, buildConversationID, parseEnvelope } from './protocol.uts'
+import { getCurrentRoomID, getLoginUserID } from './identity.uts'
+import { playAwardChime } from '../utils/awardChime.uts'
+
+export type TrophyState = {
+  event: Ref<number>
+  name: Ref<string>
+  self: Ref<boolean>
+}
+
+let instance: TrophyState | null = null
+
+function buildTrophyState(): TrophyState {
+  const event: Ref<number> = ref<number>(0)
+  const name: Ref<string> = ref<string>('')
+  const self: Ref<boolean> = ref<boolean>(false)
+  let messageSubscription: string = ''
+  let subscribedRoomID: string = ''
+
+  const subscribeTrophyMessages = (roomID: string): void => {
+    if (roomID == subscribedRoomID) {
+      return
+    }
+    const store = useMessageListState(buildConversationID(roomID))
+    if (messageSubscription.length > 0) {
+      store.unsubscribeMessageEvent(messageSubscription)
+      messageSubscription = ''
+    }
+    subscribedRoomID = roomID
+    if (roomID.length == 0) {
+      return
+    }
+    messageSubscription = store.subscribeMessageEvent((payload: MessageEvent): void => {
+      if (payload.eventType != MessageEventType.OnReceiveNewMessage || payload.message == null) {
+        return
+      }
+      const envelope = parseEnvelope(payload.message!)
+      if (envelope == null || envelope!.businessID != EDU_TROPHY_EVENT_ID || envelope!.event != 'award') {
+        return
+      }
+      const userID: string = envelope!.data.getString('userId') ?? ''
+      if (userID.length == 0) {
+        return
+      }
+      const awardedName: string = envelope!.data.getString('name') ?? userID
+      name.value = awardedName
+      self.value = userID == getLoginUserID()
+      event.value = event.value + 1
+      playAwardChime()
+    })
+  }
+
+  watch((): string => getCurrentRoomID(), (roomID: string): void => {
+    subscribeTrophyMessages(roomID)
+  }, { immediate: true })
+
+  return { event: event, name: name, self: self } as TrophyState
+}
+
+export function useTrophyState(): TrophyState {
+  if (instance != null) {
+    return instance!
+  }
+  let created: TrophyState | null = null
+  runInSingletonScope((): void => {
+    created = buildTrophyState()
+  })
+  instance = created
+  return created!
+}

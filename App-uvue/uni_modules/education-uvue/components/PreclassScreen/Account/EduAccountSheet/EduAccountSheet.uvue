@@ -1,0 +1,154 @@
+<template>
+  <view v-if="account.sheetOpen.value" class="pre-account-layer">
+    <view class="pre-mask" :style="{ opacity: maskOpacity }" @click="closeSheet"></view>
+    <view
+      class="pre-account"
+      :class="[dragging ? 'pre-account-dragging' : 'pre-account-settle', 'pre-account-' + theme]"
+      :style="sheetStyle"
+    >
+      <view
+        class="pre-handle"
+        @touchstart="onDragStart"
+        @touchmove="onDragMove"
+        @touchend="onDragEnd"
+        @touchcancel="onDragEnd"
+      >
+        <view class="pre-handle-bar" :class="'pre-handle-' + theme"></view>
+      </view>
+      <view class="pre-head">
+        <view class="pre-avatar" :class="'pre-face-' + theme">
+          <EduAvatar :url="state.userAvatar.value" :initial="userInitial" :size="44" :fontSize="16" />
+        </view>
+        <text class="pre-name" :class="'pre-name-' + theme">{{ state.userName.value }}</text>
+      </view>
+      <view class="pre-uid" :class="'pre-uid-' + theme">
+        <text class="pre-uid-label" :class="'pre-uid-label-' + theme">{{ userIdLabel }}</text>
+        <text class="pre-uid-value" :class="'pre-name-' + theme">{{ state.userID.value }}</text>
+        <view class="pre-uid-copy" @click="copyUserID">
+          <image class="pre-uid-copy-icon" :src="copyIcon" mode="aspectFit"></image>
+        </view>
+      </view>
+      <view :style="{ height: metrics.box.value.safeBottom + 'px' }"></view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { t } from '../../../../i18n/index.uts'
+import { getThemedIcon } from '../../../../utils/iconSrc.uts'
+import { getInitial } from '../../../../utils/scheduleTime.uts'
+import { useEduSettings } from '../../../../state/eduSettings.uts'
+import { usePreclassAccount } from '../../../../state/preclassAccount.uts'
+import { usePreclassCopy, COPY_KEY_USER } from '../../../../state/preclassCopy.uts'
+import { usePreclassState } from '../../../../state/preclassState.uts'
+import { useWindowMetrics } from '../../../../state/windowMetrics.uts'
+import EduAvatar from '../../../shared/EduAvatar/EduAvatar.uvue'
+
+const SHEET_HIDDEN_OFFSET: number = 600
+const DISMISS_DISTANCE: number = 80
+const DISMISS_VELOCITY: number = 0.5
+const DISMISS_ANIMATION_MS: number = 220
+const ENTER_DELAY_MS: number = 16
+
+const theme = useEduSettings().theme
+const account = usePreclassAccount()
+const copy = usePreclassCopy()
+const state = usePreclassState()
+const metrics = useWindowMetrics()
+
+const entered = ref<boolean>(false)
+const dragging = ref<boolean>(false)
+const dragOffset = ref<number>(0)
+const startY = ref<number>(0)
+const lastY = ref<number>(0)
+const lastTime = ref<number>(0)
+const velocity = ref<number>(0)
+
+const userIdLabel = computed((): string => t('education.preclass.userId'))
+const userInitial = computed((): string => getInitial(state.userName.value))
+const copyIcon = computed((): string => getThemedIcon(theme.value, copy.copiedKey.value == COPY_KEY_USER ? 'check' : 'copy'))
+
+const sheetOffset = computed((): number => {
+  if (!entered.value) {
+    return SHEET_HIDDEN_OFFSET
+  }
+  return dragOffset.value
+})
+
+const sheetStyle = computed((): UTSJSONObject => {
+  const box = metrics.box.value
+  return {
+    paddingLeft: box.safeLeft + 'px',
+    paddingRight: box.safeRight + 'px',
+    transform: 'translateY(' + sheetOffset.value + 'px)'
+  } as UTSJSONObject
+})
+
+const maskOpacity = computed((): number => {
+  if (!entered.value) {
+    return 0
+  }
+  return Math.max(0, 1 - dragOffset.value / SHEET_HIDDEN_OFFSET)
+})
+
+watch((): boolean => account.sheetOpen.value, (open: boolean): void => {
+  entered.value = false
+  dragging.value = false
+  dragOffset.value = 0
+  if (open) {
+    setTimeout((): void => {
+      entered.value = true
+    }, ENTER_DELAY_MS)
+  }
+})
+
+const onDragStart = (event: TouchEvent): void => {
+  const point: Touch = event.touches[0]
+  dragging.value = true
+  startY.value = point.clientY
+  lastY.value = point.clientY
+  lastTime.value = Date.now()
+  velocity.value = 0
+}
+
+const onDragMove = (event: TouchEvent): void => {
+  if (!dragging.value) {
+    return
+  }
+  const point: Touch = event.touches[0]
+  const now: number = Date.now()
+  const elapsed: number = Math.max(1, now - lastTime.value)
+  velocity.value = (point.clientY - lastY.value) / elapsed
+  lastY.value = point.clientY
+  lastTime.value = now
+  dragOffset.value = Math.max(0, point.clientY - startY.value)
+}
+
+const onDragEnd = (): void => {
+  if (!dragging.value) {
+    return
+  }
+  dragging.value = false
+  if (dragOffset.value > DISMISS_DISTANCE || velocity.value > DISMISS_VELOCITY) {
+    dragOffset.value = SHEET_HIDDEN_OFFSET
+    setTimeout((): void => {
+      account.close()
+    }, DISMISS_ANIMATION_MS)
+    return
+  }
+  dragOffset.value = 0
+}
+
+const closeSheet = (): void => {
+  account.close()
+}
+
+const copyUserID = (): void => {
+  copy.copyUserID(state.userID.value)
+}
+</script>
+
+<style lang="scss">
+@import './EduAccountSheet.scss';
+</style>
