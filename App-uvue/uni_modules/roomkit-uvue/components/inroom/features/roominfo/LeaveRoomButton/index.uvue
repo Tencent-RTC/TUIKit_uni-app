@@ -1,0 +1,293 @@
+<template>
+  <view class="leave-room-button">
+    <view
+      ref="root"
+      class="leave-room-button__hit"
+      @tap="handleTap"
+      @touchstart="handlePressStart"
+      @touchend="handlePressEnd"
+      @touchcancel="handlePressEnd"
+    >
+      <view class="leave-room-button__trigger" :class="isMenuOpen ? 'leave-room-button__trigger--open' : ''" :style="triggerStyle">
+        <RoomIcon v-if="!isMenuOpen" class="leave-room-button__icon" src="/uni_modules/roomkit-uvue/static/room_exit.png" />
+        <text v-else class="leave-room-button__label">{{ cancelLabel }}</text>
+      </view>
+    </view>
+    <RoomPopover
+      v-if="anchorRect != null"
+      :visible="isMenuOpen"
+      :anchorRect="popoverAnchorRect"
+      align="END"
+      :showsArrow="false"
+      :gap="popoverGapPx"
+      @close="closeMenu"
+    >
+      <view
+        v-for="(item, index) in menuItemList"
+        :key="item.variant"
+        class="leave-room-button__menu-item"
+        :class="menuItemClass(item.variant)"
+        :style="menuItemStyle(index)"
+        @tap="item.onTap"
+        @touchstart="handleMenuPressStart(item.variant)"
+        @touchend="handleMenuPressEnd"
+        @touchcancel="handleMenuPressEnd"
+      >
+        <text class="leave-room-button__menu-text" :class="'leave-room-button__menu-text--' + item.variant" :style="'font-size: ' + rpxToPx(MENU_TEXT_RPX).toString() + 'px;'">{{ t(item.titleKey, null) }}</text>
+      </view>
+    </RoomPopover>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { computed, onMounted, ref, watch } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { ParticipantRoleValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { showToast } from '@/uni_modules/tuikit-atomicx-uvue/utils/toast'
+import RoomPopover from '@/uni_modules/roomkit-uvue/components/base/Popover/index.uvue'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { fetchComponentRect } from '@/uni_modules/roomkit-uvue/utils/componentRect'
+import type { ComponentRect } from '@/uni_modules/roomkit-uvue/utils/componentRect'
+import { MIN_WIDTH_RPX, CONTENT_INSET_RPX, MEASURE_RETRY_MAX } from '@/uni_modules/roomkit-uvue/constants/base'
+import type { AnchorRect } from '@/uni_modules/roomkit-uvue/constants/base'
+import {
+  MENU_HEIGHT_RPX,
+  MENU_GAP_RPX,
+  POPOVER_GAP_RPX,
+  MENU_TEXT_RPX,
+  LEAVE_PRESSED_SCALE,
+  LEAVE_PRESSED_ANIM_DURATION,
+} from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import type { MenuItem, MenuVariant } from '@/uni_modules/roomkit-uvue/types/roomInfo'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+  }>(),
+  {
+    roomID: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'exit'): void
+}>()
+
+const roomStore = useRoomState()
+const { localParticipant } = useRoomParticipantState()
+
+const root = ref<UniElement | null>(null)
+const isMenuOpen = ref<boolean>(false)
+const isPressed = ref<boolean>(false)
+const pressedMenuVariant = ref<MenuVariant | null>(null)
+const anchorRect = ref<AnchorRect | null>(null)
+
+const isMember = computed<boolean>(
+  (): boolean => props.roomID.length > 0 && localParticipant.value?.role != ParticipantRoleValue.Owner
+)
+
+const cancelLabel = t('RoomCommon.Cancel', null)
+const popoverGapPx = rpxToPx(POPOVER_GAP_RPX)
+const menuWidthPx = rpxToPx(MIN_WIDTH_RPX - CONTENT_INSET_RPX * 2)
+
+const triggerStyle = computed<string>((): string => {
+  const scale = isPressed.value ? LEAVE_PRESSED_SCALE : 1
+  return `transform: scale(${scale}); transition-duration: ${LEAVE_PRESSED_ANIM_DURATION}ms;`
+})
+
+const popoverAnchorRect = computed<AnchorRect>((): AnchorRect => {
+  const current = anchorRect.value
+  if (current != null) return current
+  return { left: 0, top: 0, right: 0, bottom: 0, centerX: 0 } as AnchorRect
+})
+
+function closeMenu(): void {
+  isMenuOpen.value = false
+}
+
+async function leaveRoom(endAll: boolean): Promise<void> {
+  try {
+    if (endAll) {
+      await roomStore.endRoom()
+    } else {
+      await roomStore.leaveRoom()
+    }
+  } catch (error: any) {
+    showSdkError(error)
+    emit('exit')
+    return
+  }
+  showToast(t(endAll ? 'RoomMain.Ended' : 'RoomMain.Left', null))
+  emit('exit')
+}
+
+const menuItemList: MenuItem[] = [
+  {
+    titleKey: 'RoomMain.LeaveEnd',
+    variant: 'end',
+    onTap: (): void => {
+      closeMenu()
+      leaveRoom(true)
+    },
+  } as MenuItem,
+  {
+    titleKey: 'RoomMain.LeaveSelf',
+    variant: 'leave',
+    onTap: (): void => {
+      closeMenu()
+      leaveRoom(false)
+    },
+  } as MenuItem,
+]
+
+const menuItemClass = (variant: MenuVariant): string => {
+  const baseClass = `leave-room-button__menu-item--${variant}`
+  return pressedMenuVariant.value == variant ? `${baseClass} ${baseClass}-pressed` : baseClass
+}
+
+const menuItemStyle = (index: number): string => {
+  const marginBottomPx = index < menuItemList.length - 1 ? rpxToPx(MENU_GAP_RPX) : 0
+  return `width: ${menuWidthPx}px; height: ${rpxToPx(MENU_HEIGHT_RPX)}px; margin-bottom: ${marginBottomPx}px;`
+}
+
+async function refreshAnchorRect(): Promise<void> {
+  const rect: ComponentRect | null = await fetchComponentRect(root.value, MEASURE_RETRY_MAX)
+  if (rect != null) {
+    anchorRect.value = {
+      left: rect.left,
+      top: rect.top,
+      right: rect.right,
+      bottom: rect.bottom,
+      centerX: (rect.left + rect.right) / 2,
+    } as AnchorRect
+  }
+}
+
+function handleTap(): void {
+  if (isMember.value) {
+    leaveRoom(false)
+    return
+  }
+  if (isMenuOpen.value) {
+    closeMenu()
+    return
+  }
+  isMenuOpen.value = true
+  refreshAnchorRect()
+}
+
+function handlePressStart(): void {
+  isPressed.value = true
+}
+
+function handlePressEnd(): void {
+  isPressed.value = false
+}
+
+const handleMenuPressStart = (variant: MenuVariant): void => {
+  pressedMenuVariant.value = variant
+}
+
+function handleMenuPressEnd(): void {
+  pressedMenuVariant.value = null
+}
+
+watch(isMember, (member: boolean) => {
+  if (member) closeMenu()
+})
+
+onMounted(() => {
+  refreshAnchorRect()
+})
+</script>
+
+<style>
+.leave-room-button {
+  align-items: center;
+  justify-content: center;
+}
+
+.leave-room-button__hit {
+  align-items: center;
+  justify-content: center;
+}
+
+.leave-room-button__trigger {
+  min-width: 108rpx;
+  height: 56rpx;
+  padding-left: 28rpx;
+  padding-right: 28rpx;
+  border-radius: 999rpx;
+  background-color: #FF453A;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.leave-room-button__trigger--open {
+  background-color: #e4e4e4;
+}
+
+.leave-room-button__icon {
+  width: 30rpx;
+  height: 30rpx;
+  transition-property: opacity;
+}
+
+.leave-room-button__label-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.leave-room-button__label {
+  color: #1C1B1C;
+  font-size: 28rpx;
+  font-weight: 700;
+  lines: 1;
+  transition-property: opacity;
+}
+
+.leave-room-button__menu-item {
+  border-radius: 24rpx;
+  align-items: center;
+  justify-content: center;
+}
+
+.leave-room-button__menu-item--end {
+  background-color: #FF453A;
+}
+
+.leave-room-button__menu-item--end-pressed {
+  background-color: #F23F35;
+}
+
+.leave-room-button__menu-item--leave {
+  background-color: rgba(28, 27, 28, 0.06);
+}
+
+.leave-room-button__menu-item--leave-pressed {
+  background-color: #e4e4e4;
+}
+
+.leave-room-button__menu-text {
+  font-weight: 500;
+  lines: 1;
+}
+
+.leave-room-button__menu-text--end {
+  color: #FFFFFF;
+}
+
+.leave-room-button__menu-text--leave {
+  color: #1C1B1C;
+}
+</style>

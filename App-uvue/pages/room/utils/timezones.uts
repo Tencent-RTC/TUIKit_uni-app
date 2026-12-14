@@ -1,0 +1,82 @@
+import { RAW } from '@/pages/room/constants/timezones'
+
+export type TimezoneOption = {
+  value: number
+  label: string
+  offsetMinutes: number
+}
+
+const MS_PER_MINUTE: number = 60 * 1000
+const DEFAULT_OFFSET_MINUTES: number = 480
+
+function formatGmt(offsetMinutes: number): string {
+  const sign = offsetMinutes < 0 ? '-' : '+'
+  const abs = Math.abs(offsetMinutes)
+  const h = Math.floor(abs / 60)
+  const m = abs % 60
+  const mText = m < 10 ? `0${m}` : `${m}`
+  return `GMT${sign}${h}:${mText}`
+}
+
+function buildTimezoneOptionList(): TimezoneOption[] {
+  const list: TimezoneOption[] = []
+  for (let index = 0; index < RAW.length; index++) {
+    const item = RAW[index]
+    list.push({
+      value: index,
+      label: `(${formatGmt(item.offsetMinutes)}) ${item.name}`,
+      offsetMinutes: item.offsetMinutes,
+    } as TimezoneOption)
+  }
+  return list
+}
+
+export const TIMEZONE_OPTIONS: TimezoneOption[] = buildTimezoneOptionList()
+
+// 公历日期 -> 距 1970-01-01 的天数（Howard Hinnant civil 算法），month 取 1~12
+function daysFromCivil(year: number, month: number, day: number): number {
+  const y = month <= 2 ? year - 1 : year
+  const era = Math.floor(y / 400)
+  const yearOfEra = y - era * 400
+  const monthShifted = (month + 9) % 12
+  const dayOfYear = Math.floor((153 * monthShifted + 2) / 5) + day - 1
+  const dayOfEra = yearOfEra * 365 + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100) + dayOfYear
+  return era * 146097 + dayOfEra - 719468
+}
+
+// UTS 的 Date 无 getTimezoneOffset，iOS 也无 Date.UTC / getUTC*；
+// 这里把「本地时钟读数」当作 UTC 手算毫秒数，与真实时间戳相减即得 -getTimezoneOffset() 等价值
+export function getDeviceOffsetMinutes(): number {
+  const nowSec = Math.floor(Date.now() / 1000)
+  const now = new Date(nowSec * 1000)
+  const days = daysFromCivil(now.getFullYear(), now.getMonth() + 1, now.getDate())
+  const localAsUtcSec = days * 86400 + now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds()
+  return Math.round((localAsUtcSec - nowSec) / 60)
+}
+
+export function getDefaultTimezoneIndex(): number {
+  const offset = getDeviceOffsetMinutes()
+  const hit = TIMEZONE_OPTIONS.find((o: TimezoneOption): boolean => o.offsetMinutes == offset)
+  if (hit != null) return hit.value
+  const fallback = TIMEZONE_OPTIONS.find((o: TimezoneOption): boolean => o.offsetMinutes == DEFAULT_OFFSET_MINUTES)
+  return fallback != null ? fallback.value : 0
+}
+
+export function getTimezoneLabel(index: number): string {
+  if (index < 0 || index >= TIMEZONE_OPTIONS.length) return ''
+  return TIMEZONE_OPTIONS[index].label
+}
+
+export function wallClockToUtcMs(wallClockMs: number, timezoneIndex: number): number {
+  if (timezoneIndex < 0 || timezoneIndex >= TIMEZONE_OPTIONS.length) return wallClockMs
+  const tz = TIMEZONE_OPTIONS[timezoneIndex]
+  const deltaMinutes = getDeviceOffsetMinutes() - tz.offsetMinutes
+  return wallClockMs + deltaMinutes * MS_PER_MINUTE
+}
+
+export function utcToWallClockMs(utcMs: number, timezoneIndex: number): number {
+  if (timezoneIndex < 0 || timezoneIndex >= TIMEZONE_OPTIONS.length) return utcMs
+  const tz = TIMEZONE_OPTIONS[timezoneIndex]
+  const deltaMinutes = getDeviceOffsetMinutes() - tz.offsetMinutes
+  return utcMs - deltaMinutes * MS_PER_MINUTE
+}

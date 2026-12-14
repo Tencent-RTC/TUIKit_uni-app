@@ -1,0 +1,75 @@
+/**
+ * 节流工具（由 tuikit-atomic-x/utils/lodash.ts 的 throttle 迁移为 UTS，仅覆盖 tuikit-room 用到的无参回调场景）。
+ *
+ * 与 lodash 版差异：UTS 函数不能挂属性，返回值由 `fn.cancel()` 改为对象 { run, cancel, flush }；
+ * 调用节流函数用 `throttled.run()`，释放定时器用 `throttled.cancel()`。
+ */
+
+export type ThrottleOptions = {
+  /** 窗口起点是否立即执行，默认 true */
+  leading?: boolean
+  /** 窗口结束时是否补执行一次，默认 true */
+  trailing?: boolean
+}
+
+export type ThrottledAction = {
+  run: () => void
+  cancel: () => void
+  flush: () => void
+}
+
+const NO_TIMER = -1
+
+export function throttle(func: () => void, wait: number, options: ThrottleOptions | null = null): ThrottledAction {
+  const isLeading = options?.leading ?? true
+  const isTrailing = options?.trailing ?? true
+  let timerId: number = NO_TIMER
+  let hasPending = false
+
+  function clearWindowTimer(): void {
+    if (timerId != NO_TIMER) {
+      clearTimeout(timerId)
+      timerId = NO_TIMER
+    }
+  }
+
+  // 递归调用自身，必须用函数声明（const 箭头函数不能引用自己）
+  function startWindow(): void {
+    timerId = setTimeout((): void => {
+      timerId = NO_TIMER
+      if (isTrailing && hasPending) {
+        hasPending = false
+        func()
+        startWindow()
+      }
+    }, wait)
+  }
+
+  const run = (): void => {
+    if (timerId != NO_TIMER) {
+      hasPending = true
+      return
+    }
+    if (isLeading) {
+      hasPending = false
+      func()
+    } else {
+      hasPending = true
+    }
+    startWindow()
+  }
+
+  const cancel = (): void => {
+    clearWindowTimer()
+    hasPending = false
+  }
+
+  const flush = (): void => {
+    if (!hasPending) return
+    clearWindowTimer()
+    hasPending = false
+    func()
+  }
+
+  return { run: run, cancel: cancel, flush: flush } as ThrottledAction
+}

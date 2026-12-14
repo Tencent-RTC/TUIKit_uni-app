@@ -1,0 +1,120 @@
+<template>
+  <view v-if="visible" class="tuicallkit-audio-overlay">
+    <image class="tuicallkit-audio-overlay-backdrop" :src="avatarSrc" mode="aspectFill"></image>
+    <view class="tuicallkit-audio-overlay-mask"></view>
+    <view class="tuicallkit-audio-overlay-peer" :style="peerStyle">
+      <image class="tuicallkit-audio-overlay-avatar" :src="avatarSrc" mode="aspectFill"></image>
+      <text class="tuicallkit-audio-overlay-name">{{ calleeName }}</text>
+    </view>
+    <text class="tuicallkit-audio-overlay-tip" :style="callingStyle">{{ tt('call.calling') }}</text>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { type CallParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from './locales/index'
+import { getDefaultAvatarSrc } from '../../../../../../utils/icons'
+import { findPeer } from '../../../../../../utils/participants'
+import { getLocalProfile, loadMissingProfiles } from '../../../../../../utils/contactProfiles'
+
+registerLocale(zhCN, en)
+
+type WindowSize = {
+  width: number
+  height: number
+}
+
+withDefaults(defineProps<{
+  visible?: boolean
+}>(), {
+  visible: true
+})
+
+const callState = useCallState()
+const defaultAvatar: string = getDefaultAvatarSrc()
+
+function readWindowSize(): WindowSize {
+  try {
+    const info = uni.getSystemInfoSync()
+    return {
+      width: info.windowWidth > 0 ? info.windowWidth : 375,
+      height: info.windowHeight > 0 ? info.windowHeight : 0
+    } as WindowSize
+  } catch (e) {
+    return { width: 375, height: 0 } as WindowSize
+  }
+}
+
+const windowSize: WindowSize = readWindowSize()
+
+function convertRpxToPx(value: number): number {
+  return (value * windowSize.width) / 750
+}
+
+function getPeer(): CallParticipant | null {
+  return findPeer(callState.allParticipants.value, callState.selfInfo.value?.id ?? '')
+}
+
+function getPeerId(peer: CallParticipant | null): string {
+  if (peer != null && peer!.id.length > 0) return peer!.id
+  const call = callState.activeCall.value
+  if (call != null && call!.inviteeIds.length > 0) return call!.inviteeIds[0]
+  return ''
+}
+
+const calleeName = ref<string>('')
+const calleeAvatar = ref<string>('')
+
+function setCalleeProfile(): void {
+  const peer = getPeer()
+  const id = getPeerId(peer)
+  const cached = getLocalProfile(id)
+  calleeName.value = peer != null && peer!.name.length > 0
+    ? peer!.name
+    : (cached != null && cached!.name.length > 0 ? cached!.name : id)
+  calleeAvatar.value = peer != null && peer!.avatarURL.length > 0
+    ? peer!.avatarURL
+    : (cached != null ? cached!.avatar : '')
+}
+
+function loadCalleeProfile(): void {
+  setCalleeProfile()
+  const id = getPeerId(getPeer())
+  if (id.length > 0) {
+    loadMissingProfiles([id] as string[], (): void => {
+      setCalleeProfile()
+    })
+  }
+}
+
+watch(callState.allParticipants, (): void => {
+  loadCalleeProfile()
+}, { immediate: true })
+
+watch(callState.selfInfo, (): void => {
+  loadCalleeProfile()
+})
+
+watch(callState.activeCall, (): void => {
+  loadCalleeProfile()
+})
+
+const avatarSrc = computed<string>((): string => calleeAvatar.value.length > 0 ? calleeAvatar.value : defaultAvatar)
+
+const peerStyle = computed<string>((): string => {
+  const top = Math.max(0, windowSize.height * 0.44 - convertRpxToPx(146))
+  return 'top: ' + top.toString() + 'px;'
+})
+
+const callingStyle = computed<string>((): string => {
+  const top = Math.max(0, (windowSize.height * 569) / 852 - convertRpxToPx(20))
+  return 'top: ' + top.toString() + 'px;'
+})
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

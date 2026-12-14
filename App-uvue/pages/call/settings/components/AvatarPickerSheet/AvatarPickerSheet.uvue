@@ -1,0 +1,119 @@
+<template>
+  <view v-if="visible" class="sheet-mask" @click="close">
+    <view class="sheet-panel" @click.stop="blockTap">
+      <view class="sheet-bar">
+        <text class="sheet-title">{{ tt('call.settingsAvatarPickerTitle') }}</text>
+        <view class="sheet-action" @click="onAction">
+          <text :class="actionTextClass">{{ actionText }}</text>
+        </view>
+      </view>
+
+      <scroll-view class="avatar-scroll" scroll-y="true" :show-scrollbar="false">
+        <view class="avatar-grid">
+          <view v-for="cell in cells" :key="cell.url" class="avatar-cell" @click="selectAvatar(cell.url)">
+            <image :class="cell.imgClass" :src="cell.url" mode="aspectFill" />
+            <view v-if="cell.picked" class="avatar-badge">
+              <text class="avatar-badge-icon">✓</text>
+            </view>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { t, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { type CompletionHandler, useTUICallKit } from '@/uni_modules/callkit-uvue/index.uts'
+import { showToast } from '@/uni_modules/callkit-uvue/components/Common/CallToast/useCallToast.uts'
+
+type AvatarCell = {
+  url: string
+  picked: boolean
+  imgClass: string
+}
+
+const props = defineProps<{
+  visible: boolean
+  currentAvatar: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:visible', visible: boolean): void
+  (e: 'applied'): void
+}>()
+
+const loginState = useLoginState()
+const facade = useTUICallKit()
+
+const avatarURLs: string[] = []
+for (let n = 1; n <= 24; n++) {
+  avatarURLs.push('https://liteav.sdk.qcloud.com/app/res/picture/voiceroom/avatar/user_avatar' + n.toString() + '.png')
+}
+
+const picked = ref<string>('')
+
+watch((): boolean => {
+  return props.visible
+}, (open: boolean): void => {
+  if (open) picked.value = props.currentAvatar
+}, { immediate: true })
+
+const isChanged = computed<boolean>((): boolean => picked.value != props.currentAvatar)
+
+const actionText = computed<string>((): string => {
+  return isChanged.value ? t('call.sheetConfirm') : t('call.sheetCancel')
+})
+
+const actionTextClass = computed<string>((): string => {
+  return isChanged.value ? 'sheet-action-text' : 'sheet-action-text sheet-action-cancel'
+})
+
+const cells = computed<AvatarCell[]>((): AvatarCell[] => {
+  const result: AvatarCell[] = []
+  for (let i = 0; i < avatarURLs.length; i++) {
+    const url = avatarURLs[i]
+    const selected = url == picked.value
+    result.push({
+      url: url,
+      picked: selected,
+      imgClass: selected ? 'avatar-img avatar-img-on' : 'avatar-img'
+    } as AvatarCell)
+  }
+  return result
+})
+
+const close = (): void => {
+  emit('update:visible', false)
+}
+
+function selectAvatar(url: string): void {
+  picked.value = url
+}
+
+function onAction(): void {
+  if (!isChanged.value) {
+    close()
+    return
+  }
+  const profile = loginState.loginUserInfo.value
+  const nickname = profile != null ? (profile!.nickname ?? profile!.userID ?? '') : ''
+  const completion = {
+    onSuccess: (): void => {
+      showToast(t('call.settingsAvatarSetToast'))
+      emit('applied')
+    }
+  } as CompletionHandler
+  facade.setSelfInfo(nickname, picked.value, completion)
+  close()
+}
+
+function blockTap(): void {
+}
+</script>
+
+<style lang="scss">
+@import './AvatarPickerSheet.scss';
+</style>

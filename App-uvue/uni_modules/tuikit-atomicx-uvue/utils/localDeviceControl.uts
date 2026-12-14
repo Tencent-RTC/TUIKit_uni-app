@@ -1,0 +1,87 @@
+import { registerLocale, t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import {
+  useDeviceState,
+  ERROR_MIC_NO_PERMISSION,
+  ERROR_CAMERA_NO_PERMISSION,
+} from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { OpenLocalMicrophoneOptions, OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { clearPermissionState, getDevicePermission, shouldOpenSettings } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { MediaForegroundService } from '@/uni_modules/tuikit-atomicx-uvue/utils/foregroundService'
+
+type PermissionDevice = 'microphone' | 'camera'
+// success：已打开；denied：权限被拒；failed：其他失败（已回调 onError）
+export type DeviceOpenResult = 'success' | 'denied' | 'failed'
+export type DeviceOpenErrorHandler = (code: number, message: string) => void
+
+let isLocaleRegistered = false
+
+function ensureLocaleRegistered(): void {
+  if (isLocaleRegistered) return
+  isLocaleRegistered = true
+  const zhCN = new Map<string, string>()
+  zhCN.set('DevicePermission.MicDenied', '麦克风权限未开启，请在系统设置中允许访问麦克风')
+  zhCN.set('DevicePermission.CameraDenied', '摄像头权限未开启，请在系统设置中允许访问摄像头')
+  zhCN.set('DevicePermission.OpenSettings', '去设置')
+  zhCN.set('DevicePermission.Cancel', '取消')
+  const en = new Map<string, string>()
+  en.set('DevicePermission.MicDenied', 'Microphone access is not granted. Please allow microphone access in system settings')
+  en.set('DevicePermission.CameraDenied', 'Camera access is not granted. Please allow camera access in system settings')
+  en.set('DevicePermission.OpenSettings', 'Open Settings')
+  en.set('DevicePermission.Cancel', 'Cancel')
+  registerLocale(zhCN, en)
+}
+
+/** 弹“去系统设置”确认框，确认后跳系统设置页 */
+export function promptOpenSettings(device: PermissionDevice): void {
+  ensureLocaleRegistered()
+  uni.showModal({
+    content: t(device == 'microphone' ? 'DevicePermission.MicDenied' : 'DevicePermission.CameraDenied', null),
+    confirmText: t('DevicePermission.OpenSettings', null),
+    cancelText: t('DevicePermission.Cancel', null),
+    success: (result: ShowModalSuccess): void => {
+      if (!result.confirm) return
+      clearPermissionState()
+      uni.openAppAuthorizeSetting({})
+    },
+  })
+}
+
+/**
+ * 打开本地麦克风：先判权限，成功后启动前台服务。
+ * 权限被拒返回 denied（不回调 onError）；其他失败回调 onError 并返回 failed。
+ */
+export async function openMicrophone(onError: DeviceOpenErrorHandler): Promise<DeviceOpenResult> {
+  if (shouldOpenSettings('microphone')) return 'denied'
+  let result: DeviceOpenResult = 'success'
+  await useDeviceState().openLocalMicrophone({
+    fail: (errCode: number, errMsg: string): void => {
+      if (errCode == ERROR_MIC_NO_PERMISSION || getDevicePermission('microphone') != 'granted') {
+        result = 'denied'
+        return
+      }
+      result = 'failed'
+      onError(errCode, errMsg)
+    },
+  } as OpenLocalMicrophoneOptions)
+  if (result == 'success') MediaForegroundService.start()
+  return result
+}
+
+export async function openCamera(onError: DeviceOpenErrorHandler): Promise<DeviceOpenResult> {
+  if (shouldOpenSettings('camera')) return 'denied'
+  const deviceStore = useDeviceState()
+  let result: DeviceOpenResult = 'success'
+  await deviceStore.openLocalCamera({
+    isFront: deviceStore.isFrontCamera.value,
+    fail: (errCode: number, errMsg: string): void => {
+      if (errCode == ERROR_CAMERA_NO_PERMISSION || getDevicePermission('camera') != 'granted') {
+        result = 'denied'
+        return
+      }
+      result = 'failed'
+      onError(errCode, errMsg)
+    },
+  } as OpenLocalCameraOptions)
+  if (result == 'success') MediaForegroundService.start()
+  return result
+}

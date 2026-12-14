@@ -1,0 +1,129 @@
+<template>
+  <call-core-view
+    class="tuicallkit-render"
+    :style="renderStyle"
+    :layoutTemplate="layoutTemplate"
+    :participantAvatars="avatarsProp"
+    :volumeLevelIcons="volumeLevelIconsProp"
+    :networkQualityIcons="networkQualityIconsProp"
+    :waitingAnimation="waitingAnimation"
+    @viewtap="emitViewTap"
+    @captiontopchange="emitCaptionTopChange"
+  ></call-core-view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { type CallParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { downloadAvatar } from '../../../../../utils/avatarCache'
+import { getCallWaitingAnimation, getDefaultAvatarPath, getNetworkQualityIcons, getVolumeLevelIcons } from '../../../../../utils/icons'
+import { callLeaving } from '../../../../../utils/callLeaving'
+import { useIsMultiCall } from '../../../../../utils/callMultiMode'
+
+type AvatarEntry = {
+  id: string
+  url: string
+}
+
+const emit = defineEmits<{
+  (e: 'viewtap'): void
+  (e: 'captiontopchange', top: number): void
+}>()
+
+const callState = useCallState()
+const isMulti = useIsMultiCall()
+
+const renderStyle = ref<string>('width: 100%; height: 100%;')
+const localAvatars = ref<UTSJSONObject>({} as UTSJSONObject)
+const volumeLevelIcons = ref<UTSJSONObject>(getVolumeLevelIcons())
+const networkQualityIcons = ref<UTSJSONObject>(getNetworkQualityIcons())
+const waitingAnimation = ref<string>(getCallWaitingAnimation())
+
+let syncToken: number = 0
+
+const avatarsProp = computed<string>((): string => JSON.stringify(localAvatars.value))
+const volumeLevelIconsProp = computed<string>((): string => JSON.stringify(volumeLevelIcons.value))
+const networkQualityIconsProp = computed<string>((): string => JSON.stringify(networkQualityIcons.value))
+const layoutTemplate = computed<string>((): string => isMulti.value ? 'Grid' : 'Float')
+
+function emitViewTap(): void {
+  emit('viewtap')
+}
+
+function parseCaptionTop(event: any | null): number {
+  if (event == null) return 0
+  if (typeof event == 'number') return event as number
+  try {
+    const text = JSON.stringify(event) ?? ''
+    if (text.length == 0 || text == '{}') return 0
+    const root = JSON.parse<Map<string, any | null>>(text)
+    const detail = root?.get('detail')
+    if (typeof detail == 'number') return detail as number
+    const source = detail != null
+      ? JSON.parse<Map<string, any | null>>(JSON.stringify(detail) ?? '{}')
+      : root
+    const top = source?.get('top')
+    if (typeof top == 'number') return top as number
+  } catch (e) {
+  }
+  return 0
+}
+
+function emitCaptionTopChange(event: any | null): void {
+  const top = parseCaptionTop(event)
+  if (top > 0) {
+    emit('captiontopchange', top)
+  }
+}
+
+async function updateAvatars(participants: CallParticipant[]): Promise<void> {
+  syncToken++
+  const token = syncToken
+  if (callLeaving.value) return
+  const entries: AvatarEntry[] = [] as AvatarEntry[]
+  participants.forEach((participant: CallParticipant): void => {
+    if (participant.id.length > 0) {
+      entries.push({ id: participant.id, url: participant.avatarURL } as AvatarEntry)
+    }
+  })
+  const self = callState.selfInfo.value
+  if (self != null && self!.id.length > 0) {
+    const existing = entries.find((entry: AvatarEntry): boolean => entry.id == self!.id)
+    if (existing == null) {
+      entries.push({ id: self!.id, url: self!.avatarURL } as AvatarEntry)
+    }
+  }
+  const next: UTSJSONObject = {} as UTSJSONObject
+  if (entries.length == 0) {
+    localAvatars.value = next
+    return
+  }
+  const defaultPath = getDefaultAvatarPath()
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]
+    let path = defaultPath
+    if (entry.url.length > 0) {
+      const downloaded = await downloadAvatar(entry.url)
+      if (downloaded.length > 0) {
+        path = downloaded
+      }
+    }
+    next[entry.id] = path
+  }
+  if (callLeaving.value || token != syncToken) return
+  localAvatars.value = next
+}
+
+watch(callState.allParticipants, (list: CallParticipant[]): void => {
+  updateAvatars(list)
+}, { immediate: true })
+
+watch(callState.selfInfo, (): void => {
+  updateAvatars(callState.allParticipants.value)
+})
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

@@ -1,574 +1,806 @@
 /**
- * @module RoomState
- * 房间状态管理（由 tuikit-atomic-x/state/room/RoomState.ts 迁移为 UTS）。
- * 对齐 atomicx-core RoomStore，经 EngineBridge invoke / query / subscribe 交互。
+ * 房间状态管理。
  *
- * 与 TS 版的差异：
- * 1. 只实现教育场景已接入的能力：进房 / 离房 / 预约房间列表 / 预约成员 / 三个房间事件。
- *    创建房间、结束房间、录制控制、呼叫类 API 暂不迁移，需要时按同样范式补。
- * 2. RoomInfo 逐字段解析，不用 `getArray<RoomInfo>`：`recordingInfo` 需要可空，
- *    且嵌套对象在不同端可能是对象或 JSON 字符串两种形态。
- * 3. 事件订阅表用事件名字符串做 key，避免 UTS 枚举当 Map key 在 Kotlin 侧的类型问题。
+ * 提供房间生命周期、预约房间、呼叫等能力的统一入口，并通过响应式状态与事件订阅
+ * 暴露给业务层使用。
+ *
+ * @example
+ * import { useRoomState, RoomEvent, RoomTypeValue } from 'tuikit-atomic-x';
+ *
+ * const roomState = useRoomState();
+ * roomState.subscribeEvent(RoomEvent.onCallReceived, ({ roomInfo, call }) => {
+ *   console.log(`${call.caller.userName} 邀请加入 ${roomInfo.roomName}`);
+ * });
+ *
+ * await roomState.joinRoom({ roomID: '123456', roomType: RoomTypeValue.Standard });
  */
-import { ref, type Ref } from 'vue'
-import { invokeAtomicApi, subscribeAtomicEvent, setFramework } from '@/uni_modules/tuikit-atomicx-uvue'
-import { mergeListByModifyType } from '../../utils/listModifyUtils'
+
+import { ref, watch, effectScope, type Ref } from 'vue'
+import { setFramework, reportMetrics, invokeAtomicApi, subscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { useLoginState } from '../common/LoginState'
 import {
-  parseJsonObject,
-  readNestedArray,
-  readNestedObject,
-  readBoolean,
-  readNumber,
-  readString
-} from '../../utils/roomParsers'
-import {
-  GetScheduledAttendeesOptions,
+  IRoomState,
   GetScheduledRoomListOptions,
-  JoinRoomOptions,
-  RecordingInfo,
-  RecordingStatus,
+  GetScheduledRoomListResult,
+  GetScheduledAttendeesOptions,
+  GetScheduledAttendeesResult,
+  ScheduleRoomParams,
+  UpdateScheduledRoomParams,
+  ScheduledAttendeesParams,
+  CancelScheduledRoomParams,
+  CreateAndJoinRoomParams,
+  JoinRoomParams,
+  UpdateRoomInfoParams,
+  GetRoomInfoParams,
+  StartRecordingParams,
+  GetPendingCallsParams,
+  GetPendingCallsResult,
+  CallUserToRoomParams,
+  CancelCallParams,
+  AcceptCallParams,
+  RejectCallParams,
+} from './interface/room'
+import {
+  CallRejectionReasonValue,
+  CreateRoomOptions,
   RoomEvent,
+  RoomEventHandler,
   RoomEventPayload,
   RoomInfo,
-  RoomStatus,
+  RoomTypeValue,
   RoomUser,
-  ScheduledAttendeesResult,
-  ScheduledRoomListResult,
-  roomEventName
+  ScheduleRoomModifyFlagValue,
+  ScheduleRoomOptions,
+  UpdateRoomModifyFlagValue,
+  UpdateRoomOptions,
 } from '../../types/room/room'
+import { DeviceTypeValue } from '../../types/live/enumValues'
+import { mergeListByModifyType } from '../../utils/listModifyUtils'
+import {
+  cloneRoomInfo,
+  getJsonObjectList,
+  parseJsonObject,
+  parseNumberMap,
+  parseRoomCallList,
+  parseRoomCallOrNull,
+  parseRoomInfo,
+  parseRoomInfoList,
+  parseRoomInfoOrNull,
+  parseRoomUserList,
+  parseRoomUserOrNull,
+} from '../../utils/roomParseUtils'
+import { roomLifecycle } from './internal/roomLifecycle'
+import { KeyMetricsKey, reportKeyMetrics } from '../../utils/keyMetrics'
+import { ensureRoomParticipantState } from './RoomParticipantState'
 
-// 对齐 TS 版 COMPONENT_ROOM
-const COMPONENT_ROOM: number = 18
+const COMPONENT_ROOM = 18
+const GLOBAL_SCOPE_ID = ''
+const EMPTY_PARAMS_JSON = '{}'
+const DEFAULT_CALL_TIMEOUT_SECONDS = 30
 
-// RoomModule 的 id = roomID；RoomListModule 为全局 Module，id 传空串
-const GLOBAL_SCOPE_ID: string = ''
+// native API keys（RoomModule 的 id = roomID；RoomListModule 为全局 Module，id 传空串）
+type RoomApiKeyMap = {
+  CREATE_AND_JOIN_ROOM: string
+  JOIN_ROOM: string
+  LEAVE_ROOM: string
+  END_ROOM: string
+  UPDATE_ROOM_INFO: string
+  GET_ROOM_INFO: string
+  START_RECORDING: string
+  STOP_RECORDING: string
+  GET_SCHEDULED_ROOM_LIST: string
+  GET_SCHEDULED_ATTENDEES: string
+  SCHEDULE_ROOM: string
+  UPDATE_SCHEDULED_ROOM: string
+  ADD_SCHEDULED_ATTENDEES: string
+  REMOVE_SCHEDULED_ATTENDEES: string
+  CANCEL_SCHEDULED_ROOM: string
+  GET_PENDING_CALLS: string
+  CALL_USER_TO_ROOM: string
+  CANCEL_CALL: string
+  ACCEPT_CALL: string
+  REJECT_CALL: string
+}
 
-// RoomType.Standard，joinRoom 必传
-const ROOM_TYPE_STANDARD: number = 1
+const ApiKeys: RoomApiKeyMap = {
+  // 房间生命周期
+  CREATE_AND_JOIN_ROOM: 'RoomModule.createAndJoinRoom',
+  JOIN_ROOM: 'RoomModule.joinRoom',
+  LEAVE_ROOM: 'RoomModule.leaveRoom',
+  END_ROOM: 'RoomModule.endRoom',
+  UPDATE_ROOM_INFO: 'RoomModule.updateRoomInfo',
+  GET_ROOM_INFO: 'RoomListModule.getRoomInfo',
 
-const API_JOIN_ROOM: string = 'RoomModule.joinRoom'
-const API_LEAVE_ROOM: string = 'RoomModule.leaveRoom'
-const API_GET_ROOM_INFO: string = 'RoomListModule.getRoomInfo'
-const API_GET_SCHEDULED_ROOM_LIST: string = 'RoomListModule.getScheduledRoomList'
-const API_GET_SCHEDULED_ATTENDEES: string = 'RoomListModule.getScheduledAttendees'
+  // 云端录制
+  START_RECORDING: 'RoomModule.startRecording',
+  STOP_RECORDING: 'RoomModule.stopRecording',
 
-const CH_ROOM_STATE: string = 'RoomStore.stateChanged'
-const CH_ROOM_EVENT: string = 'RoomStore.event'
+  // 预约房间
+  GET_SCHEDULED_ROOM_LIST: 'RoomListModule.getScheduledRoomList',
+  GET_SCHEDULED_ATTENDEES: 'RoomListModule.getScheduledAttendees',
+  SCHEDULE_ROOM: 'RoomListModule.scheduleRoom',
+  UPDATE_SCHEDULED_ROOM: 'RoomListModule.updateScheduledRoom',
+  ADD_SCHEDULED_ATTENDEES: 'RoomListModule.addScheduledAttendees',
+  REMOVE_SCHEDULED_ATTENDEES: 'RoomListModule.removeScheduledAttendees',
+  CANCEL_SCHEDULED_ROOM: 'RoomListModule.cancelScheduledRoom',
 
-// ==================== 响应式状态 ====================
+  // 呼叫
+  GET_PENDING_CALLS: 'RoomModule.getPendingCalls',
+  CALL_USER_TO_ROOM: 'RoomModule.callUserToRoom',
+  CANCEL_CALL: 'RoomModule.cancelCall',
+  ACCEPT_CALL: 'RoomModule.acceptCall',
+  REJECT_CALL: 'RoomModule.rejectCall',
+}
 
-const currentRoom: Ref<RoomInfo | null> = ref<RoomInfo | null>(null)
+// native event / state channels
+type RoomChannelKeyMap = {
+  ROOM_EVENT: string
+  ROOM_STATE: string
+  PARTICIPANT_EVENT: string
+}
+
+const ChannelKeys: RoomChannelKeyMap = {
+  ROOM_EVENT: 'RoomStore.event',
+  ROOM_STATE: 'RoomStore.stateChanged',
+  PARTICIPANT_EVENT: 'RoomParticipantStore.event',
+}
+
+// roomID 为空视为空 RoomInfo（与 native RoomInfo.isEmpty 一致），不进入预约列表
+function hasRoomID(room: RoomInfo | null): boolean {
+  return room != null && room!.roomID.length > 0
+}
+
+// 响应式状态
 const scheduledRoomList: Ref<RoomInfo[]> = ref<RoomInfo[]>([] as RoomInfo[])
 const scheduledRoomListCursor: Ref<string> = ref<string>('')
+const currentRoom: Ref<RoomInfo | null> = ref<RoomInfo | null>(null)
 
-// ==================== 解析 ====================
+// 内部事件总线
+const listeners = new Map<RoomEvent, Set<RoomEventHandler>>()
+let observerRegistered = false
+let loginWatcherRegistered = false
 
-function emptyRoomUser(): RoomUser {
-  return { userID: '', userName: '', avatarURL: '' } as RoomUser
-}
-
-function parseRoomUser(source: UTSJSONObject | null): RoomUser {
-  if (source == null) {
-    return emptyRoomUser()
-  }
-  return {
-    userID: readString(source!, 'userID'),
-    userName: readString(source!, 'userName'),
-    avatarURL: readString(source!, 'avatarURL')
-  } as RoomUser
-}
-
-function parseRoomUserList(source: UTSJSONObject, key: string): RoomUser[] {
-  const raw = readNestedArray(source, key)
-  const result: RoomUser[] = []
-  if (raw == null) {
-    return result
-  }
-  raw!.forEach((item: UTSJSONObject) => {
-    result.push(parseRoomUser(item))
-  })
-  return result
-}
-
-function toRoomStatus(value: number): RoomStatus {
-  if (value == 1) return RoomStatus.Scheduled
-  if (value == 2) return RoomStatus.Running
-  return RoomStatus.None
-}
-
-function toRecordingStatus(value: number): RecordingStatus {
-  return value == 1 ? RecordingStatus.Recording : RecordingStatus.None
-}
-
-function parseRecordingInfo(source: UTSJSONObject): RecordingInfo | null {
-  const raw = readNestedObject(source, 'recordingInfo')
-  if (raw == null) {
-    return null
-  }
-  return {
-    status: toRecordingStatus(readNumber(raw!, 'status')),
-    operatorUser: parseRoomUser(readNestedObject(raw!, 'operatorUser')),
-    startTime: readNumber(raw!, 'startTime')
-  } as RecordingInfo
-}
-
-function parseRoomInfo(source: UTSJSONObject): RoomInfo {
-  return {
-    roomID: readString(source, 'roomID'),
-    roomName: readString(source, 'roomName'),
-    roomOwner: parseRoomUser(readNestedObject(source, 'roomOwner')),
-    createTime: readNumber(source, 'createTime'),
-    roomStatus: toRoomStatus(readNumber(source, 'roomStatus')),
-    scheduledStartTime: readNumber(source, 'scheduledStartTime'),
-    scheduledEndTime: readNumber(source, 'scheduledEndTime'),
-    scheduleAttendees: parseRoomUserList(source, 'scheduleAttendees'),
-    isAllMicrophoneDisabled: readBoolean(source, 'isAllMicrophoneDisabled'),
-    isAllCameraDisabled: readBoolean(source, 'isAllCameraDisabled'),
-    isAllMessageDisabled: readBoolean(source, 'isAllMessageDisabled'),
-    recordingInfo: parseRecordingInfo(source)
-  } as RoomInfo
-}
-
-function parseRoomInfoList(source: UTSJSONObject, key: string): RoomInfo[] {
-  const raw = readNestedArray(source, key)
-  const result: RoomInfo[] = []
-  if (raw == null) {
-    return result
-  }
-  raw!.forEach((item: UTSJSONObject) => {
-    result.push(parseRoomInfo(item))
-  })
-  return result
-}
-
-/**
- * 把新的 roomInfo 合并到 currentRoom，保留旧的预约字段。
- * native 的 currentRoom 推送不带预约信息，直接覆盖会把课表时间抹掉。
- */
-function mergeCurrentRoom(source: RoomInfo): RoomInfo {
-  const old = currentRoom.value
-  if (old == null) {
-    return source
-  }
-  return {
-    roomID: source.roomID,
-    roomName: source.roomName,
-    roomOwner: source.roomOwner,
-    createTime: source.createTime,
-    roomStatus: source.roomStatus,
-    scheduledStartTime: old!.scheduledStartTime,
-    scheduledEndTime: old!.scheduledEndTime,
-    scheduleAttendees: old!.scheduleAttendees,
-    isAllMicrophoneDisabled: source.isAllMicrophoneDisabled,
-    isAllCameraDisabled: source.isAllCameraDisabled,
-    isAllMessageDisabled: source.isAllMessageDisabled,
-    recordingInfo: source.recordingInfo
-  } as RoomInfo
-}
-
-// ==================== 事件总线 ====================
-
-type RoomEventHandler = (payload: RoomEventPayload) => void
-
-// key 为事件名字符串；value 用 Array 包装以满足 UTS Map 的泛型约束
-const eventHandlerMap: Map<string, Array<RoomEventHandler>> = new Map<string, Array<RoomEventHandler>>()
-
-function subscribeEvent(event: RoomEvent, handler: RoomEventHandler): void {
-  const key = roomEventName(event)
-  const existing = eventHandlerMap.get(key)
-  if (existing == null) {
-    eventHandlerMap.set(key, [handler])
-    return
-  }
-  existing!.push(handler)
-}
-
-function unsubscribeEvent(event: RoomEvent): void {
-  eventHandlerMap.delete(roomEventName(event))
-}
-
-function emit(eventName: string, payload: RoomEventPayload): void {
-  const handlers = eventHandlerMap.get(eventName)
-  if (handlers == null) {
-    return
-  }
-  handlers!.forEach((handler: RoomEventHandler) => {
-    try {
-      handler(payload)
-    } catch (e) {
-      console.error(`[RoomState] handler error (${eventName}):`, e)
-    }
-  })
-}
-
-function buildEventPayload(source: UTSJSONObject): RoomEventPayload {
-  const roomRaw = readNestedObject(source, 'roomInfo')
-  return {
-    roomInfo: roomRaw != null ? parseRoomInfo(roomRaw!) : null,
-    operator: parseRoomUser(readNestedObject(source, 'operator')),
-    reason: readNumber(source, 'reason')
-  } as RoomEventPayload
-}
-
-// ==================== 原生状态同步 ====================
-
-function applyRoomState(payload: UTSJSONObject): void {
-  const property = readString(payload, 'property')
-  if (property == 'currentRoom') {
-    const raw = readNestedObject(payload, 'currentRoom')
-    if (raw == null) {
-      currentRoom.value = null
-      return
-    }
-    const next = parseRoomInfo(raw!)
-    // roomID 为空视为无房间，与 native RoomInfo.isEmpty 一致
-    currentRoom.value = next.roomID.length > 0 ? mergeCurrentRoom(next) : null
-  } else if (property == 'scheduledRoomListCursor') {
-    scheduledRoomListCursor.value = readString(payload, 'scheduledRoomListCursor')
-  } else if (property == 'scheduledRoomList') {
-    const incoming = parseRoomInfoList(payload, 'scheduledRoomList')
-    scheduledRoomList.value = mergeListByModifyType<RoomInfo>(
-      scheduledRoomList.value,
-      incoming,
-      payload.getNumber('listModifyType'),
-      (item: RoomInfo): string => item.roomID
-    )
-  }
-}
-
-/**
- * 从预约列表移除某个房间。
- * 对齐 web 端 scheduleManager 的处理：房间结束 / 预约取消 / 被移出参会人都无条件剔除，
- * 不判断是否为当前房间，否则停在列表页的用户收不到更新。
- */
-function removeScheduledRoom(roomID: string): void {
-  if (roomID.length == 0) {
-    return
-  }
-  scheduledRoomList.value = scheduledRoomList.value.filter((item: RoomInfo): boolean => item.roomID != roomID)
-}
-
-function applyRoomEvent(payload: UTSJSONObject): void {
-  const type = readString(payload, 'type')
-  if (type == 'onRoomEnded') {
-    const built = buildEventPayload(payload)
-    const ended = built.roomInfo
-    if (ended != null) {
-      removeScheduledRoom(ended!.roomID)
-    }
-    emit('onRoomEnded', built)
-    currentRoom.value = null
-    return
-  }
-  if (type == 'onKickedFromRoom') {
-    currentRoom.value = null
-    return
-  }
-  if (type == 'onRecordingStarted' || type == 'onRecordingStopped') {
-    const built = buildEventPayload(payload)
-    const room = built.roomInfo
-    const cur = currentRoom.value
-    if (room != null && cur != null && cur!.roomID == room!.roomID) {
-      currentRoom.value = mergeCurrentRoom(room!)
-    }
-    emit(type, built)
-    return
-  }
-  if (type == 'onAddedToScheduledRoom') {
-    const built = buildEventPayload(payload)
-    const room = built.roomInfo
-    if (room != null) {
-      const exists: boolean = scheduledRoomList.value.some((item: RoomInfo): boolean => item.roomID == room!.roomID)
-      if (!exists) {
-        const merged: RoomInfo[] = []
-        scheduledRoomList.value.forEach((item: RoomInfo) => {
-          merged.push(item)
-        })
-        merged.push(room!)
-        scheduledRoomList.value = merged
+function invokeRoomApi(api: string, paramsJson: string, id: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    invokeAtomicApi(api, paramsJson, id, (code: number, message: string, dataJson: string) => {
+      if (code == 0) {
+        resolve(dataJson)
+      } else {
+        reject(new Error(`[RoomState] ${api} failed: code=${code}, message=${message}`))
       }
-    }
-    emit(type, built)
-    return
-  }
-  if (type == 'onRemovedFromScheduledRoom' || type == 'onScheduledRoomCancelled') {
-    const built = buildEventPayload(payload)
-    const room = built.roomInfo
-    if (room != null) {
-      removeScheduledRoom(room!.roomID)
-    }
-    emit(type, built)
-  }
+    })
+  })
 }
 
-let stateSubscriptionID: string = ''
-let eventSubscriptionID: string = ''
+function resetStateOnLoginChange(): void {
+  scheduledRoomList.value = [] as RoomInfo[]
+  scheduledRoomListCursor.value = ''
+  currentRoom.value = null
+  roomLifecycle.didLogout()
+}
 
-function bindEvent(): void {
-  if (stateSubscriptionID.length > 0) {
-    return
-  }
-  stateSubscriptionID = subscribeAtomicEvent(CH_ROOM_STATE, (id: string, jsonData: string) => {
+// 房间数据都属于当前登录用户：登出 / 换账号时一并清掉，避免新账号先看到上一个账号的数据。
+// 单例可能在某个页面的 setup 里首次创建，watch 必须放进独立 scope，否则会随那个页面卸载而被停掉。
+function observeLoginUser(): void {
+  if (loginWatcherRegistered) return
+  loginWatcherRegistered = true
+  const scope = effectScope(true)
+  scope.run(() => {
+    watch(
+      (): string | null => useLoginState().loginUserInfo.value?.userID ?? null,
+      (_userID: string | null, _prevUserID: string | null): void => {
+        resetStateOnLoginChange()
+      },
+      { flush: 'sync' },
+    )
+  })
+}
+
+function ensureObserver(): void {
+  if (observerRegistered) return
+  observerRegistered = true
+  subscribeAtomicEvent(ChannelKeys.ROOM_STATE, (_id: string, jsonData: string) => {
     const payload = parseJsonObject(jsonData)
     if (payload == null) return
     try {
-      applyRoomState(payload!)
+      handleStateChanged(payload!)
     } catch (e) {
       console.error('[RoomState] stateChanged error:', e)
     }
   })
-  eventSubscriptionID = subscribeAtomicEvent(CH_ROOM_EVENT, (id: string, jsonData: string) => {
+  subscribeAtomicEvent(ChannelKeys.ROOM_EVENT, (_id: string, jsonData: string) => {
     const payload = parseJsonObject(jsonData)
     if (payload == null) return
     try {
-      applyRoomEvent(payload!)
+      handleEvent(payload!)
     } catch (e) {
       console.error('[RoomState] event error:', e)
     }
   })
-}
-
-// ==================== 方法 ====================
-
-/**
- * native 的 joinRoom 不返回 roomInfo，currentRoom 由 RoomStore.stateChanged 推送；
- * 调用成功时若还没收到推送，主动 getRoomInfo 兜底。
- */
-function ensureCurrentRoom(roomID: string): Promise<void> {
-  return new Promise<void>((resolve) => {
-    const cur = currentRoom.value
-    if (cur != null && cur!.roomID == roomID) {
-      resolve()
-      return
+  subscribeAtomicEvent(ChannelKeys.PARTICIPANT_EVENT, (id: string, jsonData: string) => {
+    const payload = parseJsonObject(jsonData)
+    if (payload == null) return
+    try {
+      if ((payload!.getString('type') ?? '') == 'onAllDevicesDisabled') {
+        applyAllDevicesDisabled(id, payload!.getNumber('device'), payload!.getBoolean('disable') ?? false)
+      }
+    } catch (e) {
+      console.error('[RoomState] participant event error:', e)
     }
-    invokeAtomicApi(
-      API_GET_ROOM_INFO,
-      JSON.stringify({ roomID: roomID }) ?? '{}',
-      GLOBAL_SCOPE_ID,
-      (code: number, _message: string, data: string) => {
-        if (code == 0) {
-          const raw = parseJsonObject(data)
-          if (raw != null) {
-            currentRoom.value = mergeCurrentRoom(parseRoomInfo(raw!))
-          }
-        }
-        // 兜底失败不阻断进房，currentRoom 仍可由后续推送补齐
-        resolve()
-      }
-    )
   })
 }
 
-function joinRoom(options: JoinRoomOptions): Promise<void> {
-  setFramework(COMPONENT_ROOM)
-  bindEvent()
-  // roomType 必传，缺省时引擎不会回退到 Standard
-  const paramsJson: string = JSON.stringify({
-    roomID: options.roomID,
-    roomType: ROOM_TYPE_STANDARD,
-    password: ''
-  }) ?? '{}'
-  return new Promise<void>((resolve, reject) => {
-    invokeAtomicApi(
-      API_JOIN_ROOM,
-      paramsJson,
-      options.roomID,
-      (code: number, message: string, _data: string) => {
-        if (code != 0) {
-          reject(new Error(`[RoomState] joinRoom failed: code=${code}, message=${message}`))
-          return
-        }
-        ensureCurrentRoom(options.roomID).then((): void => {
-          resolve()
-        })
-      }
-    )
-  })
-}
-
-function leaveRoom(): Promise<void> {
+/** 全员禁用/启用设备：SDK 只发事件，currentRoom 上对应的 isAll*Disabled 需要在这里同步。 */
+function applyAllDevicesDisabled(roomID: string, device: number | null, disable: boolean): void {
   const cur = currentRoom.value
-  const prevRoomID = cur != null ? cur!.roomID : ''
-  return new Promise<void>((resolve, reject) => {
-    invokeAtomicApi(API_LEAVE_ROOM, '{}', prevRoomID, (code: number, message: string, _data: string) => {
-      if (code == 0) {
-        currentRoom.value = null
-        resolve()
-      } else {
-        reject(new Error(`[RoomState] leaveRoom failed: code=${code}, message=${message}`))
-      }
-    })
-  })
+  if (cur == null || device == null) return
+  if (roomID.length > 0 && cur!.roomID != roomID) return
+  const next = cloneRoomInfo(cur!)
+  if (device! == DeviceTypeValue.Microphone) next.isAllMicrophoneDisabled = disable
+  else if (device! == DeviceTypeValue.Camera) next.isAllCameraDisabled = disable
+  else if (device! == DeviceTypeValue.ScreenShare) next.isAllScreenShareDisabled = disable
+  else return
+  currentRoom.value = next
 }
 
-function getScheduledRoomList(options: GetScheduledRoomListOptions): Promise<ScheduledRoomListResult> {
-  bindEvent()
-  return new Promise<ScheduledRoomListResult>((resolve, reject) => {
-    invokeAtomicApi(
-      API_GET_SCHEDULED_ROOM_LIST,
-      JSON.stringify({ cursor: options.cursor }) ?? '{}',
-      GLOBAL_SCOPE_ID,
-      (code: number, message: string, data: string) => {
-        if (code != 0) {
-          reject(new Error(`[RoomState] getScheduledRoomList failed: code=${code}, message=${message}`))
-          return
-        }
-        const raw = parseJsonObject(data)
-        const list: RoomInfo[] = raw != null ? parseRoomInfoList(raw!, 'list') : ([] as RoomInfo[])
-        const cursor: string = raw != null ? readString(raw!, 'cursor') : ''
-        if (options.cursor.length == 0) {
-          scheduledRoomList.value = list
-        } else {
-          const existing = new Set<string>()
-          scheduledRoomList.value.forEach((item: RoomInfo) => {
-            existing.add(item.roomID)
-          })
-          const merged: RoomInfo[] = []
-          scheduledRoomList.value.forEach((item: RoomInfo) => {
-            merged.push(item)
-          })
-          list.forEach((item: RoomInfo) => {
-            if (!existing.has(item.roomID)) {
-              merged.push(item)
-            }
-          })
-          scheduledRoomList.value = merged
-        }
-        scheduledRoomListCursor.value = cursor
-        resolve({ scheduledRoomList: list, cursor: cursor } as ScheduledRoomListResult)
-      }
+/** RoomStore.stateChanged: { property, listModifyType?, <property>: data } */
+function handleStateChanged(payload: UTSJSONObject): void {
+  const property = payload.getString('property') ?? ''
+  if (property == 'currentRoom') {
+    // 仅同步当前房间到响应式状态，不参与进/退房编排（进/退房广播由主动调用路径触发）。
+    // roomID 为空视为无房间（与 native RoomInfo.isEmpty 一致）。
+    const next = parseRoomInfoOrNull(payload.getJSON('currentRoom'))
+    currentRoom.value = next != null && next!.roomID.length > 0 ? mergeCurrentRoom(next!) : null
+  } else if (property == 'scheduledRoomListCursor') {
+    scheduledRoomListCursor.value = payload.getString('scheduledRoomListCursor') ?? ''
+  } else if (property == 'scheduledRoomList') {
+    const incoming = parseRoomInfoList(getJsonObjectList(payload, 'scheduledRoomList')).filter((r: RoomInfo): boolean => hasRoomID(r))
+    scheduledRoomList.value = mergeListByModifyType<RoomInfo>(
+      scheduledRoomList.value,
+      incoming,
+      payload.getNumber('listModifyType'),
+      (r: RoomInfo): string => r.roomID,
     )
-  })
+  }
 }
 
-/**
- * 把拉到的预约成员合并进对应房间的 scheduleAttendees，并返回合并后的总数。
- * native 不再返回总数，以本地已合并数量为准。
- */
-function mergeScheduleAttendees(roomID: string, attendees: RoomUser[], isFirstPage: boolean): number {
-  let total = 0
-  const mergeInto = (old: RoomUser[]): RoomUser[] => {
-    const result: RoomUser[] = []
-    const seen = new Set<string>()
-    if (!isFirstPage) {
-      old.forEach((item: RoomUser) => {
-        if (!seen.has(item.userID)) {
-          seen.add(item.userID)
-          result.push(item)
-        }
-      })
+function buildRoomEventPayload(roomInfo: RoomInfo): RoomEventPayload {
+  return { roomInfo: roomInfo } as RoomEventPayload
+}
+
+/** RoomStore.event: { type, roomInfo?, call?, operator?, reason?, isAccepted?, extensionInfo? } */
+function handleEvent(payload: UTSJSONObject): void {
+  const type = payload.getString('type') ?? ''
+  const roomInfoOrNull = parseRoomInfoOrNull(payload.getJSON('roomInfo'))
+  const roomInfo: RoomInfo = roomInfoOrNull != null ? roomInfoOrNull! : parseRoomInfo(new UTSJSONObject())
+  const operator = parseRoomUserOrNull(payload.getJSON('operator'))
+  const call = parseRoomCallOrNull(payload.getJSON('call'))
+
+  if (type == 'onRoomEnded') {
+    // 被动离房：派发业务事件后广播 didLeaveRoom，触发子 state 清理。
+    emit(RoomEvent.onRoomEnded, buildRoomEventPayload(roomInfo))
+    const prevRoomID = roomInfoOrNull?.roomID ?? currentRoom.value?.roomID ?? ''
+    currentRoom.value = null
+    roomLifecycle.didLeaveRoom(prevRoomID)
+  } else if (type == 'onKickedFromRoom') {
+    const prevRoomID = roomInfoOrNull?.roomID ?? currentRoom.value?.roomID ?? ''
+    currentRoom.value = null
+    roomLifecycle.didLeaveRoom(prevRoomID)
+  } else if (type == 'onAddedToScheduledRoom') {
+    if (roomInfo.roomID.length > 0) addOrUpdateScheduledRoom(roomInfo)
+    emit(RoomEvent.onAddedToScheduledRoom, buildRoomEventPayload(roomInfo))
+  } else if (type == 'onRemovedFromScheduledRoom') {
+    if (roomInfo.roomID.length > 0) removeScheduledRoom(roomInfo.roomID)
+    emit(RoomEvent.onRemovedFromScheduledRoom, { roomInfo: roomInfo, operator: operator } as RoomEventPayload)
+  } else if (type == 'onScheduledRoomCancelled') {
+    if (roomInfo.roomID.length > 0) removeScheduledRoom(roomInfo.roomID)
+    // 当前已加入的房间被取消时吞掉事件，离房由 onRoomEnded 触发。
+    if (currentRoom.value?.roomID != roomInfoOrNull?.roomID) {
+      emit(RoomEvent.onScheduledRoomCancelled, { roomInfo: roomInfo, operator: operator } as RoomEventPayload)
     }
-    attendees.forEach((item: RoomUser) => {
-      if (!seen.has(item.userID)) {
-        seen.add(item.userID)
-        result.push(item)
-      }
-    })
-    return result
+  } else if (type == 'onScheduledRoomStartingSoon') {
+    emit(RoomEvent.onScheduledRoomStartingSoon, buildRoomEventPayload(roomInfo))
+  } else if (type == 'onCallReceived') {
+    emit(RoomEvent.onCallReceived, {
+      roomInfo: roomInfo,
+      call: call,
+      extensionInfo: payload.getString('extensionInfo'),
+    } as RoomEventPayload)
+  } else if (type == 'onCallCancelled') {
+    emit(RoomEvent.onCallCancelled, { roomInfo: roomInfo, call: call } as RoomEventPayload)
+  } else if (type == 'onCallTimeout') {
+    emit(RoomEvent.onCallTimeout, { roomInfo: roomInfo, call: call } as RoomEventPayload)
+  } else if (type == 'onCallAccepted') {
+    emit(RoomEvent.onCallAccepted, { roomInfo: roomInfo, call: call } as RoomEventPayload)
+  } else if (type == 'onCallRejected') {
+    emit(RoomEvent.onCallRejected, {
+      roomInfo: roomInfo,
+      call: call,
+      reason: payload.getNumber('reason'),
+    } as RoomEventPayload)
+  } else if (type == 'onCallHandledByOtherDevice') {
+    emit(RoomEvent.onCallHandledByOtherDevice, {
+      roomInfo: roomInfo,
+      isAccepted: payload.getBoolean('isAccepted'),
+    } as RoomEventPayload)
+  } else if (type == 'onCallRevokedByAdmin') {
+    emit(RoomEvent.onCallRevokedByAdmin, { roomInfo: roomInfo, call: call, operator: operator } as RoomEventPayload)
+  } else if (type == 'onRecordingStarted') {
+    applyRecordingInfo(roomInfo)
+    emit(RoomEvent.onRecordingStarted, { roomInfo: roomInfo, operator: operator } as RoomEventPayload)
+  } else if (type == 'onRecordingStopped') {
+    applyRecordingInfo(roomInfo)
+    emit(RoomEvent.onRecordingStopped, {
+      roomInfo: roomInfo,
+      operator: operator,
+      reason: payload.getNumber('reason'),
+    } as RoomEventPayload)
   }
+}
 
-  const list = scheduledRoomList.value
-  const next: RoomInfo[] = []
-  list.forEach((item: RoomInfo) => {
-    if (item.roomID != roomID) {
-      next.push(item)
-      return
-    }
-    const mergedAttendees = mergeInto(item.scheduleAttendees)
-    total = mergedAttendees.length
-    next.push({
-      roomID: item.roomID,
-      roomName: item.roomName,
-      roomOwner: item.roomOwner,
-      createTime: item.createTime,
-      roomStatus: item.roomStatus,
-      scheduledStartTime: item.scheduledStartTime,
-      scheduledEndTime: item.scheduledEndTime,
-      scheduleAttendees: mergedAttendees,
-      isAllMicrophoneDisabled: item.isAllMicrophoneDisabled,
-      isAllCameraDisabled: item.isAllCameraDisabled,
-      isAllMessageDisabled: item.isAllMessageDisabled,
-      recordingInfo: item.recordingInfo
-    } as RoomInfo)
+function applyRecordingInfo(roomInfo: RoomInfo): void {
+  const cur = currentRoom.value
+  if (cur == null || cur!.roomID != roomInfo.roomID) return
+  const next = cloneRoomInfo(cur!)
+  next.recordingInfo = roomInfo.recordingInfo
+  currentRoom.value = next
+}
+
+function mergeAttendeeList(base: RoomUser[] | null, attendees: RoomUser[], resetFirst: boolean): RoomUser[] {
+  const baseList: RoomUser[] = resetFirst ? ([] as RoomUser[]) : (base ?? ([] as RoomUser[]))
+  const existing = new Set<string>()
+  baseList.forEach((u: RoomUser) => {
+    existing.add(u.userID)
   })
-  scheduledRoomList.value = next
+  const added = attendees.filter((u: RoomUser): boolean => !existing.has(u.userID))
+  return baseList.concat(added)
+}
 
+function mergeScheduleAttendees(roomID: string, attendees: RoomUser[], resetFirst: boolean): number {
+  let total = 0
+  const list = scheduledRoomList.value
+  const idx = list.findIndex((r: RoomInfo): boolean => r.roomID == roomID)
+  if (idx >= 0) {
+    const merged = mergeAttendeeList(list[idx].scheduleAttendees, attendees, resetFirst)
+    total = merged.length
+    const nextRoom = cloneRoomInfo(list[idx])
+    nextRoom.scheduleAttendees = merged
+    const next = list.slice()
+    next[idx] = nextRoom
+    scheduledRoomList.value = next
+  }
   const cur = currentRoom.value
   if (cur != null && cur!.roomID == roomID) {
-    const mergedAttendees = mergeInto(cur!.scheduleAttendees)
-    total = mergedAttendees.length
-    currentRoom.value = {
-      roomID: cur!.roomID,
-      roomName: cur!.roomName,
-      roomOwner: cur!.roomOwner,
-      createTime: cur!.createTime,
-      roomStatus: cur!.roomStatus,
-      scheduledStartTime: cur!.scheduledStartTime,
-      scheduledEndTime: cur!.scheduledEndTime,
-      scheduleAttendees: mergedAttendees,
-      isAllMicrophoneDisabled: cur!.isAllMicrophoneDisabled,
-      isAllCameraDisabled: cur!.isAllCameraDisabled,
-      isAllMessageDisabled: cur!.isAllMessageDisabled,
-      recordingInfo: cur!.recordingInfo
-    } as RoomInfo
+    const merged = mergeAttendeeList(cur!.scheduleAttendees, attendees, resetFirst)
+    total = merged.length
+    const nextRoom = cloneRoomInfo(cur!)
+    nextRoom.scheduleAttendees = merged
+    currentRoom.value = nextRoom
   }
   return total
 }
 
-function getScheduledAttendees(options: GetScheduledAttendeesOptions): Promise<ScheduledAttendeesResult> {
-  return new Promise<ScheduledAttendeesResult>((resolve, reject) => {
-    invokeAtomicApi(
-      API_GET_SCHEDULED_ATTENDEES,
-      JSON.stringify({ roomID: options.roomID, cursor: options.cursor }) ?? '{}',
-      GLOBAL_SCOPE_ID,
-      (code: number, message: string, data: string) => {
-        if (code != 0) {
-          reject(new Error(`[RoomState] getScheduledAttendees failed: code=${code}, message=${message}`))
-          return
-        }
-        const raw = parseJsonObject(data)
-        const attendees: RoomUser[] = raw != null ? parseRoomUserList(raw!, 'list') : ([] as RoomUser[])
-        const cursor: string = raw != null ? readString(raw!, 'cursor') : ''
-        const total = mergeScheduleAttendees(options.roomID, attendees, options.cursor.length == 0)
-        resolve({ attendees: attendees, cursor: cursor, totalAttendeesCount: total } as ScheduledAttendeesResult)
-      }
-    )
+function addOrUpdateScheduledRoom(roomInfo: RoomInfo): void {
+  const list = scheduledRoomList.value
+  const idx = list.findIndex((r: RoomInfo): boolean => r.roomID == roomInfo.roomID)
+  const next = list.slice()
+  if (idx >= 0) {
+    next[idx] = roomInfo
+  } else {
+    next.push(roomInfo)
+  }
+  scheduledRoomList.value = next
+}
+
+function removeScheduledRoom(roomID: string): void {
+  const list = scheduledRoomList.value
+  const idx = list.findIndex((r: RoomInfo): boolean => r.roomID == roomID)
+  if (idx < 0) return
+  const next = list.slice()
+  next.splice(idx, 1)
+  scheduledRoomList.value = next
+}
+
+/** 合并新的 roomInfo 到 currentRoom，保留旧的预约相关字段。 */
+function mergeCurrentRoom(source: RoomInfo): RoomInfo {
+  const old = currentRoom.value
+  // 只在同一个房间内保留旧的预约字段；换房间时不能把上一个房间的残留带过来
+  if (old == null || old!.roomID != source.roomID) return source
+  const merged = cloneRoomInfo(source)
+  merged.scheduledStartTime = old!.scheduledStartTime
+  merged.scheduledEndTime = old!.scheduledEndTime
+  merged.scheduleAttendees = old!.scheduleAttendees
+  return merged
+}
+
+function putStringIfPresent(target: UTSJSONObject, key: string, value: string | null): void {
+  if (value != null) target[key] = value!
+}
+
+function putBooleanIfPresent(target: UTSJSONObject, key: string, value: boolean | null): void {
+  if (value != null) target[key] = value!
+}
+
+function putNumberIfPresent(target: UTSJSONObject, key: string, value: number | null): void {
+  if (value != null) target[key] = value!
+}
+
+function buildCreateRoomOptionsJson(options: CreateRoomOptions): UTSJSONObject {
+  const json = new UTSJSONObject()
+  putStringIfPresent(json, 'roomName', options.roomName)
+  putStringIfPresent(json, 'password', options.password)
+  putBooleanIfPresent(json, 'isAllMicrophoneDisabled', options.isAllMicrophoneDisabled)
+  putBooleanIfPresent(json, 'isAllCameraDisabled', options.isAllCameraDisabled)
+  putBooleanIfPresent(json, 'isAllScreenShareDisabled', options.isAllScreenShareDisabled)
+  putBooleanIfPresent(json, 'isAllMessageDisabled', options.isAllMessageDisabled)
+  return json
+}
+
+function buildScheduleRoomOptionsJson(options: ScheduleRoomOptions): UTSJSONObject {
+  const json = new UTSJSONObject()
+  putStringIfPresent(json, 'roomName', options.roomName)
+  putStringIfPresent(json, 'password', options.password)
+  json['scheduleStartTime'] = options.scheduleStartTime
+  json['scheduleEndTime'] = options.scheduleEndTime
+  putNumberIfPresent(json, 'reminderSecondsBeforeStart', options.reminderSecondsBeforeStart)
+  const attendees = options.scheduleAttendees
+  if (attendees != null) json['scheduleAttendees'] = attendees!
+  putBooleanIfPresent(json, 'isAllMicrophoneDisabled', options.isAllMicrophoneDisabled)
+  putBooleanIfPresent(json, 'isAllCameraDisabled', options.isAllCameraDisabled)
+  putBooleanIfPresent(json, 'isAllScreenShareDisabled', options.isAllScreenShareDisabled)
+  putBooleanIfPresent(json, 'isAllMessageDisabled', options.isAllMessageDisabled)
+  return json
+}
+
+function buildUpdateRoomOptionsJson(options: UpdateRoomOptions): UTSJSONObject {
+  const json = new UTSJSONObject()
+  putStringIfPresent(json, 'roomName', options.roomName)
+  putStringIfPresent(json, 'password', options.password)
+  return json
+}
+
+/* ============== 预约房间 ============== */
+async function getScheduledRoomList(options: GetScheduledRoomListOptions): Promise<GetScheduledRoomListResult> {
+  const dataJson = await invokeRoomApi(
+    ApiKeys.GET_SCHEDULED_ROOM_LIST,
+    JSON.stringify({ cursor: options.cursor }) ?? EMPTY_PARAMS_JSON,
+    GLOBAL_SCOPE_ID,
+  )
+  const data = parseJsonObject(dataJson)
+  const list = parseRoomInfoList(getJsonObjectList(data, 'list')).filter((r: RoomInfo): boolean => hasRoomID(r))
+  const cursor = data != null ? (data!.getString('cursor') ?? '') : ''
+  if (options.cursor.length == 0) {
+    scheduledRoomList.value = list
+  } else {
+    const existing = new Set<string>()
+    scheduledRoomList.value.forEach((r: RoomInfo) => {
+      existing.add(r.roomID)
+    })
+    scheduledRoomList.value = scheduledRoomList.value.concat(list.filter((r: RoomInfo): boolean => !existing.has(r.roomID)))
+  }
+  scheduledRoomListCursor.value = cursor
+  return { scheduledRoomList: list, cursor: cursor } as GetScheduledRoomListResult
+}
+
+async function getScheduledAttendees(options: GetScheduledAttendeesOptions): Promise<GetScheduledAttendeesResult> {
+  const dataJson = await invokeRoomApi(
+    ApiKeys.GET_SCHEDULED_ATTENDEES,
+    JSON.stringify({ roomID: options.roomID, cursor: options.cursor }) ?? EMPTY_PARAMS_JSON,
+    GLOBAL_SCOPE_ID,
+  )
+  const data = parseJsonObject(dataJson)
+  const attendees = parseRoomUserList(getJsonObjectList(data, 'list'))
+  // native 不再返回总数，以本地已合并的参会人数量作为 totalAttendeesCount
+  const totalAttendeesCount = mergeScheduleAttendees(options.roomID, attendees, options.cursor.length == 0)
+  return {
+    attendees: attendees,
+    cursor: data != null ? (data!.getString('cursor') ?? '') : '',
+    totalAttendeesCount: totalAttendeesCount,
+  } as GetScheduledAttendeesResult
+}
+
+async function scheduleRoom(options: ScheduleRoomParams): Promise<void> {
+  await invokeRoomApi(
+    ApiKeys.SCHEDULE_ROOM,
+    JSON.stringify({ roomID: options.roomID, options: buildScheduleRoomOptionsJson(options.options) }) ?? EMPTY_PARAMS_JSON,
+    GLOBAL_SCOPE_ID,
+  )
+}
+
+async function updateScheduledRoom(options: UpdateScheduledRoomParams): Promise<void> {
+  // 与 native 一致：modifyFlag 为按位或后的单个值，作为 modifyFlagList 的唯一元素下发（引擎侧逐项按位或）。
+  // 未显式指定时沿用既有推断：开始/结束时间必改，roomName 仅在传入时修改。
+  const modifyFlag: number = options.modifyFlag ??
+    (ScheduleRoomModifyFlagValue.ScheduleStartTime |
+      ScheduleRoomModifyFlagValue.ScheduleEndTime |
+      (options.options.roomName != null ? ScheduleRoomModifyFlagValue.RoomName : 0))
+  await invokeRoomApi(
+    ApiKeys.UPDATE_SCHEDULED_ROOM,
+    JSON.stringify({
+      roomID: options.roomID,
+      options: buildScheduleRoomOptionsJson(options.options),
+      modifyFlagList: [modifyFlag],
+    }) ?? EMPTY_PARAMS_JSON,
+    GLOBAL_SCOPE_ID,
+  )
+}
+
+async function addScheduledAttendees(options: ScheduledAttendeesParams): Promise<void> {
+  await invokeRoomApi(
+    ApiKeys.ADD_SCHEDULED_ATTENDEES,
+    JSON.stringify({ roomID: options.roomID, userIDList: options.userIDList }) ?? EMPTY_PARAMS_JSON,
+    GLOBAL_SCOPE_ID,
+  )
+}
+
+async function removeScheduledAttendees(options: ScheduledAttendeesParams): Promise<void> {
+  await invokeRoomApi(
+    ApiKeys.REMOVE_SCHEDULED_ATTENDEES,
+    JSON.stringify({ roomID: options.roomID, userIDList: options.userIDList }) ?? EMPTY_PARAMS_JSON,
+    GLOBAL_SCOPE_ID,
+  )
+}
+
+async function cancelScheduledRoom(options: CancelScheduledRoomParams): Promise<void> {
+  await invokeRoomApi(
+    ApiKeys.CANCEL_SCHEDULED_ROOM,
+    JSON.stringify({ roomID: options.roomID }) ?? EMPTY_PARAMS_JSON,
+    GLOBAL_SCOPE_ID,
+  )
+}
+
+/* ============== 房间生命周期 ============== */
+
+async function fetchRoomInfoOrNull(roomID: string): Promise<RoomInfo | null> {
+  const dataJson = await invokeRoomApi(
+    ApiKeys.GET_ROOM_INFO,
+    JSON.stringify({ roomID: roomID }) ?? EMPTY_PARAMS_JSON,
+    GLOBAL_SCOPE_ID,
+  )
+  return parseRoomInfoOrNull(parseJsonObject(dataJson))
+}
+
+/**
+ * native 的 createAndJoinRoom / joinRoom 不返回 roomInfo，currentRoom 通过 RoomStore.stateChanged 推送；
+ * 若调用成功时尚未收到推送，则主动 getRoomInfo 兜底。
+ */
+async function ensureCurrentRoom(roomID: string): Promise<RoomInfo | null> {
+  const cur = currentRoom.value
+  if (cur != null && cur!.roomID == roomID) return cur
+  const data = await fetchRoomInfoOrNull(roomID)
+  if (data != null) currentRoom.value = mergeCurrentRoom(data!)
+  return currentRoom.value ?? data
+}
+
+async function createAndJoinRoom(options: CreateAndJoinRoomParams): Promise<void> {
+  setFramework(COMPONENT_ROOM)
+  reportKeyMetrics(KeyMetricsKey.T_METRICS_STATE_API_CREATE_ROOM_COUNT)
+  roomLifecycle.beforeEnterRoom(options.roomID)
+  await invokeRoomApi(
+    ApiKeys.CREATE_AND_JOIN_ROOM,
+    JSON.stringify({
+      roomID: options.roomID,
+      roomType: options.roomType ?? RoomTypeValue.Standard,
+      options: buildCreateRoomOptionsJson(options.options),
+    }) ?? EMPTY_PARAMS_JSON,
+    options.roomID,
+  )
+  // 先落地 currentRoom，再广播 afterEnterRoom，让子 state 拿到最新 currentRoom。
+  const room = await ensureCurrentRoom(options.roomID)
+  if (room != null) roomLifecycle.afterEnterRoom(room!)
+}
+
+async function joinRoom(options: JoinRoomParams): Promise<void> {
+  setFramework(COMPONENT_ROOM)
+  reportKeyMetrics(KeyMetricsKey.T_METRICS_STATE_API_JOIN_ROOM_COUNT)
+  roomLifecycle.beforeEnterRoom(options.roomID)
+  await invokeRoomApi(
+    ApiKeys.JOIN_ROOM,
+    JSON.stringify({
+      roomID: options.roomID,
+      roomType: options.roomType ?? RoomTypeValue.Standard,
+      password: options.password ?? '',
+    }) ?? EMPTY_PARAMS_JSON,
+    options.roomID,
+  )
+  const room = await ensureCurrentRoom(options.roomID)
+  if (room != null) roomLifecycle.afterEnterRoom(room!)
+}
+
+async function leaveRoom(): Promise<void> {
+  const prevRoomID = currentRoom.value?.roomID ?? ''
+  if (prevRoomID == '') return
+  await invokeRoomApi(ApiKeys.LEAVE_ROOM, EMPTY_PARAMS_JSON, prevRoomID)
+  currentRoom.value = null
+  roomLifecycle.didLeaveRoom(prevRoomID)
+}
+
+async function endRoom(): Promise<void> {
+  const prevRoomID = currentRoom.value?.roomID ?? ''
+  if (prevRoomID == '') return
+  await invokeRoomApi(ApiKeys.END_ROOM, EMPTY_PARAMS_JSON, prevRoomID)
+  currentRoom.value = null
+  roomLifecycle.didLeaveRoom(prevRoomID)
+}
+
+async function updateRoomInfo(options: UpdateRoomInfoParams): Promise<void> {
+  // 与 native 一致：modifyFlag 为按位或后的单个值。未显式指定时按已传入的字段推断。
+  const modifyFlag: number = options.modifyFlag ??
+    ((options.options.roomName != null ? UpdateRoomModifyFlagValue.RoomName : 0) |
+      (options.options.password != null ? UpdateRoomModifyFlagValue.Password : 0))
+  if (modifyFlag == 0) return
+  await invokeRoomApi(
+    ApiKeys.UPDATE_ROOM_INFO,
+    JSON.stringify({
+      roomID: options.roomID,
+      options: buildUpdateRoomOptionsJson(options.options),
+      modifyFlagList: [modifyFlag],
+    }) ?? EMPTY_PARAMS_JSON,
+    options.roomID,
+  )
+}
+
+async function getRoomInfo(options: GetRoomInfoParams): Promise<RoomInfo> {
+  const data = await fetchRoomInfoOrNull(options.roomID)
+  if (data == null) {
+    throw new Error(`[RoomState] ${ApiKeys.GET_ROOM_INFO} failed: empty response`)
+  }
+  return data!
+}
+
+async function startRecording(_options: StartRecordingParams | null): Promise<void> {
+  reportKeyMetrics(KeyMetricsKey.T_METRICS_STATE_API_START_RECORDING_COUNT)
+  await invokeRoomApi(ApiKeys.START_RECORDING, EMPTY_PARAMS_JSON, currentRoom.value?.roomID ?? '')
+}
+
+async function stopRecording(): Promise<void> {
+  reportKeyMetrics(KeyMetricsKey.T_METRICS_STATE_API_STOP_RECORDING_COUNT)
+  await invokeRoomApi(ApiKeys.STOP_RECORDING, EMPTY_PARAMS_JSON, currentRoom.value?.roomID ?? '')
+}
+
+/* ============== 呼叫 ============== */
+async function getPendingCalls(options: GetPendingCallsParams): Promise<GetPendingCallsResult> {
+  const dataJson = await invokeRoomApi(
+    ApiKeys.GET_PENDING_CALLS,
+    JSON.stringify({ roomID: options.roomID, cursor: options.cursor }) ?? EMPTY_PARAMS_JSON,
+    options.roomID,
+  )
+  const data = parseJsonObject(dataJson)
+  return {
+    calls: parseRoomCallList(getJsonObjectList(data, 'list')),
+    cursor: data != null ? (data!.getString('cursor') ?? '') : '',
+  } as GetPendingCallsResult
+}
+
+async function callUserToRoom(options: CallUserToRoomParams): Promise<Map<string, number>> {
+  const dataJson = await invokeRoomApi(
+    ApiKeys.CALL_USER_TO_ROOM,
+    JSON.stringify({
+      roomID: options.roomID,
+      userIDList: options.userIDList,
+      timeout: options.timeout ?? DEFAULT_CALL_TIMEOUT_SECONDS,
+      extensionInfo: options.extensionInfo ?? '',
+    }) ?? EMPTY_PARAMS_JSON,
+    options.roomID,
+  )
+  const data = parseJsonObject(dataJson)
+  return parseNumberMap(data != null ? data!.getJSON('result') : null)
+}
+
+async function cancelCall(options: CancelCallParams): Promise<void> {
+  await invokeRoomApi(
+    ApiKeys.CANCEL_CALL,
+    JSON.stringify({ roomID: options.roomID, userIDList: options.userIDList }) ?? EMPTY_PARAMS_JSON,
+    options.roomID,
+  )
+}
+
+async function acceptCall(options: AcceptCallParams): Promise<void> {
+  await invokeRoomApi(
+    ApiKeys.ACCEPT_CALL,
+    JSON.stringify({ roomID: options.roomID }) ?? EMPTY_PARAMS_JSON,
+    options.roomID,
+  )
+}
+
+async function rejectCall(options: RejectCallParams): Promise<void> {
+  await invokeRoomApi(
+    ApiKeys.REJECT_CALL,
+    JSON.stringify({
+      roomID: options.roomID,
+      reason: options.reason ?? CallRejectionReasonValue.Rejected,
+    }) ?? EMPTY_PARAMS_JSON,
+    options.roomID,
+  )
+}
+
+/* ============== 事件订阅 ============== */
+function subscribeEvent(event: RoomEvent, handler: RoomEventHandler): void {
+  let handlers = listeners.get(event)
+  if (handlers == null) {
+    handlers = new Set<RoomEventHandler>()
+    listeners.set(event, handlers!)
+  }
+  handlers!.add(handler)
+}
+
+function unsubscribeEvent(event: RoomEvent, handler: RoomEventHandler): void {
+  const handlers = listeners.get(event)
+  if (handlers == null) return
+  handlers!.delete(handler)
+  if (handlers!.size == 0) listeners.delete(event)
+}
+
+function emit(event: RoomEvent, payload: RoomEventPayload): void {
+  const handlers = listeners.get(event)
+  if (handlers == null || handlers!.size == 0) return
+  // 回调内可能反向 unsubscribe，遍历快照避免并发修改集合
+  const snapshot: RoomEventHandler[] = []
+  handlers!.forEach((handler: RoomEventHandler) => {
+    snapshot.push(handler)
+  })
+  snapshot.forEach((handler: RoomEventHandler) => {
+    try {
+      handler(payload)
+    } catch (e) {
+      console.error(`[RoomState] event handler error: ${event}`, e)
+    }
   })
 }
 
-// ==================== Hook ====================
-
-export type RoomStateExports = {
-  currentRoom: Ref<RoomInfo | null>
-  scheduledRoomList: Ref<RoomInfo[]>
-  scheduledRoomListCursor: Ref<string>
-  subscribeEvent: (event: RoomEvent, handler: RoomEventHandler) => void
-  unsubscribeEvent: (event: RoomEvent) => void
-  joinRoom: (options: JoinRoomOptions) => Promise<void>
-  leaveRoom: () => Promise<void>
-  getScheduledRoomList: (options: GetScheduledRoomListOptions) => Promise<ScheduledRoomListResult>
-  getScheduledAttendees: (options: GetScheduledAttendeesOptions) => Promise<ScheduledAttendeesResult>
-}
-
-export function useRoomState(): RoomStateExports {
-  bindEvent()
+function createRoomState(): IRoomState {
   return {
-    currentRoom: currentRoom,
     scheduledRoomList: scheduledRoomList,
     scheduledRoomListCursor: scheduledRoomListCursor,
-    subscribeEvent: (event: RoomEvent, handler: RoomEventHandler): void => { subscribeEvent(event, handler); },
-    unsubscribeEvent: (event: RoomEvent): void => { unsubscribeEvent(event); },
-    joinRoom: (options: JoinRoomOptions): Promise<void> => { return joinRoom(options); },
-    leaveRoom: (): Promise<void> => { return leaveRoom(); },
-    getScheduledRoomList: (options: GetScheduledRoomListOptions): Promise<ScheduledRoomListResult> => { return getScheduledRoomList(options); },
-    getScheduledAttendees: (options: GetScheduledAttendeesOptions): Promise<ScheduledAttendeesResult> => { return getScheduledAttendees(options); }
-  } as RoomStateExports
+    currentRoom: currentRoom,
+    getScheduledRoomList: (options: GetScheduledRoomListOptions): Promise<GetScheduledRoomListResult> => { return getScheduledRoomList(options) },
+    getScheduledAttendees: (options: GetScheduledAttendeesOptions): Promise<GetScheduledAttendeesResult> => { return getScheduledAttendees(options) },
+    scheduleRoom: (options: ScheduleRoomParams): Promise<void> => { return scheduleRoom(options) },
+    updateScheduledRoom: (options: UpdateScheduledRoomParams): Promise<void> => { return updateScheduledRoom(options) },
+    addScheduledAttendees: (options: ScheduledAttendeesParams): Promise<void> => { return addScheduledAttendees(options) },
+    removeScheduledAttendees: (options: ScheduledAttendeesParams): Promise<void> => { return removeScheduledAttendees(options) },
+    cancelScheduledRoom: (options: CancelScheduledRoomParams): Promise<void> => { return cancelScheduledRoom(options) },
+    createAndJoinRoom: (options: CreateAndJoinRoomParams): Promise<void> => { return createAndJoinRoom(options) },
+    joinRoom: (options: JoinRoomParams): Promise<void> => { return joinRoom(options) },
+    leaveRoom: (): Promise<void> => { return leaveRoom() },
+    endRoom: (): Promise<void> => { return endRoom() },
+    updateRoomInfo: (options: UpdateRoomInfoParams): Promise<void> => { return updateRoomInfo(options) },
+    getRoomInfo: (options: GetRoomInfoParams): Promise<RoomInfo> => { return getRoomInfo(options) },
+    startRecording: (options: StartRecordingParams | null): Promise<void> => { return startRecording(options) },
+    stopRecording: (): Promise<void> => { return stopRecording() },
+    getPendingCalls: (options: GetPendingCallsParams): Promise<GetPendingCallsResult> => { return getPendingCalls(options) },
+    callUserToRoom: (options: CallUserToRoomParams): Promise<Map<string, number>> => { return callUserToRoom(options) },
+    cancelCall: (options: CancelCallParams): Promise<void> => { return cancelCall(options) },
+    acceptCall: (options: AcceptCallParams): Promise<void> => { return acceptCall(options) },
+    rejectCall: (options: RejectCallParams): Promise<void> => { return rejectCall(options) },
+    subscribeEvent: (event: RoomEvent, handler: RoomEventHandler): void => { subscribeEvent(event, handler) },
+    unsubscribeEvent: (event: RoomEvent, handler: RoomEventHandler): void => { unsubscribeEvent(event, handler) },
+  } as IRoomState
 }
 
-/** 供 RoomParticipantState 等同作用域 state 读取当前 roomID。 */
-export function getCurrentRoomID(): string {
-  const cur = currentRoom.value
-  return cur != null ? cur!.roomID : ''
+let _instance: IRoomState | null = null
+
+/**
+ * 获取 Room 状态管理单例。
+ *
+ * @example
+ * import { useRoomState, RoomEvent } from 'tuikit-atomic-x';
+ *
+ * const roomState = useRoomState();
+ * roomState.subscribeEvent(RoomEvent.onRoomEnded, ({ roomInfo }) => {
+ *   console.log('房间已结束', roomInfo.roomID);
+ * });
+ */
+export function useRoomState(): IRoomState {
+  // 确保 RoomParticipantState 在进/退房广播前完成生命周期自注册。
+  ensureRoomParticipantState()
+  ensureObserver()
+  observeLoginUser()
+  if (_instance == null) {
+    _instance = createRoomState()
+  }
+  reportMetrics('ROOM_STATE')
+  return _instance!
 }
 
 export default useRoomState

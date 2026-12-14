@@ -1,0 +1,248 @@
+<template>
+  <view class="participant-action-popup">
+    <RoomPopup :visible="isPopupVisible" contentHeight="AUTO" @dismiss="hide">
+      <view class="participant-action-popup__container">
+        <view v-for="(item, index) in actionItems" :key="index">
+          <view v-if="item.isDivider" class="participant-action-popup__divider"></view>
+          <view
+            v-else
+            class="participant-action-popup__row"
+            :class="{ 'participant-action-popup__row--pressed': pressedIndex == index }"
+            @tap="selectAction(item)"
+            @touchstart="pressedIndex = index"
+            @touchend="pressedIndex = -1"
+            @touchcancel="pressedIndex = -1"
+          >
+            <RoomIcon class="participant-action-popup__icon" :src="item.iconSrc" />
+            <text class="participant-action-popup__label" :class="{ 'participant-action-popup__label--danger': item.isDanger }">{{ item.label }}</text>
+          </view>
+        </view>
+      </view>
+    </RoomPopup>
+
+    <RoomDialog
+      :model-value="isConfirmVisible"
+      :title="confirmTitle"
+      :message="confirmMessage"
+      :primary-button-text="confirmButtonText"
+      :primary-button-variant="confirmButtonVariant"
+      :secondary-button-text="t('common.cancel', null)"
+      @update:modelValue="syncConfirmVisible"
+      @primaryClick="handleConfirm"
+    >
+      <template #contentView>
+        <view
+          v-if="hasConfirmInput"
+          class="participant-action-popup__input-box"
+          :class="{ 'participant-action-popup__input-box--focused': isRenameInputFocused }"
+        >
+          <input
+            ref="renameInput"
+            class="participant-action-popup__input"
+            :focus="isRenameInputFocused"
+            :value="renameText"
+            :maxlength="nameMaxLength"
+            :placeholder="t('Participants.RenamePlaceholder', null)"
+            :placeholder-style="PLACEHOLDER_STYLE"
+            confirm-type="done"
+            @input="handleRenameInput"
+            @focus="isRenameInputFocused = true"
+            @blur="isRenameInputFocused = false"
+          />
+        </view>
+      </template>
+    </RoomDialog>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { nextTick, ref, watch } from 'vue'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { RoomParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { PLACEHOLDER_STYLE } from '@/uni_modules/roomkit-uvue/constants/common'
+
+import type { Variant } from '@/uni_modules/roomkit-uvue/constants/base'
+import RoomDialog from '@/uni_modules/roomkit-uvue/components/base/Dialog/index.uvue'
+import RoomPopup from '@/uni_modules/roomkit-uvue/components/base/Popup/index.uvue'
+import { NAME_MAX_LENGTH } from '@/uni_modules/roomkit-uvue/constants/participants'
+import { useParticipantAdmin } from '@/uni_modules/roomkit-uvue/hooks/useParticipantAdmin'
+import type { ParticipantAdminCallbacks } from '@/uni_modules/roomkit-uvue/hooks/useParticipantAdmin'
+import type { ActionItem, ConfirmDialogOptions } from '@/uni_modules/roomkit-uvue/types/participants'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+const nameMaxLength: number = NAME_MAX_LENGTH
+
+const { participantList, localParticipant } = useRoomParticipantState()
+
+const isPopupVisible = ref<boolean>(false)
+const pressedIndex = ref<number>(-1)
+const isRenameInputFocused = ref<boolean>(false)
+const renameInput = ref<UniInputElement | null>(null)
+
+const isConfirmVisible = ref<boolean>(false)
+const hasConfirmInput = ref<boolean>(false)
+const confirmTitle = ref<string>('')
+const confirmMessage = ref<string>('')
+const confirmButtonText = ref<string>('')
+const confirmButtonVariant = ref<Variant>('PRIMARY')
+
+const confirmAction = ref<() => void>((): void => {})
+
+const { renameText, actionItems, canManageTarget, isConfirmValid, showActions } = useParticipantAdmin({
+  requestConfirm: (options: ConfirmDialogOptions): void => {
+    confirmTitle.value = options.title
+    confirmMessage.value = options.message
+    confirmButtonText.value = options.confirmText
+    confirmButtonVariant.value = options.isDanger == true ? 'DANGER' : 'PRIMARY'
+    hasConfirmInput.value = options.hasContentView == true
+    confirmAction.value = options.onConfirm
+    isConfirmVisible.value = true
+    isRenameInputFocused.value = false
+    nextTick((): void => {
+      isRenameInputFocused.value = true
+      const input = renameInput.value
+      if (input != null) input.focus()
+    })
+  },
+} as ParticipantAdminCallbacks)
+
+function show(target: RoomParticipant): void {
+  if (!showActions(target)) return
+  isPopupVisible.value = true
+}
+
+function hide(): void {
+  isPopupVisible.value = false
+}
+
+const selectAction = (item: ActionItem): void => {
+  hide()
+  item.onClick()
+}
+
+function handleRenameInput(event: UniInputEvent): void {
+  renameText.value = event.detail.value
+}
+
+function blurRenameInput(): void {
+  const input = renameInput.value
+  if (input != null) input.blur()
+}
+
+function handleConfirm(): void {
+  isRenameInputFocused.value = false
+  blurRenameInput()
+  confirmAction.value()
+}
+
+function syncConfirmVisible(isVisible: boolean): void {
+  isConfirmVisible.value = isVisible
+  if (!isVisible) {
+    isRenameInputFocused.value = false
+    blurRenameInput()
+    nextTick((): void => {
+      uni.hideKeyboard()
+    })
+  }
+}
+
+function hideInvalidPanels(): void {
+  if (isPopupVisible.value && !canManageTarget()) hide()
+  if (isConfirmVisible.value && !isConfirmValid()) isConfirmVisible.value = false
+}
+
+watch(
+  (): RoomParticipant[] => participantList.value,
+  () => {
+    hideInvalidPanels()
+  }
+)
+
+watch(
+  (): RoomParticipant | null => localParticipant.value,
+  () => {
+    hideInvalidPanels()
+  }
+)
+
+defineExpose({ show, hide })
+</script>
+
+<style>
+.participant-action-popup__container {
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  padding-top: 8rpx;
+  padding-bottom: 48rpx;
+}
+
+.participant-action-popup__row {
+  min-height: 84rpx;
+  padding-left: 24rpx;
+  padding-right: 24rpx;
+  padding-top: 18rpx;
+  padding-bottom: 18rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.participant-action-popup__row--pressed {
+  background-color: rgba(28, 27, 28, 0.06);
+}
+
+.participant-action-popup__icon {
+  width: 30rpx;
+  height: 30rpx;
+}
+
+.participant-action-popup__label {
+  margin-left: 20rpx;
+  font-size: 28rpx;
+  color: #1C1B1C;
+}
+
+.participant-action-popup__label--danger {
+  color: #FF453A;
+}
+
+.participant-action-popup__divider {
+  height: 2rpx;
+  margin-top: 20rpx;
+  margin-bottom: 20rpx;
+  background-color: rgba(28, 27, 28, 0.09);
+}
+
+.participant-action-popup__input-box {
+  margin: 0 auto;
+  width: 530rpx;
+  height: 95rpx;
+  padding-top: 21rpx;
+  padding-bottom: 21rpx;
+  padding-left: 28rpx;
+  padding-right: 28rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.09);
+  border-radius: 24rpx;
+  background-color: #FFFFFF;
+  flex-direction: row;
+  align-items: center;
+}
+
+.participant-action-popup__input-box--focused {
+  border-color: #0071E3;
+}
+
+.participant-action-popup__input {
+  flex: 1;
+  height: 42rpx;
+  padding-top: 0;
+  padding-right: 0;
+  padding-bottom: 0;
+  padding-left: 0;
+  font-size: 32rpx;
+  color: #1C1B1C;
+}
+
+</style>

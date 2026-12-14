@@ -1,0 +1,153 @@
+import { ref, type Ref } from 'vue'
+import { callAPI, addListener, removeListener } from '@/uni_modules/tuikit-atomicx-uvue'
+import type { HybridListenerOptions } from '@/uni_modules/tuikit-atomicx-uvue'
+import type { ContactInfo } from '../../types/chat/contact'
+import { safeParseObject } from '../../utils/utsUtils.uts'
+
+const STORE_NAME: string = 'Contact'
+
+export type UseContactStateReturn = {
+  instanceId: string
+  friendList: Ref<ContactInfo[]>
+  loadFriends: () => Promise<void>
+  getContactInfo: (userIDList: string[]) => Promise<ContactInfo[]>
+  destroyStore: () => void
+}
+
+const instances: Map<string, UseContactStateReturn> = new Map<string, UseContactStateReturn>()
+
+function listenerOptions(instanceId: string, name: string): HybridListenerOptions {
+  const options: HybridListenerOptions = {
+    type: '',
+    store: STORE_NAME,
+    name,
+    params: {
+      createStoreParams: instanceId
+    }
+  }
+  return options
+}
+
+function parseListPayload(text: string): ContactInfo[] {
+  if (text.length == 0) return [] as ContactInfo[]
+  const wrapped = safeParseObject('{"list":' + text + '}').getArray<ContactInfo>('list')
+  return wrapped ?? ([] as ContactInfo[])
+}
+
+function createContactStore(instanceId: string): UseContactStateReturn {
+  const friendList: Ref<ContactInfo[]> = ref<ContactInfo[]>([] as ContactInfo[])
+  const storeParams: UTSJSONObject = {
+    createStoreParams: instanceId
+  } as UTSJSONObject
+
+  function loadFriends(): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const request = {
+        api: 'loadFriends',
+        params: storeParams
+      }
+      callAPI(JSON.stringify(request), (response: string) => {
+        const result = safeParseObject(response)
+        const code = result.getNumber('code') ?? -1
+        if (code == 0) {
+          resolve()
+        } else {
+          reject(new Error(result.getString('message') ?? 'loadFriends failed'))
+        }
+      })
+    })
+  }
+
+  function getContactInfo(userIDList: string[]): Promise<ContactInfo[]> {
+    return new Promise<ContactInfo[]>((resolve, reject) => {
+      const request = {
+        api: 'getContactInfo',
+        params: {
+          createStoreParams: instanceId,
+          userIDList
+        }
+      }
+      callAPI(JSON.stringify(request), (response: string) => {
+        const result = safeParseObject(response)
+        const code = result.getNumber('code') ?? -1
+        if (code != 0) {
+          reject(new Error(result.getString('message') ?? 'getContactInfo failed'))
+          return
+        }
+        const outer = result.getJSON('data')
+        const inner = outer != null ? outer!.getJSON('data') : null
+        const list = inner != null ? inner!.getArray<ContactInfo>('contactInfoList') : null
+        resolve(list ?? ([] as ContactInfo[]))
+      })
+    })
+  }
+
+  function bindEvent(): void {
+    addListener(listenerOptions(instanceId, 'friendList'), (data: string) => {
+      const payload = safeParseObject(data)
+      const direct = payload.getArray<ContactInfo>('friendList')
+      if (direct != null) {
+        friendList.value = direct!
+        return
+      }
+      const text = payload.getString('friendList') ?? ''
+      friendList.value = parseListPayload(text)
+    })
+  }
+
+  function destroyStore(): void {
+    if (!instances.has(instanceId)) return
+    removeListener(listenerOptions(instanceId, 'friendList'))
+    friendList.value = [] as ContactInfo[]
+    instances.delete(instanceId)
+    const request = {
+      api: 'destroyStore',
+      params: storeParams
+    }
+    callAPI(JSON.stringify(request), () => {})
+  }
+
+  const request = {
+    api: 'createStore',
+    params: storeParams
+  }
+  callAPI(JSON.stringify(request), (response: string) => {
+    const result = safeParseObject(response)
+    const code = result.getNumber('code') ?? -1
+    if (code != 0) {
+      console.error('[ContactState] createStore failed: ' + (result.getString('message') ?? ''))
+      return
+    }
+    bindEvent()
+    loadFriends().catch((e: any | null) => {
+      console.error('[ContactState] loadFriends failed: ' + `${e}`)
+    })
+  })
+
+  return {
+    instanceId,
+    friendList,
+    loadFriends: (): Promise<void> => { return loadFriends(); },
+    getContactInfo: (userIDList: string[]): Promise<ContactInfo[]> => {
+      return getContactInfo(userIDList);
+    },
+    destroyStore: (): void => { destroyStore(); }
+  } as UseContactStateReturn
+}
+
+export function useContactState(instanceId: string = ''): UseContactStateReturn {
+  const options: UTSJSONObject = {
+    storeName: STORE_NAME
+  } as UTSJSONObject
+  if (instanceId.length > 0) {
+    options['instanceId'] = instanceId
+  }
+  const key = JSON.stringify(options)
+  const existing = instances.get(key)
+  if (existing != null) return existing!
+  const created = createContactStore(key)
+  instances.set(key, created)
+  return created
+}
+
+export default useContactState

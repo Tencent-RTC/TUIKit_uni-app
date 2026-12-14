@@ -5,40 +5,194 @@
  * 这里用 UTSAndroid 动态权限 API 实现 Android 权限请求，其余平台直接放行
  * （iOS 的系统授权框由 SDK 调用设备时触发，结果经 openLocalCamera/openLocalMicrophone 的回调兜底）。
  *
- * 返回值：1 = 已授权 / 0 = 本次拒绝 / -1 = 永久拒绝（需去系统设置开启）。
+ * 返回值：1 = 已授权 / 0 = 本次拒绝（含请求被取消）/ -1 = 永久拒绝（需去系统设置开启）。
  */
 
-// 正在等待系统权限框结果的请求计数：Android 弹框期间应用会短暂 App Hide（假后台），
-// 期间打标记避免被当成“用户切后台”而关闭刚打开的摄像头 / 麦克风。
-let permissionPromptCount = 0
+// #ifdef APP-ANDROID
+import Activity from 'android.app.Activity'
+// #endif
 
-/** 是否正在等待系统权限框结果（此时应用可能处于“假后台”）。 */
+// #ifdef APP-ANDROID
+// uni-app x Android 每个页面是独立 Activity，UTSAndroid.getUniActivity() 只在 Activity onResume 时更新：
+// 新页面 onMounted 时自身 Activity 尚未 resume（可能尚未创建），getUniActivity() 仍是上一页，
+// 系统权限请求挂到上一页后要等回到上一页才弹框（进入页面不申请，退出后在上一页补弹或补开设备）。
+// 因此请求绑定到“发起请求时的页面”，用该页面自己的 Activity 申请：
+//  1. 页面 Activity 尚未创建时短暂等待；发起页面在此期间被关闭则取消请求（返回 0），不落到其他页面；
+//  2. 同一页面对同一权限的并发请求合并为一次系统申请，避免重复弹框；
+//  3. 请求之间互不阻塞，单个请求回调丢失只影响它自己，不会卡住后续权限申请；
+//  4. 发起请求的 Activity 已销毁（回调迟迟未到）时，在下一次申请或 isPermissionPrompting 查询时强制结束。
+const PAGE_ACTIVITY_POLL_MS: number = 50
+const PAGE_ACTIVITY_MAX_WAIT_MS: number = 3000
+
+class PermissionRequest {
+  id: number
+  permissionID: string
+  // 发起请求时的页面栈深度与路由：页面对象本身不保证稳定，用二者识别“是不是同一个页面”。
+  pageDepth: number
+  pageRoute: string
+  activity: Activity | null
+  isStarted: boolean
+  isDone: boolean
+  waiters: ((result: number) => void)[]
+
+  constructor(id: number, permissionID: string, pageDepth: number, pageRoute: string) {
+    this.id = id
+    this.permissionID = permissionID
+    this.pageDepth = pageDepth
+    this.pageRoute = pageRoute
+    this.activity = null
+    this.isStarted = false
+    this.isDone = false
+    this.waiters = []
+  }
+}
+
+const pendingRequests: PermissionRequest[] = []
+let permissionRequestSeq: number = 0
+
+function isActivityAlive(activity: Activity): boolean {
+  return !activity.isFinishing() && !activity.isDestroyed()
+}
+
+function finishRequest(request: PermissionRequest, result: number): void {
+  if (request.isDone) return
+  request.isDone = true
+  const index = pendingRequests.indexOf(request)
+  if (index >= 0) pendingRequests.splice(index, 1)
+  const waiters = request.waiters
+  request.waiters = []
+  waiters.forEach((waiter: (result: number) => void) => {
+    waiter(result)
+  })
+}
+
+// 已发起但 Activity 已销毁的请求不会再收到系统回调，直接结束，避免残留。
+function pruneDeadRequests(): void {
+  let index = 0
+  while (index < pendingRequests.length) {
+    const request = pendingRequests[index]
+    const requestActivity = request.activity
+    if (requestActivity != null && !isActivityAlive(requestActivity!)) {
+      finishRequest(request, 0)
+      continue
+    }
+    index++
+  }
+}
+
+// 取发起页面的 Activity：页面已关闭返回 null；Activity 尚未创建则轮询等待，超时退回栈顶 Activity。
+function resolveRequestActivity(
+  request: PermissionRequest,
+  waitedMs: number,
+  callback: (activity: Activity | null) => void
+): void {
+  if (request.isDone) return
+  if (request.pageDepth == 0) {
+    callback(UTSAndroid.getUniActivity())
+    return
+  }
+  const pages = getCurrentPages()
+  const index = request.pageDepth - 1
+  if (pages.length <= index || pages[index].route != request.pageRoute) {
+    callback(null)
+    return
+  }
+  const pageActivity = pages[index].getAndroidActivity()
+  if (pageActivity != null) {
+    callback(isActivityAlive(pageActivity!) ? pageActivity : null)
+    return
+  }
+  if (waitedMs >= PAGE_ACTIVITY_MAX_WAIT_MS) {
+    callback(UTSAndroid.getUniActivity())
+    return
+  }
+  setTimeout(() => {
+    resolveRequestActivity(request, waitedMs + PAGE_ACTIVITY_POLL_MS, callback)
+  }, PAGE_ACTIVITY_POLL_MS)
+}
+
+function startRequest(request: PermissionRequest): void {
+  if (request.isDone || request.isStarted) return
+  request.isStarted = true
+  resolveRequestActivity(request, 0, (activity: Activity | null) => {
+    if (request.isDone) return
+    if (activity == null) {
+      finishRequest(request, 0)
+      return
+    }
+    request.activity = activity
+    try {
+      UTSAndroid.requestSystemPermission(
+        activity!,
+        [request.permissionID] as string[],
+        (allRight: boolean, _grantedList: string[]) => {
+          finishRequest(request, allRight ? 1 : 0)
+        },
+        (doNotAskAgain: boolean, _grantedList: string[]) => {
+          finishRequest(request, doNotAskAgain ? -1 : 0)
+        }
+      )
+    } catch (e) {
+      console.error('[permission] requestSystemPermission failed: ' + request.permissionID + ', ' + `${e}`)
+      finishRequest(request, 0)
+    }
+  })
+}
+
+function enqueuePermission(permissionID: string, waiter: (result: number) => void): void {
+  pruneDeadRequests()
+  const pages = getCurrentPages()
+  const depth = pages.length
+  const route = depth > 0 ? pages[depth - 1].route : ''
+  for (let i = 0; i < pendingRequests.length; i++) {
+    const existing = pendingRequests[i]
+    if (!existing.isDone && existing.permissionID == permissionID && existing.pageDepth == depth
+      && existing.pageRoute == route) {
+      existing.waiters.push(waiter)
+      return
+    }
+  }
+  permissionRequestSeq += 1
+  const request = new PermissionRequest(permissionRequestSeq, permissionID, depth, route)
+  request.waiters.push(waiter)
+  pendingRequests.push(request)
+  startRequest(request)
+}
+// #endif
+
+/**
+ * 是否正在等待系统权限框结果（此时应用可能处于“假后台”）。
+ * 以已发起请求所属 Activity 是否仍存活为准；Activity 已销毁时不再视为等待中，避免长期误判。
+ */
 export function isPermissionPrompting(): boolean {
-  return permissionPromptCount > 0
+  // #ifdef APP-ANDROID
+  let prompting = false
+  let index = 0
+  while (index < pendingRequests.length) {
+    const request = pendingRequests[index]
+    const requestActivity = request.activity
+    if (request.isStarted && !request.isDone && requestActivity != null) {
+      if (!isActivityAlive(requestActivity!)) {
+        finishRequest(request, 0)
+        continue
+      }
+      prompting = true
+    }
+    index++
+  }
+  return prompting
+  // #endif
+  // #ifndef APP-ANDROID
+  return false
+  // #endif
 }
 
 export function requestAndroidPermission(permissionID: string): Promise<number> {
   return new Promise<number>((resolve, _reject) => {
     // #ifdef APP-ANDROID
-    permissionPromptCount += 1
-    try {
-      UTSAndroid.requestSystemPermission(
-        UTSAndroid.getUniActivity()!,
-        [permissionID] as string[],
-        (allRight: boolean, _grantedList: string[]) => {
-          permissionPromptCount = Math.max(0, permissionPromptCount - 1)
-          resolve(allRight ? 1 : 0)
-        },
-        (doNotAskAgain: boolean, _grantedList: string[]) => {
-          permissionPromptCount = Math.max(0, permissionPromptCount - 1)
-          resolve(doNotAskAgain ? -1 : 0)
-        }
-      )
-    } catch (e) {
-      permissionPromptCount = Math.max(0, permissionPromptCount - 1)
-      console.error('[permission] requestSystemPermission failed: ' + permissionID + ', ' + `${e}`)
-      resolve(0)
-    }
+    enqueuePermission(permissionID, (result: number) => {
+      resolve(result)
+    })
     // #endif
     // #ifndef APP-ANDROID
     resolve(1)
@@ -64,17 +218,121 @@ export function ensureAndroidPermission(permissionID: string): Promise<number> {
   return requestAndroidPermission(permissionID)
 }
 
+const PERMISSION_REQUESTED_PREFIX: string = 'tuicallkit_permission_requested_'
+
+/** 对齐原生 `tuicallkit_permission_requested`：该权限此前是否已经发起过系统授权。 */
+export function hasRequestedPermission(permissionID: string): boolean {
+  // #ifdef APP-ANDROID
+  try {
+    const value = uni.getStorageSync(PERMISSION_REQUESTED_PREFIX + permissionID)
+    return value == true || value == 'true'
+  } catch (e) {
+    return false
+  }
+  // #endif
+  // #ifndef APP-ANDROID
+  return false
+  // #endif
+}
+
+export function markPermissionRequested(permissionID: string): void {
+  // #ifdef APP-ANDROID
+  try {
+    uni.setStorageSync(PERMISSION_REQUESTED_PREFIX + permissionID, true)
+  } catch (e) {
+  }
+  // #endif
+}
+
+export type DevicePermission = 'granted' | 'denied' | 'undetermined'
+
+const grantedDevices = new Set<string>()
+const devicePermissionResults = new Map<string, number>()
+const pendingPermanentDenial = new Set<string>()
+
+// Android 尚未询问时 getAppAuthorizeSetting 就返回 denied，其 'denied' 不代表明确拒绝；
+// 该平台以 ensureMediaPermission 的系统权限请求结果为准
+let isAuthorizeSettingDeniedReliable = true
+// #ifdef APP-ANDROID
+isAuthorizeSettingDeniedReliable = false
+// #endif
+
+/** 读权限态：Android 用系统权限请求的结果，其余平台读系统授权态。 */
+export function getDevicePermission(device: string): DevicePermission {
+  const setting = uni.getAppAuthorizeSetting()
+  const status = device == 'microphone' ? setting.microphoneAuthorized : setting.cameraAuthorized
+  if (status == 'authorized') grantedDevices.add(device)
+  else if (status == 'denied') grantedDevices.delete(device)
+  if (grantedDevices.has(device)) return 'granted'
+  if (!isAuthorizeSettingDeniedReliable) {
+    const result = devicePermissionResults.get(device) ?? 0
+    return result == -1 ? 'denied' : 'undetermined'
+  }
+  return status == 'denied' ? 'denied' : 'undetermined'
+}
+
+/** 记录系统权限请求结果：1 同意 / 0 本次拒绝 / -1 永久拒绝。 */
+function recordPermissionResult(kind: string, result: number): void {
+  if (result == -1) {
+    // 当次系统框刚关闭，保持 undetermined，待下一次点击由 shouldOpenSettings 转成 denied
+    devicePermissionResults.delete(kind)
+    pendingPermanentDenial.add(kind)
+    return
+  }
+  devicePermissionResults.set(kind, result)
+  pendingPermanentDenial.delete(kind)
+}
+
+/** 跳系统设置页前调用：用户在设置页可以改任一权限，所有设备的历史结果都不能再作数。 */
+export function clearPermissionState(): void {
+  devicePermissionResults.clear()
+  pendingPermanentDenial.clear()
+  grantedDevices.clear()
+}
+
+/** 是否已被系统永久拒绝，此时只能去系统设置里开。 */
+export function isPermissionPermanentlyDenied(device: string): boolean {
+  return getDevicePermission(device) == 'denied'
+}
+
+/**
+ * 每次点击开设备前调用：系统框刚被勾「不再询问」时当次不弹设置页，
+ * 待下一次点击才转成 denied；权限已开启时清掉历史状态。
+ */
+export function shouldOpenSettings(device: string): boolean {
+  if (getDevicePermission(device) == 'granted') {
+    devicePermissionResults.delete(device)
+    pendingPermanentDenial.delete(device)
+    return false
+  }
+  if (pendingPermanentDenial.has(device)) {
+    pendingPermanentDenial.delete(device)
+    devicePermissionResults.set(device, -1)
+  }
+  return isPermissionPermanentlyDenied(device)
+}
+
 /**
  * 开设备前确认单个媒体权限。
  * kind: 'camera' | 'microphone'。返回 1 可用 / 0 本次拒绝 / -1 永久拒绝。
- * Android 走系统动态权限；iOS 等其余平台一律放行（系统授权框由 SDK 调用设备触发，失败经回调兜底）。
+ * Android 走系统动态权限。
+ * iOS 摄像头被明确拒绝时返回 -1（SDK 此时不回调 completion，只能前置拦截）；其余情况与其余平台一律放行，
+ * 系统授权框由 SDK 调用设备触发，失败经回调兜底。
  */
 export function ensureMediaPermission(kind: string): Promise<number> {
   // #ifdef APP-ANDROID
   const permissionID = kind == 'camera' ? 'android.permission.CAMERA' : 'android.permission.RECORD_AUDIO'
-  return ensureAndroidPermission(permissionID)
+  return ensureAndroidPermission(permissionID).then((result: number): number => {
+    recordPermissionResult(kind, result)
+    return result
+  })
   // #endif
-  // #ifndef APP-ANDROID
+  // #ifdef APP-IOS
+  if (kind == 'camera' && isMediaPermissionDenied(kind)) return Promise.resolve(-1)
+  return Promise.resolve(1)
+  // #endif
+  // #ifndef APP-ANDROID || APP-IOS
   return Promise.resolve(1)
   // #endif
 }
+

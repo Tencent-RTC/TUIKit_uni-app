@@ -277,6 +277,13 @@ class AtomicLiveView @JvmOverloads constructor(
         impl.setViewType(if (viewType == "PUSH_VIEW") AtomicLiveViewType.PUSH_VIEW else AtomicLiveViewType.PLAY_VIEW)
     }
 
+    fun updatePlayEnabled(enabled: Any?) {
+        if (enabled !is Boolean) {
+            return
+        }
+        impl.setPlayEnabled(enabled)
+    }
+
     /** 供 UTS 组件调用：liveID 变化时重置并重新订阅（等价于原生的 setLiveID）。 */
     fun updateRenderView(liveID: Any?) {
         if (liveID !is String || liveID.isEmpty()) {
@@ -315,6 +322,7 @@ internal class AtomicLiveViewImpl(
 
     private var liveID: String = ""
     private var playingLiveID: String = ""
+    private var playEnabled: Boolean = true
     private var mode: AtomicViewListMode = AtomicViewListMode.SEAT_SINGLE
     private var canvas: LiveCanvas = LiveCanvas()
     private var userVolumes: Map<String, Int> = emptyMap()
@@ -364,6 +372,12 @@ internal class AtomicLiveViewImpl(
         fetchLayout()
     }
 
+    fun setPlayEnabled(enabled: Boolean) = runOnMain {
+        if (enabled == playEnabled) return@runOnMain
+        playEnabled = enabled
+        if (enabled) startPlayIfNeeded() else stopPlayIfNeeded()
+    }
+
     fun onAttachedToWindow() = runOnMain {
         subscribeEvents()
         startPlayIfNeeded()
@@ -383,7 +397,9 @@ internal class AtomicLiveViewImpl(
      * 推流端（PUSH_VIEW）由 AtomicPusher / LiveModule.startLive 驱动，无需此步。
      */
     private fun startPlayIfNeeded() {
-        if (viewType != AtomicLiveViewType.PLAY_VIEW || liveID.isEmpty() || playingLiveID == liveID) return
+        if (viewType != AtomicLiveViewType.PLAY_VIEW || !playEnabled || liveID.isEmpty() || playingLiveID == liveID) {
+            return
+        }
         val targetLiveID = liveID
         playingLiveID = targetLiveID
         Logger.i(TAG + "startPlay liveID:$targetLiveID")

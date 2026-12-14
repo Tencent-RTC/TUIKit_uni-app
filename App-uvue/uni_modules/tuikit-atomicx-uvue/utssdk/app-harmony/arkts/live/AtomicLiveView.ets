@@ -42,16 +42,9 @@ export const VIEW_TYPE_PUSH = 'PUSH_VIEW'
 
 // ================= ArkUI Builder / Component =================
 
-@Builder
-function emptyUnitBuilder(unitInfo: UnitInfo) {
-  Stack() {}
-    .width('100%')
-    .height('100%')
-}
-
 class MinimalLiveViewAdapter extends AtomicLiveViewChangeAdapter {
   onCreateUnitView(unitInfo: UnitInfo): WrappedBuilder<[UnitInfo]> | undefined {
-    return wrapBuilder(emptyUnitBuilder)
+    return undefined
   }
   onUpdateUnitView(unitInfo: UnitInfo): void {}
   onVideoViewFrameChanged(left: number, top: number, right: number, bottom: number): void {}

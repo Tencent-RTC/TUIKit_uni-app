@@ -1,0 +1,219 @@
+<template>
+  <view v-if="isRendered" class="room-popover" :style="'opacity: ' + (isShown ? 1 : 0).toString() + '; transition: opacity ' + POPOVER_ANIM_DURATION_MS.toString() + 'ms ease-out;'" @tap="closePopover">
+    <view ref="bubble" class="room-popover__bubble" :style="bubbleStyle" @tap.stop="noop">
+      <view class="room-popover__body" :style="bodyStyle">
+        <slot></slot>
+      </view>
+      <view v-if="showsArrow" class="room-popover__arrow" :style="arrowStyle"></view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
+import {
+  GAP_RPX,
+  MIN_WIDTH_RPX,
+  BUBBLE_RADIUS_RPX,
+  CONTENT_INSET_RPX,
+  ARROW_AREA_RPX,
+  ARROW_HALF_RPX,
+  ARROW_EDGE_INSET_RPX,
+  POPOVER_BORDER_WIDTH_RPX,
+  ARROW_ROTATION_DEG,
+  MEASURE_RETRY_MAX,
+  POPOVER_ANIM_DURATION_MS,
+  POPOVER_SLIDE_OFFSET_RPX,
+} from '@/uni_modules/roomkit-uvue/constants/base'
+import type { Align, AnchorRect } from '@/uni_modules/roomkit-uvue/constants/base'
+import type { Timer } from '@/uni_modules/roomkit-uvue/types/base'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import { fetchComponentRect } from '@/uni_modules/roomkit-uvue/utils/componentRect'
+import type { ComponentRect } from '@/uni_modules/roomkit-uvue/utils/componentRect'
+
+const props = withDefaults(
+  defineProps<{
+    visible?: boolean
+    anchorRect: AnchorRect
+    align?: Align
+    gap?: number
+    minWidth?: number
+    showsArrow?: boolean
+  }>(),
+  {
+    visible: false,
+    align: 'CENTER',
+    gap: -1,
+    minWidth: -1,
+    showsArrow: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'close'): void
+}>()
+
+const SQRT_2 = 1.4142135623730951
+const STYLE_PRECISION = 100
+
+const windowInfo = uni.getSystemInfoSync()
+const windowWidthPx = windowInfo.windowWidth
+const windowHeightPx = windowInfo.windowHeight
+
+const bubble = ref<UniElement | null>(null)
+const isRendered = ref<boolean>(false)
+const isShown = ref<boolean>(false)
+const measuredWidthPx = ref<number>(0)
+const measuredHeightPx = ref<number>(0)
+
+let hideTimer: Timer = null
+
+const borderWidthPx = rpxToPx(POPOVER_BORDER_WIDTH_RPX)
+const arrowSizePx = (rpxToPx(ARROW_HALF_RPX) * 2) / SQRT_2
+
+const gapPx = computed<number>((): number => props.gap >= 0 ? props.gap : rpxToPx(GAP_RPX))
+const minWidthPx = computed<number>((): number => props.minWidth >= 0 ? props.minWidth : rpxToPx(MIN_WIDTH_RPX))
+const arrowAreaPx = computed<number>((): number => props.showsArrow ? rpxToPx(ARROW_AREA_RPX) : 0)
+const bubbleWidthPx = computed<number>((): number => Math.max(measuredWidthPx.value, minWidthPx.value))
+
+const bubbleLeftPx = computed<number>((): number => {
+  const anchorRect: AnchorRect = props.anchorRect as AnchorRect
+  let left = anchorRect.centerX - bubbleWidthPx.value / 2
+  if (props.align == 'START') left = anchorRect.left
+  if (props.align == 'END') left = anchorRect.right - bubbleWidthPx.value
+  return Math.min(Math.max(left, 0), Math.max(0, windowWidthPx - bubbleWidthPx.value))
+})
+
+const bubbleTopPx = computed<number>((): number =>
+  Math.min((props.anchorRect as AnchorRect).bottom + gapPx.value, Math.max(0, windowHeightPx - measuredHeightPx.value))
+)
+
+const arrowCenterXPx = computed<number>((): number => {
+  if (props.align == 'START') return rpxToPx(ARROW_EDGE_INSET_RPX)
+  if (props.align == 'END') return bubbleWidthPx.value - rpxToPx(ARROW_EDGE_INSET_RPX)
+  return bubbleWidthPx.value / 2
+})
+
+function toPxString(pxValue: number): string {
+  const rounded = Math.round(pxValue * STYLE_PRECISION) / STYLE_PRECISION
+  return rounded.toString() + 'px'
+}
+
+function clearHideTimer(): void {
+  if (hideTimer == null) return
+  clearTimeout(hideTimer!)
+  hideTimer = null
+}
+
+function hidePopover(): void {
+  if (!isRendered.value) return
+  clearHideTimer()
+  isShown.value = false
+  hideTimer = setTimeout(() => {
+    isRendered.value = false
+    hideTimer = null
+  }, POPOVER_ANIM_DURATION_MS)
+}
+
+function closePopover(): void {
+  if (!props.visible) return
+  hidePopover()
+  emit('close')
+}
+
+const bubbleStyle = computed<string>((): string => {
+  const slideOffsetPx = isShown.value ? 0 : -rpxToPx(POPOVER_SLIDE_OFFSET_RPX)
+  return 'left: ' + toPxString(bubbleLeftPx.value) + ';'
+    + ' top: ' + toPxString(bubbleTopPx.value) + ';'
+    + ' min-width: ' + toPxString(minWidthPx.value) + ';'
+    + ' max-width: ' + toPxString(windowWidthPx) + ';'
+    + ' padding-top: ' + toPxString(arrowAreaPx.value) + ';'
+    + ' transform: translateY(' + toPxString(slideOffsetPx) + ');'
+    + ' transition: transform ' + POPOVER_ANIM_DURATION_MS.toString() + 'ms ease-out;'
+})
+
+const bodyStyle = computed<string>((): string => {
+  const insetPx = toPxString(rpxToPx(CONTENT_INSET_RPX))
+  return 'padding-top: ' + insetPx + ';'
+    + ' padding-right: ' + insetPx + ';'
+    + ' padding-bottom: ' + insetPx + ';'
+    + ' padding-left: ' + insetPx + ';'
+    + ' border-radius: ' + toPxString(rpxToPx(BUBBLE_RADIUS_RPX)) + ';'
+    + ' border-width: ' + toPxString(borderWidthPx) + ';'
+})
+
+const arrowStyle = computed<string>((): string => {
+  const leftPx = arrowCenterXPx.value - arrowSizePx / 2
+  const topPx = arrowAreaPx.value - arrowSizePx / 2
+  return 'width: ' + toPxString(arrowSizePx) + ';'
+    + ' height: ' + toPxString(arrowSizePx) + ';'
+    + ' left: ' + toPxString(leftPx) + ';'
+    + ' top: ' + toPxString(topPx) + ';'
+    + ' border-left-width: ' + toPxString(borderWidthPx) + ';'
+    + ' border-top-width: ' + toPxString(borderWidthPx) + ';'
+    + ' transform: rotate(' + ARROW_ROTATION_DEG.toString() + 'deg);'
+})
+
+watch(
+  (): boolean => props.visible,
+  (isVisible: boolean) => {
+    if (isVisible) {
+      clearHideTimer()
+      if (!isRendered.value) {
+        isRendered.value = true
+        nextTick(() => {
+          fetchComponentRect(bubble.value, MEASURE_RETRY_MAX).then((rect: ComponentRect | null) => {
+            if (rect == null || !isRendered.value) return
+            measuredWidthPx.value = rect.width
+            measuredHeightPx.value = rect.height
+          })
+          if (!props.visible) return
+          isShown.value = true
+        })
+      } else if (props.visible) {
+        isShown.value = true
+      }
+    } else {
+      hidePopover()
+    }
+  },
+  { immediate: true }
+)
+
+onUnmounted(() => {
+  clearHideTimer()
+})
+</script>
+
+<style>
+.room-popover {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 9998;
+}
+
+.room-popover__bubble {
+  position: absolute;
+  flex-direction: column;
+}
+
+.room-popover__body {
+  flex-direction: column;
+  background-color: rgba(255, 255, 255, 0.99);
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.14);
+}
+
+.room-popover__arrow {
+  position: absolute;
+  background-color: rgba(255, 255, 255, 0.99);
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.14);
+  border-right-width: 0;
+  border-bottom-width: 0;
+}
+</style>

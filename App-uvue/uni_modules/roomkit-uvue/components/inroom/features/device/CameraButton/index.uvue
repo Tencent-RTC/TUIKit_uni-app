@@ -1,0 +1,176 @@
+<template>
+  <view class="bottom-btn">
+    <view
+      class="bottom-hit"
+      :style="rootStyle"
+      @tap="toggleCamera"
+      @touchstart="handlePressStart"
+      @touchend="handlePressEnd"
+      @touchcancel="handlePressEnd"
+    >
+      <view class="bottom-icon-box">
+        <RoomIcon
+          class="bottom-icon"
+          :src="cameraIconSrc"
+        />
+        <view v-if="!hasPermission && !isCameraBlocked" class="permission-badge">
+          <text class="permission-badge__mark">!</text>
+        </view>
+      </view>
+    </view>
+
+    <RoomToast
+      v-model:visible="isToastVisible"
+      :text="toastMessage"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { computed, ref, watch, onMounted } from 'vue'
+import { onAppShow } from '@dcloudio/uni-app'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { DeviceStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { isManagerRole } from '@/uni_modules/roomkit-uvue/utils/permission'
+import RoomToast from '@/uni_modules/roomkit-uvue/components/base/Toast/index.uvue'
+import { enableCamera } from '@/uni_modules/roomkit-uvue/hooks/useLocalDevice'
+import { promptOpenSettings } from '@/uni_modules/tuikit-atomicx-uvue/utils/localDeviceControl'
+import { isPermissionPermanentlyDenied } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { getDevicePermission } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { ROOM_DISABLED_ALPHA, PRESSED_SCALE, PRESSED_DURATION } from '@/uni_modules/roomkit-uvue/constants/device'
+import { acceptTap } from '@/uni_modules/roomkit-uvue/utils/tapThrottle'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+const { currentRoom } = useRoomState()
+const { localParticipant } = useRoomParticipantState()
+const { closeLocalCamera } = useDeviceState()
+
+const hasPermission = ref<boolean>(true)
+const isPressed = ref<boolean>(false)
+const isToastVisible = ref<boolean>(false)
+const toastMessage = ref<string>('')
+
+const isCameraOn = computed<boolean>((): boolean => {
+  const participant = localParticipant.value
+  if (participant == null) return false
+  return participant.cameraStatus == DeviceStatusValue.ON
+})
+
+const isAllCameraDisabled = computed<boolean>((): boolean => currentRoom.value?.isAllCameraDisabled == true)
+
+const isCameraBlocked = computed<boolean>((): boolean => {
+  const participant = localParticipant.value
+  if (participant == null) return false
+  return isAllCameraDisabled.value && !isManagerRole(participant.role)
+})
+
+const cameraIconSrc = computed<string>((): string =>
+  isCameraOn.value
+    ? '/uni_modules/roomkit-uvue/static/room_camera_on.png'
+    : '/uni_modules/roomkit-uvue/static/room_camera_off.png'
+)
+
+const rootStyle = computed<string>((): string => {
+  const alpha = !isCameraOn.value && isCameraBlocked.value ? ROOM_DISABLED_ALPHA : 1
+  if (!isPressed.value) return `opacity: ${alpha};`
+  return `opacity: ${alpha}; transform: scale(${PRESSED_SCALE}); transition-duration: ${PRESSED_DURATION}ms;`
+})
+
+function showToast(key: string): void {
+  toastMessage.value = t(key, null)
+  isToastVisible.value = true
+}
+
+function handlePressStart(): void {
+  isPressed.value = true
+}
+
+function handlePressEnd(): void {
+  isPressed.value = false
+}
+
+function refreshPermission(): void {
+  hasPermission.value = isCameraOn.value || getDevicePermission('camera') == 'granted'
+}
+
+async function toggleCamera(): Promise<void> {
+  if (!acceptTap('camera')) return
+  isPressed.value = false
+  if (isCameraOn.value) {
+    closeLocalCamera()
+    return
+  }
+  if (isCameraBlocked.value) {
+    showToast('Device.AllCamDisabled')
+    return
+  }
+  const isOpened = await enableCamera()
+  refreshPermission()
+  if (isOpened) return
+  if (isPermissionPermanentlyDenied('camera')) promptOpenSettings('camera')
+}
+
+watch(isCameraOn, (isOn: boolean) => {
+  if (isOn) hasPermission.value = true
+})
+
+onMounted(() => {
+  refreshPermission()
+})
+
+onAppShow((_options: OnShowOptions) => {
+  refreshPermission()
+})
+</script>
+
+<style>
+.bottom-btn {
+  align-items: center;
+  justify-content: center;
+}
+
+.bottom-hit {
+  align-items: center;
+  justify-content: center;
+  transition-property: transform;
+}
+
+.bottom-icon-box {
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 44rpx;
+  background-color: rgba(28, 27, 28, 0.06);
+  align-items: center;
+  justify-content: center;
+}
+
+.bottom-icon {
+  width: 38rpx;
+  height: 38rpx;
+}
+
+.permission-badge {
+  position: absolute;
+  top: 12rpx;
+  right: 8rpx;
+  width: 28rpx;
+  height: 28rpx;
+  border-radius: 999rpx;
+  border-width: 3rpx;
+  border-style: solid;
+  border-color: #FFFFFF;
+  background-color: #FF9F0A;
+  align-items: center;
+  justify-content: center;
+}
+
+.permission-badge__mark {
+  color: #1C1B1C;
+  font-size: 18rpx;
+  font-weight: 700;
+  line-height: 22rpx;
+}
+</style>

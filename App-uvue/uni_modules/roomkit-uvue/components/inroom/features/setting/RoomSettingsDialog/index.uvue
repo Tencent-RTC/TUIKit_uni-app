@@ -1,0 +1,311 @@
+<template>
+  <view v-if="modelValue" class="room-settings-dialog">
+    <view v-if="isRootEntry" class="room-settings-view">
+      <view class="room-settings-view__nav-bar" :style="navBarStyle">
+        <view class="room-settings-view__nav-row">
+          <view class="room-settings-view__nav-back-button" @tap="closeCurrentPage">
+            <RoomIcon class="room-settings-view__nav-back-icon" src="/uni_modules/roomkit-uvue/static/room_nav_back.png" />
+          </view>
+          <text class="room-settings-view__nav-title">{{ navTitle }}</text>
+        </view>
+      </view>
+
+      <scroll-view scroll-y="true" class="room-settings-view__scroll" :show-scrollbar="false">
+        <view class="room-settings-view__content">
+          <text class="room-settings-view__group-label room-settings-view__group-label--video">{{ videoGroupLabel }}</text>
+          <view class="room-settings-section room-settings-section--video">
+            <view class="room-settings-row room-settings-row--toggle" :style="'opacity: ' + mirrorRowAlpha.toString() + ';'">
+              <view class="room-settings-row__text">
+                <text class="room-settings-row__title">{{ mirrorTitle }}</text>
+                <text class="room-settings-row__desc">{{ mirrorDesc }}</text>
+              </view>
+              <view
+                class="room-settings-row__switch"
+                :class="{ 'room-settings-row__switch--on': isMirrorOn }"
+                @tap="toggleMirror"
+              >
+                <view class="room-settings-row__switch-thumb" :class="{ 'room-settings-row__switch-thumb--on': isMirrorOn }"></view>
+              </view>
+            </view>
+
+            <view class="room-settings-section__divider"></view>
+
+            <view class="room-settings-row room-settings-row--navigation" @tap="openResolutionOptions">
+              <text class="room-settings-row__title">{{ resolutionTitle }}</text>
+              <text class="room-settings-row__value">{{ resolutionText }}</text>
+              <RoomIcon class="room-settings-row__arrow" src="/uni_modules/roomkit-uvue/static/room_chevron_right.png" />
+            </view>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
+
+    <RoomSettingsOptionsView v-else @finishCurrent="closeCurrentPage" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { MirrorType, SwitchMirrorOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { VideoQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+
+import { applyTopWindowInsets } from '@/uni_modules/roomkit-uvue/utils/windowInsets'
+import RoomSettingsOptionsView from '@/uni_modules/roomkit-uvue/components/inroom/features/setting/RoomSettingsOptionsView/index.uvue'
+import { ROW_DISABLED_ALPHA } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+  }>(),
+  {
+    modelValue: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+}>()
+
+const isOptionsOpen = ref<boolean>(false)
+const isRootEntry = computed<boolean>((): boolean => !isOptionsOpen.value)
+
+const navTitle = ref<string>('')
+const videoGroupLabel = ref<string>('')
+const mirrorTitle = ref<string>('')
+const mirrorDesc = ref<string>('')
+const resolutionTitle = ref<string>('')
+const resolutionText = ref<string>('')
+const isMirrorOn = ref<boolean>(false)
+const canToggleMirror = ref<boolean>(false)
+const mirrorRowAlpha = computed<number>((): number => (canToggleMirror.value ? 1 : ROW_DISABLED_ALPHA))
+const navBarStyle = computed<string>((): string => 'padding-top: ' + applyTopWindowInsets().toString() + 'px;')
+
+const deviceStore = useDeviceState()
+
+function syncMirrorRow(): void {
+  const isFrontCamera = deviceStore.isFrontCamera.value
+  canToggleMirror.value = isFrontCamera
+  isMirrorOn.value = isFrontCamera && deviceStore.localMirrorType.value != MirrorType.DISABLE
+}
+
+function syncResolutionRow(): void {
+  const quality = deviceStore.localVideoQuality.value
+  let qualityTextKey = 'Settings.Quality360P'
+  if (quality == VideoQualityValue.QUALITY_1080P) qualityTextKey = 'Settings.Quality1080P'
+  else if (quality == VideoQualityValue.QUALITY_720P) qualityTextKey = 'Settings.Quality720P'
+  else if (quality == VideoQualityValue.QUALITY_540P) qualityTextKey = 'Settings.Quality540P'
+  resolutionText.value = t(qualityTextKey, null)
+}
+
+function toggleMirror(): void {
+  if (!canToggleMirror.value) return
+  isMirrorOn.value = !isMirrorOn.value
+  deviceStore.switchMirror({ mirrorType: isMirrorOn.value ? MirrorType.ENABLE : MirrorType.DISABLE } as SwitchMirrorOptions)
+}
+
+function openResolutionOptions(): void {
+  isOptionsOpen.value = true
+}
+
+function closeCurrentPage(): void {
+  if (!isOptionsOpen.value) {
+    emit('update:modelValue', false)
+    return
+  }
+  isOptionsOpen.value = false
+}
+
+watch(
+  (): boolean => props.modelValue,
+  (isShown: boolean) => {
+    if (isShown) {
+      isOptionsOpen.value = false
+      navTitle.value = t('Settings.Title', null)
+      videoGroupLabel.value = t('Settings.GroupVideo', null)
+      mirrorTitle.value = t('Settings.Mirror', null)
+      mirrorDesc.value = t('Settings.MirrorDesc', null)
+      resolutionTitle.value = t('Settings.Resolution', null)
+    }
+    syncMirrorRow()
+    syncResolutionRow()
+  },
+  { immediate: true }
+)
+
+watch(
+  (): string => `${deviceStore.isFrontCamera.value}|${deviceStore.localMirrorType.value}|${deviceStore.localVideoQuality.value}`,
+  () => {
+    syncMirrorRow()
+    syncResolutionRow()
+  },
+  { immediate: true }
+)
+
+</script>
+
+<style>
+.room-settings-dialog {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 9999;
+  background-color: #F5F4F5;
+}
+
+.room-settings-view {
+  flex: 1;
+  background-color: #F5F4F5;
+}
+
+.room-settings-view__nav-bar {
+  background-color: #FFFFFF;
+}
+
+.room-settings-view__nav-row {
+  height: 104rpx;
+  align-items: center;
+  justify-content: center;
+}
+
+.room-settings-view__nav-back-button {
+  position: absolute;
+  left: 16rpx;
+  top: 12rpx;
+  width: 80rpx;
+  height: 80rpx;
+  align-items: center;
+  justify-content: center;
+}
+
+.room-settings-view__nav-back-icon {
+  width: 44rpx;
+  height: 44rpx;
+}
+
+.room-settings-view__nav-title {
+  color: #1C1B1C;
+  font-size: 34rpx;
+  font-weight: 500;
+}
+
+.room-settings-view__scroll {
+  flex: 1;
+}
+
+.room-settings-view__content {
+  padding-top: 8rpx;
+  padding-right: 32rpx;
+  padding-bottom: 48rpx;
+  padding-left: 32rpx;
+}
+
+.room-settings-view__group-label {
+  color: #8E8D8E;
+  font-size: 22rpx;
+}
+
+.room-settings-view__group-label--video {
+  margin-top: 24rpx;
+  margin-left: 32rpx;
+  margin-right: 32rpx;
+}
+
+.room-settings-section {
+  border-radius: 24rpx;
+  background-color: #FFFFFF;
+  overflow: hidden;
+}
+
+.room-settings-section--video {
+  margin-top: 12rpx;
+}
+
+.room-settings-section__divider {
+  height: 2rpx;
+  background-color: rgba(28, 27, 28, 0.09);
+}
+
+.room-settings-row {
+  flex-direction: row;
+  align-items: center;
+  padding-left: 28rpx;
+  padding-right: 28rpx;
+}
+
+.room-settings-row--navigation {
+  height: 104rpx;
+}
+
+.room-settings-row--toggle {
+  padding-top: 18rpx;
+  padding-bottom: 18rpx;
+}
+
+.room-settings-row__title {
+  flex: 1;
+  color: #1C1B1C;
+  font-size: 32rpx;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.room-settings-row__value {
+  margin-right: 24rpx;
+  color: #8E8D8E;
+  font-size: 28rpx;
+}
+
+.room-settings-row__arrow {
+  width: 32rpx;
+  height: 32rpx;
+}
+
+.room-settings-row__check {
+  width: 32rpx;
+  height: 32rpx;
+}
+
+.room-settings-row__text {
+  flex: 1;
+}
+
+.room-settings-row__desc {
+  margin-top: 4rpx;
+  color: #8E8D8E;
+  font-size: 24rpx;
+}
+
+.room-settings-row__switch {
+  margin-left: 16rpx;
+  width: 80rpx;
+  height: 44rpx;
+  border-radius: 999rpx;
+  background-color: #E5E5EA;
+}
+
+.room-settings-row__switch--on {
+  background-color: #0071E3;
+}
+
+.room-settings-row__switch-thumb {
+  position: absolute;
+  top: 2rpx;
+  left: 2rpx;
+  width: 40rpx;
+  height: 40rpx;
+  border-radius: 20rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(0, 0, 0, 0.12);
+  background-color: #FFFFFF;
+}
+
+.room-settings-row__switch-thumb--on {
+  left: 38rpx;
+}
+</style>

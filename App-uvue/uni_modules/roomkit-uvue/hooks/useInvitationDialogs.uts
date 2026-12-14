@@ -1,0 +1,96 @@
+import { ref, onMounted, onUnmounted, type Ref } from 'vue'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { DeviceTypeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import {
+  DeviceRequestInfo,
+  RoomParticipantEvent,
+  RoomParticipantEventHandler,
+  RoomParticipantEventPayload,
+} from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { ParticipantDeviceOptions } from '@/uni_modules/tuikit-atomicx-uvue/state/room/interface/roomParticipant'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+import { getSenderName } from '@/uni_modules/roomkit-uvue/utils/displayName'
+import { InvitationDialog } from '@/uni_modules/roomkit-uvue/types/meeting'
+
+type ParticipantEventBinding = {
+  event: RoomParticipantEvent
+  handler: RoomParticipantEventHandler
+}
+
+export type UseInvitationDialogsReturn = {
+  invitationDialogs: Ref<InvitationDialog[]>
+  answerInvitation: (invitation: DeviceRequestInfo, isAccepted: boolean) => Promise<void>
+}
+
+export function useInvitationDialogs(): UseInvitationDialogsReturn {
+  const participantStore = useRoomParticipantState()
+  const invitationDialogs = ref<InvitationDialog[]>([] as InvitationDialog[])
+
+  function removeInvitationDialog(device: number): void {
+    invitationDialogs.value = invitationDialogs.value.filter(
+      (dialog: InvitationDialog): boolean => dialog.invitation.device != device
+    )
+  }
+
+  const answerInvitation = async (invitation: DeviceRequestInfo, isAccepted: boolean): Promise<void> => {
+    removeInvitationDialog(invitation.device)
+    const params: ParticipantDeviceOptions = { userID: invitation.senderUserID, device: invitation.device }
+    try {
+      if (isAccepted) {
+        await participantStore.acceptOpenDeviceInvitation(params)
+      } else {
+        await participantStore.declineOpenDeviceInvitation(params)
+      }
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  const handleInvitationReceived: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    if (payload.invitation == null) return
+    const received: DeviceRequestInfo = payload.invitation
+    if (received.device != DeviceTypeValue.Microphone && received.device != DeviceTypeValue.Camera) return
+    removeInvitationDialog(received.device)
+
+    const isMicrophone = received.device == DeviceTypeValue.Microphone
+    const senderParams: UTSJSONObject = { name: getSenderName(received) }
+    const dialog: InvitationDialog = {
+      invitation: received,
+      message: t(
+        isMicrophone ? 'MeetingView.MicrophoneInvitationReceived' : 'MeetingView.CameraInvitationReceived',
+        senderParams
+      ),
+      secondaryButtonText: t(isMicrophone ? 'MeetingView.KeepMute' : 'MeetingView.KeepOff', null),
+      primaryButtonText: t(isMicrophone ? 'MeetingView.OpenMicrophone' : 'MeetingView.OpenCamera', null),
+    }
+    invitationDialogs.value = invitationDialogs.value.concat([dialog])
+  }
+
+  const handleInvitationEnded: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    if (payload.invitation != null) removeInvitationDialog(payload.invitation.device)
+  }
+
+  const bindings: ParticipantEventBinding[] = [
+    { event: RoomParticipantEvent.onDeviceInvitationReceived, handler: handleInvitationReceived } as ParticipantEventBinding,
+    { event: RoomParticipantEvent.onDeviceInvitationCancelled, handler: handleInvitationEnded } as ParticipantEventBinding,
+    { event: RoomParticipantEvent.onDeviceInvitationTimeout, handler: handleInvitationEnded } as ParticipantEventBinding,
+  ]
+
+  onMounted(() => {
+    bindings.forEach((binding: ParticipantEventBinding) => {
+      participantStore.subscribeEvent(binding.event, binding.handler)
+    })
+  })
+
+  onUnmounted(() => {
+    bindings.forEach((binding: ParticipantEventBinding) => {
+      participantStore.unsubscribeEvent(binding.event, binding.handler)
+    })
+  })
+
+  return {
+    invitationDialogs: invitationDialogs,
+    answerInvitation: answerInvitation,
+  } as UseInvitationDialogsReturn
+}

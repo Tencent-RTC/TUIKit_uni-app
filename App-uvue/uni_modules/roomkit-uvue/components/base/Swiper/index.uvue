@@ -1,0 +1,381 @@
+<template>
+  <view class="room-swiper">
+    <swiper
+      v-if="pageKeys.length > 0"
+      :key="pagerKey"
+      class="room-swiper__pager"
+      :style="pagerStyle"
+      :current="currentIndex"
+      :duration="pageAnimationMs"
+      :indicator-dots="false"
+      :circular="false"
+      @change="handleSwiperChange"
+      @transition="handleSwiperTransition"
+      @animationfinish="handleSwiperAnimationFinish"
+    >
+      <swiper-item v-for="key in pageKeys" :key="key">
+        <view class="room-swiper__page" @click="togglePageChrome">
+          <slot name="page" :pageKey="key"></slot>
+        </view>
+      </swiper-item>
+    </swiper>
+
+    <slot name="overlay"></slot>
+
+    <view
+      v-for="button in navButtons"
+      :key="button.side"
+      class="room-swiper__button"
+      :class="'room-swiper__button--' + button.side"
+      :style="buildButtonStyle(button)"
+      @click="handleButtonClick(button)"
+    >
+      <RoomIcon class="room-swiper__button-icon" :src="button.icon" />
+    </view>
+    <view v-if="isPageChromeRendered" class="room-swiper__indicator-wrap">
+      <view class="room-swiper__indicator" :style="'opacity: ' + (isPageChromeShown ? 1 : 0).toString() + ';'">
+        <text class="room-swiper__indicator-text">{{ indicatorText }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import {
+  PAGE_ANIMATION_MS,
+  CHROME_ANIMATION_DURATION,
+  CHROME_AUTO_HIDE_DELAY,
+  CHROME_FADE_IN_DELAY_MS,
+  DISABLED_ALPHA,
+} from '@/uni_modules/roomkit-uvue/constants/base'
+import type { Timer, SwiperPageChangePayload } from '@/uni_modules/roomkit-uvue/types/base'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+
+const PREVIOUS_ICON = '/uni_modules/roomkit-uvue/static/room_view_page_prev.png'
+const NEXT_ICON = '/uni_modules/roomkit-uvue/static/room_view_page_next.png'
+
+const BUTTON_HALF_RPX = 32
+const STYLE_PRECISION = 100
+const ANIMATION_RESET_DELAY_MS = 60
+
+type SwiperNavButton = {
+  side: string
+  icon: string
+  target: number
+  enabled: boolean
+}
+
+const props = withDefaults(
+  defineProps<{
+    pageKeys?: string[]
+    width?: number
+    height?: number
+    priorityPrefix?: string
+  }>(),
+  {
+    pageKeys: (): string[] => [] as string[],
+    width: 0,
+    height: 0,
+    priorityPrefix: '',
+  }
+)
+
+const emit = defineEmits<{
+  (event: 'pageChange', page: SwiperPageChangePayload): void
+}>()
+
+const currentIndex = ref<number>(0)
+const pageAnimationMs = ref<number>(PAGE_ANIMATION_MS)
+const targetPageKey = ref<string | null>(null)
+const isPageChromeVisible = ref<boolean>(false)
+const isPageChromeRendered = ref<boolean>(false)
+const isPageChromeShown = ref<boolean>(false)
+
+let hideChromeTimer: Timer = null
+let removeChromeTimer: Timer = null
+let fadeInChromeTimer: Timer = null
+let animationResetTimer: Timer = null
+let isSyncingPageKeys: boolean = false
+
+function toPxString(pxValue: number): string {
+  const rounded = Math.round(pxValue * STYLE_PRECISION) / STYLE_PRECISION
+  return rounded.toString() + 'px'
+}
+
+function clearTimer(timer: Timer): Timer {
+  if (timer != null) clearTimeout(timer)
+  return null
+}
+
+function isSameKeyList(first: string[], second: string[]): boolean {
+  if (first.length != second.length) return false
+  for (let i = 0; i < first.length; i++) {
+    if (first[i] != second[i]) return false
+  }
+  return true
+}
+
+function findPageKeyAt(keys: string[], index: number): string | null {
+  if (index < 0 || index >= keys.length) return null
+  return keys[index]
+}
+
+function settleAtPage(index: number, animated: boolean): void {
+  const target = Math.min(Math.max(index, 0), Math.max(props.pageKeys.length - 1, 0))
+  if (animated) {
+    currentIndex.value = target
+    return
+  }
+  pageAnimationMs.value = 0
+  currentIndex.value = target
+  animationResetTimer = clearTimer(animationResetTimer)
+  animationResetTimer = setTimeout(() => {
+    pageAnimationMs.value = PAGE_ANIMATION_MS
+  }, ANIMATION_RESET_DELAY_MS)
+}
+
+function updateTargetPageKey(nextKeys: string[], previousKeys: string[]): void {
+  if (isSameKeyList(previousKeys, nextKeys)) return
+
+  const firstNextKey = findPageKeyAt(nextKeys, 0) ?? ''
+  const firstPreviousKey = findPageKeyAt(previousKeys, 0) ?? ''
+  const isSharingStarted = props.priorityPrefix.length > 0
+    && firstNextKey.startsWith(props.priorityPrefix)
+    && firstNextKey != firstPreviousKey
+  if (isSharingStarted) {
+    targetPageKey.value = firstNextKey
+    return
+  }
+
+  const keyToKeep = targetPageKey.value ?? findPageKeyAt(previousKeys, currentIndex.value)
+  const matchingIndex = keyToKeep == null ? -1 : nextKeys.indexOf(keyToKeep)
+  if (targetPageKey.value == null && matchingIndex == currentIndex.value) return
+  const targetIndex = matchingIndex >= 0 ? matchingIndex : Math.min(currentIndex.value, Math.max(nextKeys.length - 1, 0))
+  targetPageKey.value = findPageKeyAt(nextKeys, targetIndex)
+}
+
+function hidePageChrome(): void {
+  hideChromeTimer = clearTimer(hideChromeTimer)
+  fadeInChromeTimer = clearTimer(fadeInChromeTimer)
+  isPageChromeVisible.value = false
+  isPageChromeShown.value = false
+  removeChromeTimer = clearTimer(removeChromeTimer)
+  removeChromeTimer = setTimeout(() => {
+    isPageChromeRendered.value = false
+  }, CHROME_ANIMATION_DURATION)
+}
+
+function showPageChrome(): void {
+  if (props.pageKeys.length <= 1) return
+  isPageChromeVisible.value = true
+  removeChromeTimer = clearTimer(removeChromeTimer)
+  fadeInChromeTimer = clearTimer(fadeInChromeTimer)
+  isPageChromeRendered.value = true
+  fadeInChromeTimer = setTimeout(() => {
+    isPageChromeShown.value = true
+  }, CHROME_FADE_IN_DELAY_MS)
+  hideChromeTimer = clearTimer(hideChromeTimer)
+  hideChromeTimer = setTimeout(hidePageChrome, CHROME_AUTO_HIDE_DELAY)
+}
+
+function togglePageChrome(): void {
+  if (props.pageKeys.length <= 1) return
+  if (isPageChromeVisible.value) hidePageChrome()
+  else showPageChrome()
+}
+
+const handleButtonClick = (button: SwiperNavButton): void => {
+  if (button.enabled) {
+    showPageChrome()
+    const targetKey = findPageKeyAt(props.pageKeys, button.target) ?? ''
+    const isPriorityPage = props.priorityPrefix.length > 0 && targetKey.startsWith(props.priorityPrefix)
+    settleAtPage(button.target, !isPriorityPage)
+  } else togglePageChrome()
+}
+
+function handleSwiperChange(event: UniSwiperChangeEvent): void {
+  if (isSyncingPageKeys) return
+  const index = event.detail.current
+  if (index == currentIndex.value) return
+  currentIndex.value = index
+  if (props.pageKeys.length > 1) showPageChrome()
+}
+
+function handleSwiperTransition(event: UniSwiperTransitionEvent): void {
+  if (isSyncingPageKeys || pageAnimationMs.value == 0 || event.detail.dx == 0) return
+  if (props.priorityPrefix.length == 0) return
+  const first = findPageKeyAt(props.pageKeys, 0) ?? ''
+  const currentKey = findPageKeyAt(props.pageKeys, currentIndex.value) ?? ''
+  if (currentKey.startsWith(props.priorityPrefix)) {
+    const target = currentIndex.value + 1
+    const key = findPageKeyAt(props.pageKeys, target)
+    if (key != null) emit('pageChange', { index: target, key: key } as SwiperPageChangePayload)
+    return
+  }
+  if (first.startsWith(props.priorityPrefix) && currentIndex.value == 1 && event.detail.dx < 0) {
+    emit('pageChange', { index: 0, key: first } as SwiperPageChangePayload)
+  }
+}
+
+function handleSwiperAnimationFinish(event: UniSwiperAnimationFinishEvent): void {
+  if (isSyncingPageKeys) return
+  const index = event.detail.current
+  if (index != currentIndex.value) currentIndex.value = index
+  emit('pageChange', { index: index, key: findPageKeyAt(props.pageKeys, index) } as SwiperPageChangePayload)
+}
+
+const buildButtonStyle = (button: SwiperNavButton): string => {
+  const topPx = props.height / 2 - rpxToPx(BUTTON_HALF_RPX)
+  const opacityValue = isPageChromeShown.value ? (button.enabled ? 1 : DISABLED_ALPHA) : 0
+  return 'top: ' + toPxString(topPx) + ';' + ' opacity: ' + opacityValue.toString() + ';'
+}
+
+const settledPageKey = computed<string | null>((): string | null => {
+  if (targetPageKey.value != null) return null
+  return findPageKeyAt(props.pageKeys, currentIndex.value)
+})
+
+const indicatorText = computed<string>((): string => {
+  const params = { current: currentIndex.value + 1, total: props.pageKeys.length } as UTSJSONObject
+  return t('swiper.indicator', params)
+})
+
+const navButtons = computed<SwiperNavButton[]>((): SwiperNavButton[] => {
+  if (!isPageChromeRendered.value) return [] as SwiperNavButton[]
+  const previousButton = {
+    side: 'previous',
+    icon: PREVIOUS_ICON,
+    target: currentIndex.value - 1,
+    enabled: currentIndex.value > 0,
+  } as SwiperNavButton
+  const nextButton = {
+    side: 'next',
+    icon: NEXT_ICON,
+    target: currentIndex.value + 1,
+    enabled: currentIndex.value < props.pageKeys.length - 1,
+  } as SwiperNavButton
+  return [previousButton, nextButton] as SwiperNavButton[]
+})
+
+const pagerStyle = computed<string>((): string => {
+  return 'width: ' + toPxString(props.width) + ';' + ' height: ' + toPxString(props.height) + ';'
+})
+
+const pagerKey = computed<string>((): string => {
+  const first = findPageKeyAt(props.pageKeys, 0) ?? ''
+  return props.priorityPrefix.length > 0 && first.startsWith(props.priorityPrefix) ? 'screen' : 'camera'
+})
+
+const pageChangeSignal = computed<string>((): string => {
+  return currentIndex.value.toString() + '|' + (settledPageKey.value ?? '')
+})
+
+watch(
+  (): string[] => props.pageKeys,
+  (nextKeys: string[] | null, previousKeys: string[] | null) => {
+    isSyncingPageKeys = true
+    nextTick(() => {
+      isSyncingPageKeys = false
+    })
+    const nextKeyList = nextKeys ?? ([] as string[])
+    const previousKeyList = previousKeys ?? ([] as string[])
+    updateTargetPageKey(nextKeyList, previousKeyList)
+    const key = targetPageKey.value
+    targetPageKey.value = null
+    const matched = key == null ? -1 : nextKeyList.indexOf(key)
+    const target = matched >= 0 ? matched : Math.min(currentIndex.value, Math.max(nextKeyList.length - 1, 0))
+    settleAtPage(target, false)
+    nextTick(() => {
+      emit('pageChange', { index: target, key: findPageKeyAt(props.pageKeys, target) } as SwiperPageChangePayload)
+    })
+  }
+)
+
+watch(pageChangeSignal, () => {
+  if (isSyncingPageKeys) return
+  const settledKey = settledPageKey.value
+  if (settledKey == null) return
+  emit('pageChange', { index: currentIndex.value, key: settledKey } as SwiperPageChangePayload)
+}, { immediate: true })
+
+onUnmounted(() => {
+  hideChromeTimer = clearTimer(hideChromeTimer)
+  removeChromeTimer = clearTimer(removeChromeTimer)
+  fadeInChromeTimer = clearTimer(fadeInChromeTimer)
+  animationResetTimer = clearTimer(animationResetTimer)
+})
+</script>
+
+<style>
+.room-swiper {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+}
+
+.room-swiper__pager {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.room-swiper__page {
+  width: 100%;
+  height: 100%;
+}
+
+.room-swiper__button {
+  position: absolute;
+  width: 64rpx;
+  height: 64rpx;
+  border-radius: 32rpx;
+  background-color: rgba(0, 0, 0, 0.42);
+  transition-property: opacity;
+  transition-duration: 0.16s;
+}
+
+.room-swiper__button--previous {
+  left: 16rpx;
+}
+
+.room-swiper__button--next {
+  right: 16rpx;
+}
+
+.room-swiper__button-icon {
+  width: 64rpx;
+  height: 64rpx;
+}
+
+.room-swiper__indicator-wrap {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 16rpx;
+  align-items: center;
+}
+
+.room-swiper__indicator {
+  height: 40rpx;
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+  border-radius: 16rpx;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(0, 0, 0, 0.42);
+  transition-property: opacity;
+  transition-duration: 0.16s;
+}
+
+.room-swiper__indicator-text {
+  font-size: 22rpx;
+  font-weight: 500;
+  color: #FFFFFF;
+}
+</style>

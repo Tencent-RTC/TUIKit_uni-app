@@ -1,0 +1,111 @@
+import { useCallKitConfig } from './CallKitConfig.uts'
+// #ifdef APP-IOS
+import { playCallRingtone, stopCallRingtone } from '@/uni_modules/tuikit-atomicx-uvue'
+// #endif
+
+const DIAL_TONE: string = '/uni_modules/callkit-uvue/static/ringtones/phone_dialing.mp3'
+const RINGING: string = '/uni_modules/callkit-uvue/static/ringtones/phone_ringing.mp3'
+
+let audioContext: InnerAudioContext | null = null
+let audioContextBound: boolean = false
+let playingSource: string = ''
+let fallbackSource: string = ''
+
+function getAudioContext(): InnerAudioContext {
+  if (audioContext == null) {
+    const created = uni.createInnerAudioContext()
+    created.loop = true
+    audioContext = created
+  }
+  if (!audioContextBound) {
+    audioContextBound = true
+    audioContext!.onError((error): void => {
+      console.warn('[Ringtone] play error: ' + error.errMsg)
+      if (fallbackSource.length > 0 && playingSource != fallbackSource) {
+        const next = fallbackSource
+        playingSource = next
+        fallbackSource = ''
+        playSound(next)
+      }
+    })
+  }
+  return audioContext!
+}
+
+function playSound(source: string): void {
+  const context = getAudioContext()
+  if (context.src == source && context.paused == false) {
+    return
+  }
+  context.stop()
+  context.src = source
+  context.play()
+}
+
+function startPlayback(source: string, fallback: string): void {
+  // #ifdef APP-IOS
+  playCallRingtone(source, true, fallback)
+  // #endif
+  // #ifndef APP-IOS
+  playSound(source)
+  // #endif
+}
+
+function stopPlayback(): void {
+  // #ifdef APP-IOS
+  stopCallRingtone()
+  // #endif
+  // #ifndef APP-IOS
+  const context = audioContext
+  if (context == null) return
+  context.loop = false
+  context.stop()
+  // #endif
+}
+
+export class RingtoneImpl {
+  preparePlayback(): void {
+    // #ifndef APP-IOS
+    getAudioContext()
+    // #endif
+  }
+
+  startDialTone(): void {
+    this.playRingtone(DIAL_TONE, '')
+  }
+
+  startRinging(): void {
+    const config = useCallKitConfig()
+    if (config.enableMuteMode.value) return
+    const custom = config.callingBellPath.value
+    if (custom.length > 0) {
+      this.playRingtone(custom, RINGING)
+    } else {
+      this.playRingtone(RINGING, '')
+    }
+  }
+
+  stopAllRingtones(): void {
+    playingSource = ''
+    fallbackSource = ''
+    stopPlayback()
+  }
+
+  private playRingtone(source: string, fallback: string): void {
+    if (playingSource == source) return
+    playingSource = source
+    fallbackSource = fallback
+    startPlayback(source, fallback)
+  }
+}
+
+let ringtoneInstance: RingtoneImpl | null = null
+
+export function useRingtone(): RingtoneImpl {
+  if (ringtoneInstance == null) {
+    ringtoneInstance = new RingtoneImpl()
+  }
+  return ringtoneInstance!
+}
+
+export default useRingtone

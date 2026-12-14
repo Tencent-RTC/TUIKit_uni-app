@@ -1,0 +1,151 @@
+import { ref, watch, type Ref } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { isManagerRole } from '@/uni_modules/roomkit-uvue/utils/permission'
+import { RecordingStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+import {
+  DismissRule,
+  RecordingDialog,
+  RecordingDialogState,
+  RecordingSnapshot,
+} from '@/uni_modules/roomkit-uvue/types/recording'
+
+export type UseRecordingConfirmReturn = {
+  dialog: Ref<RecordingDialogState>
+  showDialog: (model: RecordingDialog, rule: DismissRule | null) => void
+  hideDialog: () => void
+  showStartConfirm: () => void
+  showStopConfirm: () => void
+}
+
+const noop = (): void => {}
+
+async function startRecordingWithFailureToast(): Promise<void> {
+  try {
+    await useRoomState().startRecording(null)
+  } catch (error: any) {
+    showSdkError(error)
+  }
+}
+
+async function stopRecordingWithFailureToast(): Promise<void> {
+  try {
+    await useRoomState().stopRecording()
+  } catch (error: any) {
+    showSdkError(error)
+  }
+}
+
+function buildStartDialog(): RecordingDialog {
+  return {
+    title: t('meeting.recordStartTitle', null),
+    message: t('meeting.recordStartMessage', null),
+    primaryButtonText: t('meeting.recordStartConfirm', null),
+    primaryButtonVariant: 'PRIMARY',
+    secondaryButtonText: t('RoomCommon.Cancel', null),
+    onPrimary: (): void => {
+      startRecordingWithFailureToast()
+    },
+  } as RecordingDialog
+}
+
+function buildStopDialog(): RecordingDialog {
+  return {
+    title: t('meeting.recordStopTitle', null),
+    message: t('meeting.recordStopMessage', null),
+    primaryButtonText: t('meeting.recordStopConfirm', null),
+    primaryButtonVariant: 'DANGER',
+    secondaryButtonText: t('RoomCommon.Cancel', null),
+    onPrimary: (): void => {
+      stopRecordingWithFailureToast()
+    },
+  } as RecordingDialog
+}
+
+export function useRecordingConfirm(): UseRecordingConfirmReturn {
+  const roomStore = useRoomState()
+  const localParticipant = useRoomParticipantState().localParticipant
+
+  const dialog = ref<RecordingDialogState>({
+    isVisible: false,
+    title: '',
+    message: '',
+    primaryButtonText: '',
+    primaryButtonVariant: 'PRIMARY',
+    secondaryButtonText: '',
+    onPrimary: noop,
+    onSecondary: noop,
+  } as RecordingDialogState)
+  const watchedRoomID = ref<string>('')
+  let dismissRule: DismissRule | null = null
+
+  function readRecordingStatus(roomID: string): RecordingSnapshot {
+    const room = roomStore.currentRoom.value
+    const role = localParticipant.value?.role
+    const recordingStatus = room?.recordingInfo?.status
+    return {
+      isRecording: room != null && room.roomID == roomID && recordingStatus == RecordingStatusValue.Recording,
+      canManage: role != null && isManagerRole(role),
+    } as RecordingSnapshot
+  }
+
+  function hideDialog(): void {
+    const current = dialog.value
+    dialog.value = {
+      isVisible: false,
+      title: current.title,
+      message: current.message,
+      primaryButtonText: current.primaryButtonText,
+      primaryButtonVariant: current.primaryButtonVariant,
+      secondaryButtonText: current.secondaryButtonText,
+      onPrimary: current.onPrimary,
+      onSecondary: current.onSecondary,
+    } as RecordingDialogState
+  }
+
+  function shouldAutoDismiss(): boolean {
+    const rule = dismissRule
+    if (!dialog.value.isVisible || rule == null) return false
+    return rule(readRecordingStatus(watchedRoomID.value))
+  }
+
+  function showDialog(model: RecordingDialog, rule: DismissRule | null): void {
+    dismissRule = rule
+    watchedRoomID.value = roomStore.currentRoom.value?.roomID ?? ''
+    dialog.value = {
+      isVisible: true,
+      title: model.title,
+      message: model.message,
+      primaryButtonText: model.primaryButtonText,
+      primaryButtonVariant: model.primaryButtonVariant,
+      secondaryButtonText: model.secondaryButtonText ?? '',
+      onPrimary: model.onPrimary ?? noop,
+      onSecondary: model.onSecondary ?? noop,
+    } as RecordingDialogState
+  }
+
+  function showStartConfirm(): void {
+    showDialog(buildStartDialog(), (snapshot: RecordingSnapshot): boolean => !snapshot.canManage || snapshot.isRecording)
+  }
+
+  function showStopConfirm(): void {
+    showDialog(buildStopDialog(), (snapshot: RecordingSnapshot): boolean => !snapshot.canManage || !snapshot.isRecording)
+  }
+
+  watch(
+    (): boolean => shouldAutoDismiss(),
+    (shouldDismiss: boolean): void => {
+      if (shouldDismiss) hideDialog()
+    }
+  )
+
+  return {
+    dialog: dialog,
+    showDialog: (model: RecordingDialog, rule: DismissRule | null): void => { showDialog(model, rule) },
+    hideDialog: (): void => { hideDialog() },
+    showStartConfirm: (): void => { showStartConfirm() },
+    showStopConfirm: (): void => { showStopConfirm() },
+  } as UseRecordingConfirmReturn
+}

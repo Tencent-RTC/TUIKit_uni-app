@@ -1,0 +1,49 @@
+import { ref, onMounted, onUnmounted, type Ref } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import {
+  RoomParticipantEvent,
+  RoomParticipantEventHandler,
+  RoomParticipantEventPayload,
+} from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { RoomEvent, RoomEventHandler, RoomEventPayload } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { showToast } from '@/uni_modules/tuikit-atomicx-uvue/utils/toast'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { KICKED_MESSAGE_KEYS, DEFAULT_KICKED_MESSAGE_KEY } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+
+export type MeetingExitApi = {
+  isExiting: Ref<boolean>
+}
+
+export function useMeetingExit(): MeetingExitApi {
+  const roomStore = useRoomState()
+  const participantStore = useRoomParticipantState()
+  const isExiting = ref<boolean>(false)
+
+  function requestExitWithToast(messageKey: string): void {
+    if (isExiting.value) return
+    isExiting.value = true
+    showToast(t(messageKey, null))
+  }
+
+  const handleRoomEnded: RoomEventHandler = (_payload: RoomEventPayload): void => {
+    requestExitWithToast('Room.RoomEnded')
+  }
+
+  const handleKickedFromRoom: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    const reason = payload.reason
+    requestExitWithToast(reason != null ? (KICKED_MESSAGE_KEYS.get(reason) ?? DEFAULT_KICKED_MESSAGE_KEY) : DEFAULT_KICKED_MESSAGE_KEY)
+  }
+
+  onMounted(() => {
+    roomStore.subscribeEvent(RoomEvent.onRoomEnded, handleRoomEnded)
+    participantStore.subscribeEvent(RoomParticipantEvent.onKickedFromRoom, handleKickedFromRoom)
+  })
+
+  onUnmounted(() => {
+    roomStore.unsubscribeEvent(RoomEvent.onRoomEnded, handleRoomEnded)
+    participantStore.unsubscribeEvent(RoomParticipantEvent.onKickedFromRoom, handleKickedFromRoom)
+  })
+
+  return { isExiting: isExiting } as MeetingExitApi
+}

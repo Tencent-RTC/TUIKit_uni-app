@@ -1,0 +1,277 @@
+<template>
+  <view class="contacts-panel">
+    <FriendSearchBar :disabled="full" @submit="submitSearch" @clear="clearSearch" />
+
+    <view v-if="selected.length > 0" class="contacts-selected">
+      <view class="contacts-selected-head">
+        <view class="contacts-remain">
+          <text class="contacts-remain-text">{{ tt('call.remainPrefix') }}</text>
+          <text class="contacts-remain-number">{{ remainText }}</text>
+          <text class="contacts-remain-text">{{ tt('call.remainSuffix') }}</text>
+        </view>
+        <text class="contacts-clear" @click="clearAll">{{ tt('call.clearAll') }}</text>
+      </view>
+      <view class="contacts-chips">
+        <view v-for="chip in chips" :key="chip.id" class="contacts-chip" @click="removeChip(chip.id)">
+          <image class="contacts-chip-avatar" :src="chip.avatar" mode="aspectFit" />
+          <text class="contacts-chip-name">{{ chip.name }}</text>
+          <text class="contacts-chip-remove">×</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="contacts-list">
+      <view class="contacts-section-head">
+        <text class="contacts-section-title">{{ searching ? tt('call.searchResults') : tt('call.friendsSection') }}</text>
+        <text v-if="searching" class="contacts-section-count">{{ matchCountText }}</text>
+      </view>
+      <scroll-view class="contacts-scroll" scroll-y="true" :show-scrollbar="false">
+        <view class="contacts-card">
+          <view v-for="row in rows" :key="row.userID" :class="row.rowClass" @click="toggleFriend(row.userID)">
+            <image class="contacts-avatar" :src="row.avatar" mode="aspectFit" />
+            <view class="contacts-info">
+              <view class="contacts-name-row">
+                <text class="contacts-name">{{ row.name }}</text>
+                <text class="contacts-friend-tag">{{ tt('call.friendTag') }}</text>
+              </view>
+              <text class="contacts-sub">{{ row.sub }}</text>
+            </view>
+            <view :class="row.tickClass">
+              <text v-if="row.picked" class="contacts-tick-mark">✓</text>
+            </view>
+          </view>
+          <view v-if="showManualRow" class="contacts-row" @click="addManual">
+            <image class="contacts-avatar" :src="defaultAvatar" mode="aspectFit" />
+            <view class="contacts-info">
+              <text class="contacts-name">{{ search }}</text>
+              <text class="contacts-sub">{{ manualSub }}</text>
+            </view>
+            <text :class="manualAdded ? 'contacts-manual-added' : 'contacts-manual-add'">
+              {{ manualAdded ? tt('call.added') : tt('call.add') }}
+            </text>
+          </view>
+          <view v-if="rows.length == 0 && !showManualRow" class="contacts-empty">
+            <text class="contacts-empty-title">{{ emptyTitle }}</text>
+            <text class="contacts-empty-sub">{{ emptySub }}</text>
+          </view>
+        </view>
+      </scroll-view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onMounted, ref } from 'vue'
+import { t, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useContactState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/ContactState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { type ContactInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/contact'
+import { getDefaultAvatarSrc } from '@/uni_modules/callkit-uvue/utils/icons.uts'
+import { showToast } from '@/uni_modules/callkit-uvue/components/Common/CallToast/useCallToast.uts'
+import { MAX_CALLEE_IDS, mergeIDs, parseIDs } from '../../composables/callEntryState'
+import FriendSearchBar from '../FriendSearchBar/FriendSearchBar.uvue'
+
+type FriendRow = {
+  userID: string
+  name: string
+  avatar: string
+  sub: string
+  picked: boolean
+  rowClass: string
+  tickClass: string
+}
+
+type ChipView = {
+  id: string
+  name: string
+  avatar: string
+}
+
+const props = defineProps<{
+  modelValue: string[]
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: string[]): void
+}>()
+
+const contactState = useContactState('tuicallkit-call-entry')
+const loginState = useLoginState()
+const defaultAvatar: string = getDefaultAvatarSrc()
+const search = ref<string>('')
+
+const selected = computed<string[]>((): string[] => props.modelValue)
+
+const full = computed<boolean>((): boolean => selected.value.length >= MAX_CALLEE_IDS)
+
+const remainText = computed<string>((): string => {
+  const count = MAX_CALLEE_IDS - selected.value.length
+  return count > 0 ? count.toString() : '0'
+})
+
+const selfID = computed<string>((): string => {
+  const profile = loginState.loginUserInfo.value
+  if (profile == null) return ''
+  return profile!.userID ?? ''
+})
+
+const searching = computed<boolean>((): boolean => search.value.length > 0)
+
+function displayName(info: ContactInfo): string {
+  const remark = info.friendRemark ?? ''
+  if (remark.length > 0) return remark
+  const nickname = info.nickname ?? ''
+  if (nickname.length > 0) return nickname
+  return info.userID
+}
+
+function isPicked(userID: string): boolean {
+  const lower = userID.toLowerCase()
+  for (let i = 0; i < selected.value.length; i++) {
+    if (selected.value[i].toLowerCase() == lower) return true
+  }
+  return false
+}
+
+function buildRow(info: ContactInfo, index: number): FriendRow {
+  const picked = isPicked(info.userID)
+  const avatar = info.avatarURL ?? ''
+  return {
+    userID: info.userID,
+    name: displayName(info),
+    avatar: avatar.length > 0 ? avatar : defaultAvatar,
+    sub: t('call.friendPickerUserId', { id: info.userID } as UTSJSONObject),
+    picked: picked,
+    rowClass: index > 0 ? 'contacts-row contacts-row-divider' : 'contacts-row',
+    tickClass: picked ? 'contacts-tick contacts-tick-on' : 'contacts-tick'
+  } as FriendRow
+}
+
+const rows = computed<FriendRow[]>((): FriendRow[] => {
+  const result: FriendRow[] = []
+  const friends = contactState.friendList.value
+  if (searching.value) {
+    const keyword = search.value.toLowerCase()
+    for (let i = 0; i < friends.length; i++) {
+      const info = friends[i]
+      if (displayName(info).toLowerCase().indexOf(keyword) < 0 && info.userID.toLowerCase().indexOf(keyword) < 0) continue
+      result.push(buildRow(info, result.length))
+    }
+    return result
+  }
+  for (let i = 0; i < friends.length; i++) {
+    result.push(buildRow(friends[i], result.length))
+  }
+  return result
+})
+
+const showManualRow = computed<boolean>((): boolean => {
+  return searching.value && rows.value.length == 0 && selfID.value.toLowerCase() != search.value.toLowerCase()
+})
+
+const manualAdded = computed<boolean>((): boolean => isPicked(search.value))
+
+const manualSub = computed<string>((): string => {
+  return t('call.friendPickerUserId', { id: search.value } as UTSJSONObject)
+})
+
+const matchCountText = computed<string>((): string => {
+  const count = rows.value.length + (showManualRow.value ? 1 : 0)
+  return t('call.friendPickerMatchCount', { count: count.toString() } as UTSJSONObject)
+})
+
+const emptyTitle = computed<string>((): string => {
+  if (searching.value) return t('call.friendPickerNoMatch')
+  return t('call.friendPickerEmpty')
+})
+
+const emptySub = computed<string>((): string => {
+  if (searching.value) return t('call.friendPickerNoMatchSub')
+  return t('call.friendPickerEmptySub')
+})
+
+const chips = computed<ChipView[]>((): ChipView[] => {
+  const result: ChipView[] = []
+  const friends = contactState.friendList.value
+  for (let i = 0; i < selected.value.length; i++) {
+    const id = selected.value[i]
+    let name = id
+    let avatar = defaultAvatar
+    for (let j = 0; j < friends.length; j++) {
+      if (friends[j].userID.toLowerCase() != id.toLowerCase()) continue
+      name = displayName(friends[j])
+      const url = friends[j].avatarURL ?? ''
+      if (url.length > 0) avatar = url
+      break
+    }
+    result.push({ id: id, name: name, avatar: avatar } as ChipView)
+  }
+  return result
+})
+
+function emitIDs(ids: string[]): void {
+  emit('update:modelValue', ids)
+}
+
+function submitSearch(query: string): void {
+  if (full.value) return
+  if (query.length == 0) {
+    search.value = ''
+    showToast(t('call.searchNeedQuery'))
+    return
+  }
+  if (selfID.value.length > 0 && query.toLowerCase() == selfID.value.toLowerCase()) {
+    search.value = ''
+    showToast(t('call.selfOnly'))
+    return
+  }
+  search.value = query
+}
+
+function clearSearch(): void {
+  search.value = ''
+}
+
+function toggleFriend(userID: string): void {
+  if (isPicked(userID)) {
+    const next: string[] = []
+    for (let i = 0; i < selected.value.length; i++) {
+      if (selected.value[i].toLowerCase() != userID.toLowerCase()) next.push(selected.value[i])
+    }
+    emitIDs(next)
+    return
+  }
+  if (full.value) {
+    showToast(t('call.tooMany'))
+    return
+  }
+  emitIDs(mergeIDs(selected.value, [userID]))
+  if (searching.value) search.value = ''
+}
+
+function addManual(): void {
+  if (full.value || manualAdded.value) return
+  emitIDs(mergeIDs(selected.value, parseIDs(search.value)))
+  search.value = ''
+}
+
+function removeChip(id: string): void {
+  const next: string[] = []
+  for (let i = 0; i < selected.value.length; i++) {
+    if (selected.value[i].toLowerCase() != id.toLowerCase()) next.push(selected.value[i])
+  }
+  emitIDs(next)
+}
+
+function clearAll(): void {
+  emitIDs([])
+}
+
+onMounted((): void => {
+  contactState.loadFriends()
+})
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

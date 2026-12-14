@@ -1,0 +1,167 @@
+import { ref, type Ref } from 'vue'
+import { type CallParams } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { useCallKitConfig, useTUICallKit } from '@/uni_modules/callkit-uvue/index.uts'
+
+const STORAGE_RINGTONE: string = 'com.tencent.callkit.demo.settings.ringtone'
+const STORAGE_PRO_BEAUTY: string = 'com.tencent.callkit.demo.settings.proBeautyOn'
+const STORAGE_ROOM_ID: string = 'com.tencent.callkit.demo.settings.roomID'
+const STORAGE_TIMEOUT: string = 'com.tencent.callkit.demo.settings.timeoutSeconds'
+const STORAGE_EXTENDED_INFO: string = 'com.tencent.callkit.demo.settings.extendedInfo'
+
+const ROOM_ID_PATTERN = /^(?:\d{1,32}|[A-Za-z]{1,32})$/
+const NICKNAME_PATTERN = /^[\u4e00-\u9fa5A-Za-z0-9]{2,24}$/
+
+export const DEFAULT_TIMEOUT_SECONDS: number = 30
+export const MAX_TIMEOUT_SECONDS: number = 180
+export const MAX_ROOM_ID_LENGTH: number = 32
+export const MAX_EXTENDED_INFO_LENGTH: number = 64
+export const MAX_NICKNAME_LENGTH: number = 24
+
+export type UseCallSettingsStoreReturn = {
+  ringtone: Ref<string>
+  proBeautyOn: Ref<boolean>
+  roomID: Ref<string>
+  timeoutSeconds: Ref<number>
+  extendedInfo: Ref<string>
+  setRingtone: (value: string) => void
+  setProBeauty: (value: boolean) => void
+  setRoomID: (value: string) => void
+  setTimeoutSeconds: (value: number) => void
+  setExtendedInfo: (value: string) => void
+  isValidRoomID: (value: string) => boolean
+  isValidNickname: (value: string) => boolean
+  applyFacadeSettings: () => void
+  callParams: () => CallParams
+}
+
+const ringtone: Ref<string> = ref<string>('')
+const proBeautyOn: Ref<boolean> = ref<boolean>(true)
+const roomID: Ref<string> = ref<string>('')
+const timeoutSeconds: Ref<number> = ref<number>(DEFAULT_TIMEOUT_SECONDS)
+const extendedInfo: Ref<string> = ref<string>('')
+
+let loaded: boolean = false
+
+function readString(key: string, fallback: string): string {
+  try {
+    const value = uni.getStorageSync(key)
+    if (typeof value == 'string') return value as string
+  } catch (e) {
+  }
+  return fallback
+}
+
+function readBoolean(key: string, fallback: boolean): boolean {
+  try {
+    const value = uni.getStorageSync(key)
+    if (typeof value == 'boolean') return value as boolean
+  } catch (e) {
+  }
+  return fallback
+}
+
+function readNumber(key: string, fallback: number): number {
+  try {
+    const value = uni.getStorageSync(key)
+    if (typeof value == 'number') return value as number
+  } catch (e) {
+  }
+  return fallback
+}
+
+function load(): void {
+  if (loaded) return
+  loaded = true
+  ringtone.value = readString(STORAGE_RINGTONE, '')
+  proBeautyOn.value = readBoolean(STORAGE_PRO_BEAUTY, true)
+  roomID.value = readString(STORAGE_ROOM_ID, '')
+  timeoutSeconds.value = readNumber(STORAGE_TIMEOUT, DEFAULT_TIMEOUT_SECONDS)
+  extendedInfo.value = readString(STORAGE_EXTENDED_INFO, '')
+}
+
+function persist(): void {
+  try {
+    uni.setStorageSync(STORAGE_RINGTONE, ringtone.value)
+    uni.setStorageSync(STORAGE_PRO_BEAUTY, proBeautyOn.value)
+    uni.setStorageSync(STORAGE_ROOM_ID, roomID.value)
+    uni.setStorageSync(STORAGE_TIMEOUT, timeoutSeconds.value)
+    uni.setStorageSync(STORAGE_EXTENDED_INFO, extendedInfo.value)
+  } catch (e) {
+    console.error('[callSettingsStore] persist failed: ' + `${e}`)
+  }
+}
+
+function setRingtone(value: string): void {
+  ringtone.value = value
+  persist()
+  useTUICallKit().setCallingBell(value)
+}
+
+function setProBeauty(value: boolean): void {
+  proBeautyOn.value = value
+  persist()
+}
+
+function setRoomID(value: string): void {
+  roomID.value = value
+  persist()
+}
+
+function setTimeoutSeconds(value: number): void {
+  timeoutSeconds.value = value
+  persist()
+}
+
+function setExtendedInfo(value: string): void {
+  extendedInfo.value = value
+  persist()
+}
+
+function isValidRoomID(value: string): boolean {
+  return ROOM_ID_PATTERN.test(value)
+}
+
+function isValidNickname(value: string): boolean {
+  return NICKNAME_PATTERN.test(value)
+}
+
+function applyFacadeSettings(): void {
+  const facade = useTUICallKit()
+  const config = useCallKitConfig()
+  facade.enableMuteMode(config.enableMuteMode.value)
+  facade.enableIncomingBanner(config.enableIncomingBanner.value)
+  facade.enableFloatWindow(config.enableFloatWindow.value)
+  facade.enableVirtualBackground(config.enableVirtualBackground.value)
+  facade.enableAITranscriber(config.enableAITranscriber.value)
+  facade.setCallingBell(ringtone.value)
+}
+
+function callParams(): CallParams {
+  return {
+    roomId: roomID.value,
+    timeout: timeoutSeconds.value,
+    userData: extendedInfo.value
+  } as CallParams
+}
+
+export function useCallSettingsStore(): UseCallSettingsStoreReturn {
+  load()
+  return {
+    ringtone,
+    proBeautyOn,
+    roomID,
+    timeoutSeconds,
+    extendedInfo,
+    setRingtone: (value: string): void => { setRingtone(value); },
+    setProBeauty: (value: boolean): void => { setProBeauty(value); },
+    setRoomID: (value: string): void => { setRoomID(value); },
+    setTimeoutSeconds: (value: number): void => { setTimeoutSeconds(value); },
+    setExtendedInfo: (value: string): void => { setExtendedInfo(value); },
+    isValidRoomID: (value: string): boolean => { return isValidRoomID(value); },
+    isValidNickname: (value: string): boolean => { return isValidNickname(value); },
+    applyFacadeSettings: (): void => { applyFacadeSettings(); },
+    callParams: (): CallParams => { return callParams(); }
+  } as UseCallSettingsStoreReturn
+}
+
+export default useCallSettingsStore

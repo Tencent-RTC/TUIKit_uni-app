@@ -1,0 +1,112 @@
+import { ref, computed, watch, type Ref } from 'vue'
+import { onAppShow, onAppHide } from '@dcloudio/uni-app'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { RoomParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { NetworkInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { LOCAL_VOLUME_KEY } from '@/uni_modules/roomkit-uvue/constants/common'
+import { PAGE_CAPACITY, SCREEN_PAGE_KEY_PREFIX, CAMERA_PAGE_KEY_PREFIX } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { FloatingCell, PageCell, PositionedCell, RoomViewLayoutRefs, Size } from '@/uni_modules/roomkit-uvue/types/roomView'
+import { buildPositionedCells, pickSpeaker, SpeakerState } from '@/uni_modules/roomkit-uvue/utils/roomViewUtils'
+
+function getScreenPageKey(screen: RoomParticipant): string {
+  return `${SCREEN_PAGE_KEY_PREFIX}${screen.userID}`
+}
+
+export function useRoomViewLayout(stageSize: Ref<Size>, currentPageKey: Ref<string>): RoomViewLayoutRefs {
+  const state = useRoomParticipantState()
+  const volumes = ref<Map<string, number>>(state.speakingUsers.value)
+  const qualities = ref<Map<string, NetworkInfo>>(state.networkQualities.value)
+  const isWindowVisible = ref<boolean>(true)
+  const speaker = ref<SpeakerState | null>(null)
+
+  const localUserID = computed<string>((): string => {
+    const local = state.localParticipant.value
+    return local == null ? '' : local.userID
+  })
+
+  const getVolume = (userID: string): number => {
+    const localVolume = volumes.value.get(LOCAL_VOLUME_KEY)
+    if (localVolume != null && userID == localUserID.value) return localVolume
+    return volumes.value.get(userID) ?? 0
+  }
+
+  const pageKeys = computed<string[]>((): string[] => {
+    const keys: string[] = [] as string[]
+    const screen = state.participantWithScreen.value
+    if (screen != null) keys.push(getScreenPageKey(screen))
+    const participants = state.participantList.value
+    const pageCount = Math.ceil(participants.length / PAGE_CAPACITY)
+    for (let pageNumber = 0; pageNumber < pageCount; pageNumber++) {
+      keys.push(`${CAMERA_PAGE_KEY_PREFIX}${pageNumber}`)
+    }
+    return keys
+  })
+
+  const pageCells = computed<Map<string, PageCell[]>>((): Map<string, PageCell[]> => {
+    const stage = stageSize.value
+    const participants = state.participantList.value
+    const screen = state.participantWithScreen.value
+    const playingPageKey = isWindowVisible.value ? currentPageKey.value : ''
+    const result = new Map<string, PageCell[]>()
+    pageKeys.value.forEach((pageKey: string): void => {
+      const isScreenPage = pageKey.startsWith(SCREEN_PAGE_KEY_PREFIX)
+      const cameraPageIndex = isScreenPage ? 0 : (parseInt(pageKey.substring(CAMERA_PAGE_KEY_PREFIX.length)) ?? 0)
+      const members = isScreenPage
+        ? [screen!] as RoomParticipant[]
+        : participants.slice(cameraPageIndex * PAGE_CAPACITY, (cameraPageIndex + 1) * PAGE_CAPACITY)
+      const items = buildPositionedCells(members, isScreenPage, !isScreenPage && participants.length > PAGE_CAPACITY, stage)
+      result.set(pageKey, items.map((item: PositionedCell): PageCell => {
+        return {
+          key: item.key,
+          participant: item.participant,
+          streamType: item.streamType,
+          isPlaying: pageKey == playingPageKey,
+          left: item.left,
+          top: item.top,
+          width: item.width,
+          height: item.height,
+        } as PageCell
+      }))
+    })
+    return result
+  })
+
+  const floatingCell = computed<FloatingCell | null>((): FloatingCell | null => {
+    const screen = state.participantWithScreen.value
+    if (screen == null || currentPageKey.value != getScreenPageKey(screen)) return null
+    const speakerID = speaker.value == null ? '' : speaker.value.userID
+    const floating = state.participantList.value.find((participant: RoomParticipant): boolean => participant.userID == speakerID)
+      ?? state.localParticipant.value
+    if (floating == null) return null
+    return {
+      participant: floating,
+      isPlaying: isWindowVisible.value,
+    } as FloatingCell
+  })
+
+  watch(state.speakingUsers, () => {
+    volumes.value = state.speakingUsers.value
+    const candidates = state.participantList.value.slice()
+    const local = state.localParticipant.value
+    if (local != null) candidates.push(local)
+    speaker.value = pickSpeaker(candidates, getVolume, speaker.value, Date.now())
+  })
+  watch(state.networkQualities, () => {
+    qualities.value = state.networkQualities.value
+  })
+  onAppShow((_options: OnShowOptions) => {
+    isWindowVisible.value = true
+  })
+  onAppHide(() => {
+    isWindowVisible.value = false
+  })
+
+  return {
+    pageKeys: pageKeys,
+    pageCells: pageCells,
+    floatingCell: floatingCell,
+    localUserID: localUserID,
+    volumes: volumes,
+    qualities: qualities,
+  } as RoomViewLayoutRefs
+}

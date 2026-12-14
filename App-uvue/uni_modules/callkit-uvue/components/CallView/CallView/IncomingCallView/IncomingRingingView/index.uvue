@@ -1,0 +1,273 @@
+<template>
+  <view v-if="visible" class="tuicallkit-incoming-ringing tuicallkit-incoming-ringing-solid">
+    <image class="tuicallkit-incoming-ringing-backdrop" :src="backdropSrc" mode="aspectFill" @error="onBackdropError"></image>
+    <view class="tuicallkit-incoming-ringing-mask"></view>
+    <view class="tuicallkit-incoming-ringing-inner" :style="innerStyle">
+      <image class="tuicallkit-incoming-ringing-avatar" :style="avatarStyle" :src="avatarSrc" mode="aspectFill"></image>
+      <text class="tuicallkit-incoming-ringing-name">{{ inviterName }}</text>
+
+      <text v-if="!showOthers" class="tuicallkit-incoming-ringing-kicker">{{ incomingTip }}</text>
+
+      <view v-if="showOthers" class="tuicallkit-incoming-ringing-others">
+        <text class="tuicallkit-incoming-ringing-others-title">{{ tt('call.othersTitle') }}</text>
+        <view class="tuicallkit-incoming-ringing-others-row">
+          <image
+            v-for="item in otherAvatars"
+            :key="item.id"
+            class="tuicallkit-incoming-ringing-others-avatar"
+            :class="item.avatarClass"
+            :src="item.avatar"
+            mode="aspectFill"
+          ></image>
+        </view>
+      </view>
+    </view>
+
+    <view class="tuicallkit-incoming-ringing-controls">
+      <IncomingControls @accept="emitAccept" @reject="emitReject" />
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { CallMediaType, type CallParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { registerLocale, t, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from './locales/index'
+import IncomingControls from './IncomingControls/index.uvue'
+import { getDefaultAvatarSrc } from '../../../../../utils/icons'
+import { downloadAvatar } from '../../../../../utils/avatarCache'
+import { findInviter } from '../../../../../utils/participants'
+import { getLocalProfile, loadMissingProfiles } from '../../../../../utils/contactProfiles'
+import { useIsMultiCall } from '../../../../../utils/callMultiMode'
+import { useCallKitConfig } from '../../../../CallKitConfig'
+
+registerLocale(zhCN, en)
+
+type WindowSize = {
+  width: number
+  height: number
+}
+
+type OtherAvatar = {
+  id: string
+  avatar: string
+  avatarClass: string
+}
+
+withDefaults(defineProps<{
+  visible?: boolean
+}>(), {
+  visible: false
+})
+
+const emit = defineEmits<{
+  (e: 'accept'): void
+  (e: 'reject'): void
+}>()
+
+const callState = useCallState()
+const config = useCallKitConfig()
+const isMulti = useIsMultiCall()
+const defaultAvatar: string = getDefaultAvatarSrc()
+
+const inviterName = ref<string>('')
+const inviterAvatar = ref<string>('')
+const otherAvatars = ref<OtherAvatar[]>([] as OtherAvatar[])
+const avatarScale = ref<number>(1)
+
+let pulseTimer: number = -1
+let pulseStartTimer: number = -1
+let pulseUp: boolean = true
+
+function readWindowSize(): WindowSize {
+  try {
+    const info = uni.getSystemInfoSync()
+    return {
+      width: info.windowWidth > 0 ? info.windowWidth : 375,
+      height: info.windowHeight > 0 ? info.windowHeight : 0
+    } as WindowSize
+  } catch (e) {
+    return { width: 375, height: 0 } as WindowSize
+  }
+}
+
+const windowSize: WindowSize = readWindowSize()
+
+function convertRpxToPx(value: number): number {
+  return (value * windowSize.width) / 750
+}
+
+function getInviterId(): string {
+  const call = callState.activeCall.value
+  return call == null ? '' : call!.inviterId
+}
+
+function buildOtherAvatars(): OtherAvatar[] {
+  const call = callState.activeCall.value
+  const selfId = callState.selfInfo.value?.id ?? ''
+  const inviterId = getInviterId()
+  const ids: string[] = [] as string[]
+  callState.allParticipants.value.forEach((participant: CallParticipant): void => {
+    if (participant.id.length > 0 && ids.indexOf(participant.id) < 0) ids.push(participant.id)
+  })
+  if (call != null) {
+    call!.inviteeIds.forEach((id: string): void => {
+      if (id.length > 0 && ids.indexOf(id) < 0) ids.push(id)
+    })
+  }
+  const result: OtherAvatar[] = [] as OtherAvatar[]
+  ids.forEach((id: string): void => {
+    if (id == selfId || id == inviterId) return
+    const found = callState.allParticipants.value.find((participant: CallParticipant): boolean => participant.id == id)
+    const cached = getLocalProfile(id)
+    const avatar = found != null && found!.avatarURL.length > 0
+      ? found!.avatarURL
+      : (cached != null ? cached!.avatar : '')
+    result.push({
+      id,
+      avatar: avatar.length > 0 ? avatar : defaultAvatar,
+      avatarClass: ''
+    } as OtherAvatar)
+  })
+  result.forEach((item: OtherAvatar, index: number): void => {
+    item.avatarClass = index < result.length - 1
+      ? 'tuicallkit-incoming-ringing-others-avatar tuicallkit-incoming-ringing-others-gap'
+      : 'tuicallkit-incoming-ringing-others-avatar'
+  })
+  return result
+}
+
+function setProfiles(): void {
+  const inviterId = getInviterId()
+  const inviter = findInviter(callState.allParticipants.value, inviterId, callState.selfInfo.value?.id ?? '')
+  const cached = getLocalProfile(inviterId)
+  inviterName.value = inviter != null && inviter!.name.length > 0
+    ? inviter!.name
+    : (cached != null && cached!.name.length > 0 ? cached!.name : inviterId)
+  inviterAvatar.value = inviter != null && inviter!.avatarURL.length > 0
+    ? inviter!.avatarURL
+    : (cached != null ? cached!.avatar : '')
+  otherAvatars.value = buildOtherAvatars()
+}
+
+function loadProfiles(): void {
+  setProfiles()
+  const ids: string[] = [] as string[]
+  const inviterId = getInviterId()
+  if (inviterId.length > 0) ids.push(inviterId)
+  const call = callState.activeCall.value
+  if (call != null) {
+    call!.inviteeIds.forEach((id: string): void => {
+      if (id.length > 0 && ids.indexOf(id) < 0) ids.push(id)
+    })
+  }
+  callState.allParticipants.value.forEach((participant: CallParticipant): void => {
+    if (participant.id.length > 0 && ids.indexOf(participant.id) < 0) ids.push(participant.id)
+  })
+  if (ids.length > 0) {
+    loadMissingProfiles(ids, (): void => {
+      setProfiles()
+    })
+  }
+}
+
+watch(callState.activeCall, (): void => {
+  loadProfiles()
+}, { immediate: true })
+
+watch(callState.allParticipants, (): void => {
+  loadProfiles()
+})
+
+watch(callState.selfInfo, (): void => {
+  loadProfiles()
+})
+
+const isVideo = computed<boolean>((): boolean => {
+  const call = callState.activeCall.value
+  return call != null && call!.mediaType == CallMediaType.Video
+})
+
+const incomingTip = computed<string>((): string => {
+  const base = t(isVideo.value ? 'call.incomingVideo' : 'call.incomingAudio')
+  return config.enableMuteMode.value ? base + t('call.mutedSuffix') : base
+})
+
+const showOthers = computed<boolean>((): boolean => isMulti.value && otherAvatars.value.length > 0)
+const avatarSrc = computed<string>((): string => inviterAvatar.value.length > 0 ? inviterAvatar.value : defaultAvatar)
+
+const backdropSrc = ref<string>(defaultAvatar)
+
+watch(avatarSrc, (src: string): void => {
+  console.log('[IncomingRinging] backdrop src=' + src + ' width=' + windowSize.width.toString()
+    + ' height=' + windowSize.height.toString())
+  backdropSrc.value = src
+  if (!src.startsWith('http')) return
+  downloadAvatar(src).then((local: string): void => {
+    if (local.length == 0 || src != avatarSrc.value) return
+    backdropSrc.value = local
+    console.log('[IncomingRinging] backdrop local=' + local)
+  })
+}, { immediate: true })
+
+function onBackdropError(): void {
+  console.log('[IncomingRinging] backdrop error src=' + backdropSrc.value)
+}
+
+const innerStyle = computed<string>((): string => {
+  const halfRpx = showOthers.value ? 240 : 164
+  const top = Math.max(0, windowSize.height * 0.42 - convertRpxToPx(halfRpx))
+  return 'top: ' + top.toString() + 'px;'
+})
+
+const avatarStyle = computed<string>((): string => {
+  return 'transform: scale(' + avatarScale.value.toString() + ');'
+    + ' transition: transform 900ms ease-in-out;'
+})
+
+function startPulse(): void {
+  if (pulseTimer >= 0) return
+  pulseUp = true
+  avatarScale.value = 1.05
+  pulseTimer = setInterval((): void => {
+    pulseUp = !pulseUp
+    avatarScale.value = pulseUp ? 1.05 : 1
+  }, 900)
+}
+
+function stopPulse(): void {
+  if (pulseTimer >= 0) {
+    clearInterval(pulseTimer)
+    pulseTimer = -1
+  }
+  if (pulseStartTimer >= 0) {
+    clearTimeout(pulseStartTimer)
+    pulseStartTimer = -1
+  }
+  avatarScale.value = 1
+}
+
+onMounted((): void => {
+  pulseStartTimer = setTimeout((): void => {
+    startPulse()
+  }, 50)
+})
+
+onUnmounted((): void => {
+  stopPulse()
+})
+
+function emitAccept(): void {
+  emit('accept')
+}
+
+function emitReject(): void {
+  emit('reject')
+}
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

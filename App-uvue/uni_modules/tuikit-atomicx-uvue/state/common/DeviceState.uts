@@ -3,8 +3,8 @@ import { ref, type Ref } from "vue";
 import { invokeAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from "@/uni_modules/tuikit-atomicx-uvue";
 import { safeParseObject } from "../../utils/utsUtils.uts";
 import { ensureMediaPermission } from "../../utils/permission.uts";
-import { DeviceStatus, DeviceError, AudioOutput, MirrorType, OpenLocalMicrophoneOptions, OpenLocalCameraOptions, SwitchCameraOptions, StartCameraTestOptions, SetAudioRouteOptions, VolumeOptions, SwitchMirrorOptions, UpdateVideoQualityOptions } from "../../types/device";
-import { NetworkQualityValue } from "../../types/live/enumValues";
+import { DeviceStatus, DeviceError, AudioOutput, MirrorType, OpenLocalMicrophoneOptions, OpenLocalCameraOptions, SwitchCameraOptions, StartCameraTestOptions, StartScreenShareOptions, SetAudioRouteOptions, VolumeOptions, SwitchMirrorOptions, UpdateVideoQualityOptions } from "../../types/device";
+import { NetworkQualityValue, VideoQualityValue } from "../../types/live/enumValues";
 
 // ==================== 常量：API / 事件通道 ====================
 
@@ -16,6 +16,9 @@ const API_OPEN_LOCAL_MICROPHONE: string = 'DeviceModule.openLocalMicrophone';
 const API_CLOSE_LOCAL_MICROPHONE: string = 'DeviceModule.closeLocalMicrophone';
 const API_SET_CAPTURE_VOLUME: string = 'DeviceModule.setCaptureVolume';
 const API_SET_AUDIO_ROUTE: string = 'DeviceModule.setAudioRoute';
+// 权限被拒时 openLocalMicrophone / openLocalCamera 回调的错误码
+export const ERROR_MIC_NO_PERMISSION: number = -1105;
+export const ERROR_CAMERA_NO_PERMISSION: number = -1101;
 const API_OPEN_LOCAL_CAMERA: string = 'DeviceModule.openLocalCamera';
 const API_CLOSE_LOCAL_CAMERA: string = 'DeviceModule.closeLocalCamera';
 const API_SWITCH_CAMERA: string = 'DeviceModule.switchCamera';
@@ -23,6 +26,8 @@ const API_START_CAMERA_TEST: string = 'DeviceModule.startCameraTest';
 const API_STOP_CAMERA_TEST: string = 'DeviceModule.stopCameraTest';
 const API_SWITCH_MIRROR: string = 'DeviceModule.switchMirror';
 const API_UPDATE_VIDEO_QUALITY: string = 'DeviceModule.updateVideoQuality';
+const API_START_SCREEN_SHARE: string = 'DeviceModule.startScreenShare';
+const API_STOP_SCREEN_SHARE: string = 'DeviceModule.stopScreenShare';
 
 // native 事件通道
 const CH_DEVICE_STATE: string = 'DeviceModule.stateChanged';
@@ -81,6 +86,7 @@ type DeviceGlobalState = {
 	networkInfo: Ref<UTSJSONObject | null>;
 	networkQuality: Ref<number>;
 	localMirrorType: Ref<MirrorType>;
+	localVideoQuality: Ref<number>;
 	bindEventDone: boolean;
 }
 
@@ -105,6 +111,7 @@ function getGlobalState(): DeviceGlobalState {
 		networkInfo: ref<UTSJSONObject | null>(null),
 		networkQuality: ref<number>(-1),
 		localMirrorType: ref<MirrorType>(MirrorType.AUTO),
+		localVideoQuality: ref<number>(VideoQualityValue.QUALITY_720P),
 		bindEventDone: false
 	};
 	_deviceStateCache.set(key, state);
@@ -153,6 +160,8 @@ function applyDeviceState(payload: UTSJSONObject): void {
 			globalState.networkQuality.value = readNetworkQuality(info!);
 			globalState.networkInfo.value = info;
 		}
+	} else if (property == 'localVideoQuality') {
+		globalState.localVideoQuality.value = payload.getNumber('localVideoQuality') ?? VideoQualityValue.QUALITY_720P;
 	}
 }
 
@@ -225,9 +234,9 @@ function openLocalMicrophone(params?: OpenLocalMicrophoneOptions): Promise<void>
 		ensureMediaPermission('microphone').then((result: number) => {
 			if (result != PERMISSION_GRANTED) {
 				globalState.microphoneLastError.value = DeviceError.NO_SYSTEM_PERMISSION;
-				const denied: string = 'microphone permission denied';
-				params?.fail?.(ERR_PERMISSION_DENIED, denied);
-				reject(new Error(denied));
+				const msg: string = result == ERR_PERMISSION_DENIED ? 'microphone permission permanently denied' : 'microphone permission denied'
+				params?.fail?.(ERROR_MIC_NO_PERMISSION, msg);
+				resolve();
 				return;
 			}
 			invokeAtomicApi(API_OPEN_LOCAL_MICROPHONE, '{}', GLOBAL_SCOPE_ID, (code: number, message: string, _data: string) => {
@@ -264,9 +273,9 @@ function openLocalCamera(params?: OpenLocalCameraOptions): Promise<void> {
 		ensureMediaPermission('camera').then((result: number) => {
 			if (result != PERMISSION_GRANTED) {
 				globalState.cameraLastError.value = DeviceError.NO_SYSTEM_PERMISSION;
-				const denied: string = 'camera permission denied';
-				params?.fail?.(ERR_PERMISSION_DENIED, denied);
-				reject(new Error(denied));
+				const msg: string = result == ERR_PERMISSION_DENIED ? 'camera permission permanently denied' : 'camera permission denied'
+				params?.fail?.(ERROR_CAMERA_NO_PERMISSION, msg);
+				resolve();
 				return;
 			}
 			const paramsJson: string = JSON.stringify({ isFront: params?.isFront ?? true }) ?? '{}';
@@ -307,9 +316,9 @@ function startCameraTest(params: StartCameraTestOptions): Promise<void> {
 		ensureMediaPermission('camera').then((result: number) => {
 			if (result != PERMISSION_GRANTED) {
 				globalState.cameraLastError.value = DeviceError.NO_SYSTEM_PERMISSION;
-				const denied: string = 'camera permission denied';
-				params.fail?.(ERR_PERMISSION_DENIED, denied);
-				reject(new Error(denied));
+				const msg: string = result == ERR_PERMISSION_DENIED ? 'camera permission permanently denied' : 'camera permission denied'
+				params.fail?.(ERROR_CAMERA_NO_PERMISSION, msg);
+				resolve();
 				return;
 			}
 			const paramsJson: string = JSON.stringify({ view: params.cameraView }) ?? '{}';
@@ -354,6 +363,7 @@ function setAudioRoute(params: SetAudioRouteOptions): void {
 	const routeValue: number = params.audioRoute == AudioOutput.EARPIECE ? 1 : 0;
 	const paramsJson: string = JSON.stringify({ route: routeValue }) ?? '{}';
 	invokeAtomicApi(API_SET_AUDIO_ROUTE, paramsJson, GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+	getGlobalState().currentAudioRoute.value = params.audioRoute == AudioOutput.EARPIECE ? AudioOutput.EARPIECE : AudioOutput.SPEAKERPHONE;
 }
 
 /**
@@ -391,6 +401,31 @@ function updateVideoQuality(params: UpdateVideoQualityOptions): void {
 		orientation: params.orientation ?? DEFAULT_VIDEO_ORIENTATION
 	}) ?? '{}';
 	invokeAtomicApi(API_UPDATE_VIDEO_QUALITY, paramsJson, GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
+	getGlobalState().localVideoQuality.value = params.quality;
+}
+
+/**
+ * 开始屏幕共享
+ * iOS 由原生 ScreenShareCoordinator 接管（拉起系统广播面板，扩展启动后再下发引擎，无需 appGroup）；失败通过 fail 回调上报
+ */
+function startScreenShare(params: StartScreenShareOptions | null): Promise<void> {
+	return new Promise<void>((resolve, _reject) => {
+		invokeAtomicApi(API_START_SCREEN_SHARE, '{}', GLOBAL_SCOPE_ID, (code: number, message: string, _data: string) => {
+			if (code == 0) {
+				params?.success?.();
+			} else {
+				params?.fail?.(code, message);
+			}
+			resolve();
+		});
+	});
+}
+
+/**
+ * 停止屏幕共享
+ */
+function stopScreenShare(): void {
+	invokeAtomicApi(API_STOP_SCREEN_SHARE, '{}', GLOBAL_SCOPE_ID, (_code: number, _message: string, _data: string) => { });
 }
 
 // ==================== Hook ====================
@@ -415,6 +450,7 @@ export type UseDeviceStateReturn = {
 	networkInfo: Ref<UTSJSONObject | null>;
 	networkQuality: Ref<number>;
 	localMirrorType: Ref<MirrorType>;
+	localVideoQuality: Ref<number>;
 	openLocalMicrophone: (params: OpenLocalMicrophoneOptions | null) => Promise<void>;
 	closeLocalMicrophone: () => void;
 	openLocalCamera: (params: OpenLocalCameraOptions | null) => Promise<void>;
@@ -426,6 +462,8 @@ export type UseDeviceStateReturn = {
 	setCaptureVolume: (params: VolumeOptions) => void;
 	switchMirror: (params: SwitchMirrorOptions) => void;
 	updateVideoQuality: (params: UpdateVideoQualityOptions) => void;
+	startScreenShare: (params: StartScreenShareOptions | null) => Promise<void>;
+	stopScreenShare: () => void;
 }
 
 /**
@@ -447,6 +485,7 @@ export function useDeviceState(): UseDeviceStateReturn {
 		networkInfo: globalState.networkInfo,
 		networkQuality: globalState.networkQuality,
 		localMirrorType: globalState.localMirrorType,
+		localVideoQuality: globalState.localVideoQuality,
 		openLocalMicrophone: (params: OpenLocalMicrophoneOptions | null): Promise<void> => { return openLocalMicrophone(params); },
 		closeLocalMicrophone: (): void => { closeLocalMicrophone(); },
 		openLocalCamera: (params: OpenLocalCameraOptions | null): Promise<void> => { return openLocalCamera(params); },
@@ -457,7 +496,9 @@ export function useDeviceState(): UseDeviceStateReturn {
 		setAudioRoute: (params: SetAudioRouteOptions): void => { setAudioRoute(params); },
 		setCaptureVolume: (params: VolumeOptions): void => { setCaptureVolume(params); },
 		switchMirror: (params: SwitchMirrorOptions): void => { switchMirror(params); },
-		updateVideoQuality: (params: UpdateVideoQualityOptions): void => { updateVideoQuality(params); }
+		updateVideoQuality: (params: UpdateVideoQualityOptions): void => { updateVideoQuality(params); },
+		startScreenShare: (params: StartScreenShareOptions | null): Promise<void> => { return startScreenShare(params); },
+		stopScreenShare: (): void => { stopScreenShare(); }
 	} as UseDeviceStateReturn;
 }
 
@@ -476,6 +517,7 @@ export function clearDeviceState(): void {
 	globalState.networkInfo.value = null;
 	globalState.networkQuality.value = -1;
 	globalState.localMirrorType.value = MirrorType.AUTO;
+	globalState.localVideoQuality.value = VideoQualityValue.QUALITY_720P;
 }
 
 export default useDeviceState;

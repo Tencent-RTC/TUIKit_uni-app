@@ -1,0 +1,211 @@
+<template>
+  <view class="cloud-recording-status">
+    <view v-if="isRecording" class="cloud-recording-status__chip" @tap="requestStopRecording">
+      <view class="cloud-recording-status__dot" :style="'opacity: ' + dotAlpha.toString() + '; transition-duration: ' + PULSE_HALF_DURATION_MS.toString() + 'ms;'"></view>
+      <text class="cloud-recording-status__label">{{ recordingLabel }}</text>
+    </view>
+
+    <RoomDialog
+      :modelValue="dialog.isVisible"
+      :title="dialog.title"
+      :message="dialog.message"
+      :primaryButtonText="dialog.primaryButtonText"
+      :primaryButtonVariant="dialog.primaryButtonVariant"
+      :secondaryButtonText="dialog.secondaryButtonText"
+      @update:modelValue="syncDialogVisible"
+      @primaryClick="dialog.onPrimary"
+      @secondaryClick="dialog.onSecondary"
+    />
+
+    <RoomToast v-model:visible="isToastVisible" :text="toastText" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { computed, ref, watch, nextTick, onMounted, onUnmounted } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { isManagerRole } from '@/uni_modules/roomkit-uvue/utils/permission'
+import {
+  RecordingStatusValue,
+  RecordingStopReasonValue,
+  RoomEvent,
+  RoomEventPayload,
+} from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { getUserDisplayName } from '@/uni_modules/roomkit-uvue/utils/displayName'
+import RoomDialog from '@/uni_modules/roomkit-uvue/components/base/Dialog/index.uvue'
+import RoomToast from '@/uni_modules/roomkit-uvue/components/base/Toast/index.uvue'
+import { useRecordingConfirm } from '@/uni_modules/roomkit-uvue/hooks/useRecordingConfirm'
+import { recordingChipWidthRpx } from '@/uni_modules/roomkit-uvue/utils/topBarLayout'
+import { PULSE_DURATION_MS, PULSE_MIN_ALPHA } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { RecordingDialog } from '@/uni_modules/roomkit-uvue/types/recording'
+import type { Timer } from '@/uni_modules/roomkit-uvue/types/base'
+
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+  }>(),
+  {
+    roomID: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'exit'): void
+  (e: 'widthChange', width: number): void
+}>()
+
+const PULSE_HALF_DURATION_MS = PULSE_DURATION_MS / 2
+
+const roomStore = useRoomState()
+const { currentRoom } = roomStore
+const { localParticipant } = useRoomParticipantState()
+const { loginUserInfo } = useLoginState()
+
+const { dialog, showDialog, hideDialog, showStopConfirm } = useRecordingConfirm()
+
+const isToastVisible = ref<boolean>(false)
+const toastText = ref<string>('')
+const dotAlpha = ref<number>(1)
+let pulseTimer: Timer = null
+
+const recordingLabel = computed<string>((): string => t('recording.recording', null))
+
+const isRecording = computed<boolean>((): boolean => {
+  const room = currentRoom.value
+  if (room == null) return false
+  return room.roomID == props.roomID && room.recordingInfo?.status == RecordingStatusValue.Recording
+})
+
+function syncDialogVisible(visible: boolean): void {
+  if (!visible) hideDialog()
+}
+
+function requestStopRecording(): void {
+  if (!isRecording.value) return
+  const role = localParticipant.value?.role
+  if (role == null || !isManagerRole(role)) return
+  showStopConfirm()
+}
+
+async function leaveRoomAndExit(): Promise<void> {
+  try {
+    await roomStore.leaveRoom()
+  } catch (error: any) {
+    console.error('leaveRoom failed', error)
+  }
+  emit('exit')
+}
+
+function isLocalUser(userID: string): boolean {
+  return userID.trim().length > 0 && userID == loginUserInfo.value?.userID
+}
+
+function showToast(key: string): void {
+  toastText.value = t(key, null)
+  isToastVisible.value = false
+  nextTick(() => {
+    isToastVisible.value = true
+  })
+}
+
+function handleRecordingStarted(payload: RoomEventPayload): void {
+  const operator = payload.operator
+  if (operator == null) return
+  if (operator.userID.trim().length == 0 || isLocalUser(operator.userID)) return
+  const noticeParams: UTSJSONObject = { name: getUserDisplayName(operator) }
+  showDialog(
+    {
+      title: t('recording.noticeTitle', null),
+      message: t('recording.noticeContent', noticeParams),
+      primaryButtonText: t('recording.noticeConfirm', null),
+      primaryButtonVariant: 'PRIMARY',
+      secondaryButtonText: t('recording.noticeCancel', null),
+      onSecondary: (): void => {
+        leaveRoomAndExit()
+      },
+    } as RecordingDialog,
+    null
+  )
+}
+
+function handleRecordingStopped(payload: RoomEventPayload): void {
+  hideDialog()
+  const reason = payload.reason
+  if (reason == RecordingStopReasonValue.RecorderLeftRoom) {
+    showToast('recording.endedAbnormal')
+    return
+  }
+  const operatorUserID = payload.operator?.userID ?? ''
+  if (!(reason == RecordingStopReasonValue.StoppedByUser && isLocalUser(operatorUserID))) showToast('recording.ended')
+}
+
+function stopPulse(): void {
+  const timer = pulseTimer
+  if (timer != null) clearInterval(timer)
+  pulseTimer = null
+  dotAlpha.value = 1
+}
+
+watch(
+  isRecording,
+  (recording: boolean) => {
+    emit('widthChange', recording ? recordingChipWidthRpx(recordingLabel.value) : 0)
+    if (recording) {
+      if (pulseTimer == null) {
+        dotAlpha.value = PULSE_MIN_ALPHA
+        pulseTimer = setInterval(() => {
+          dotAlpha.value = dotAlpha.value == 1 ? PULSE_MIN_ALPHA : 1
+        }, PULSE_HALF_DURATION_MS)
+      }
+    } else {
+      stopPulse()
+    }
+  },
+  { immediate: true }
+)
+
+onMounted(() => {
+  roomStore.subscribeEvent(RoomEvent.onRecordingStarted, handleRecordingStarted)
+  roomStore.subscribeEvent(RoomEvent.onRecordingStopped, handleRecordingStopped)
+})
+
+onUnmounted(() => {
+  roomStore.unsubscribeEvent(RoomEvent.onRecordingStarted, handleRecordingStarted)
+  roomStore.unsubscribeEvent(RoomEvent.onRecordingStopped, handleRecordingStopped)
+  stopPulse()
+})
+</script>
+
+<style>
+.cloud-recording-status__chip {
+  height: 44rpx;
+  margin-left: 4rpx;
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+  border-radius: 999rpx;
+  background-color: rgba(255, 69, 58, 0.14);
+  flex-direction: row;
+  align-items: center;
+}
+
+.cloud-recording-status__dot {
+  width: 12rpx;
+  height: 12rpx;
+  margin-right: 12rpx;
+  border-radius: 6rpx;
+  background-color: #FF453A;
+  transition-property: opacity;
+  transition-timing-function: ease-in-out;
+}
+
+.cloud-recording-status__label {
+  color: #FF453A;
+  font-size: 24rpx;
+  font-weight: 500;
+  lines: 1;
+}
+</style>

@@ -1,0 +1,89 @@
+import { computed, type ComputedRef } from 'vue'
+import { AudioOutput, type SetAudioRouteOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+
+export const SPEAKER_DEVICE_ID: string = 'speaker_1'
+export const EARPIECE_DEVICE_ID: string = 'speaker_0'
+
+export const ROUTE_KIND_SPEAKER: string = 'speaker'
+export const ROUTE_KIND_EARPIECE: string = 'earpiece'
+export const ROUTE_KIND_BLUETOOTH: string = 'bluetooth'
+export const ROUTE_KIND_WIRED: string = 'wired'
+
+export type CallAudioDevice = {
+  deviceId: string
+  deviceName: string
+}
+
+export type UseAudioRoutesReturn = {
+  devices: ComputedRef<CallAudioDevice[]>
+  currentId: ComputedRef<string>
+  currentDevice: ComputedRef<CallAudioDevice>
+  currentKind: ComputedRef<string>
+  selectAudioRoute: (device: CallAudioDevice) => void
+}
+
+const LOGICAL_DEVICES: CallAudioDevice[] = [
+  { deviceId: SPEAKER_DEVICE_ID, deviceName: 'speakerphone' },
+  { deviceId: EARPIECE_DEVICE_ID, deviceName: 'earpiece' }
+] as CallAudioDevice[]
+
+const BLUETOOTH_KEYWORDS: string[] = ['bluetooth', '蓝牙', 'airpods', 'buds', 'bt', 'ble']
+const WIRED_KEYWORDS: string[] = ['wired', 'usb', '有线', '耳机线', '3.5', 'aux', 'headphone']
+
+function containsKeyword(name: string, keywords: string[]): boolean {
+  const lower = name.toLowerCase()
+  let matched = false
+  keywords.forEach((keyword: string) => {
+    if (lower.indexOf(keyword) >= 0) matched = true
+  })
+  return matched
+}
+
+export function getRouteKind(device: CallAudioDevice): string {
+  if (device.deviceId == SPEAKER_DEVICE_ID || device.deviceName == 'speakerphone') return ROUTE_KIND_SPEAKER
+  if (device.deviceId == EARPIECE_DEVICE_ID || device.deviceName == 'earpiece') return ROUTE_KIND_EARPIECE
+  if (containsKeyword(device.deviceName, BLUETOOTH_KEYWORDS)) return ROUTE_KIND_BLUETOOTH
+  if (containsKeyword(device.deviceName, WIRED_KEYWORDS)) return ROUTE_KIND_WIRED
+  return ROUTE_KIND_BLUETOOTH
+}
+
+export function getRouteIconName(kind: string): string {
+  if (kind == ROUTE_KIND_SPEAKER) return 'speaker'
+  if (kind == ROUTE_KIND_BLUETOOTH) return 'bluetooth'
+  return 'earpiece'
+}
+
+function changeAudioOutput(device: CallAudioDevice): void {
+  const kind = getRouteKind(device)
+  if (kind == ROUTE_KIND_SPEAKER) {
+    useDeviceState().setAudioRoute({ audioRoute: AudioOutput.SPEAKERPHONE } as SetAudioRouteOptions)
+  } else if (kind == ROUTE_KIND_EARPIECE) {
+    useDeviceState().setAudioRoute({ audioRoute: AudioOutput.EARPIECE } as SetAudioRouteOptions)
+  }
+}
+
+export function useAudioRoutes(): UseAudioRoutesReturn {
+  const deviceState = useDeviceState()
+  const devices = computed<CallAudioDevice[]>((): CallAudioDevice[] => LOGICAL_DEVICES)
+  const currentId = computed<string>((): string => {
+    return deviceState.currentAudioRoute.value == AudioOutput.EARPIECE ? EARPIECE_DEVICE_ID : SPEAKER_DEVICE_ID
+  })
+  const currentDevice = computed<CallAudioDevice>((): CallAudioDevice => {
+    const found = LOGICAL_DEVICES.find((device: CallAudioDevice) => device.deviceId == currentId.value)
+    return found ?? ({ deviceId: currentId.value, deviceName: 'speakerphone' } as CallAudioDevice)
+  })
+  const currentKind = computed<string>((): string => getRouteKind(currentDevice.value))
+  return {
+    devices,
+    currentId,
+    currentDevice,
+    currentKind,
+    selectAudioRoute: (device: CallAudioDevice): void => { changeAudioOutput(device); }
+  } as UseAudioRoutesReturn
+}
+
+export function selectAudioRouteById(deviceId: string): void {
+  const audioRoute = deviceId == EARPIECE_DEVICE_ID ? AudioOutput.EARPIECE : AudioOutput.SPEAKERPHONE
+  useDeviceState().setAudioRoute({ audioRoute } as SetAudioRouteOptions)
+}

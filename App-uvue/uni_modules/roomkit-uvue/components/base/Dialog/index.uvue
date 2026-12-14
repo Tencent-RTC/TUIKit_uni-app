@@ -1,0 +1,368 @@
+<template>
+  <view
+    v-if="modelValue"
+    class="room-dialog"
+    :style="rootStyle"
+    @touchstart.stop="noop"
+    @touchmove.stop="noop"
+    @touchend.stop="noop"
+    @touchcancel.stop="noop"
+  >
+    <view class="room-dialog__mask" @touchend.stop="handleMaskTap" @touchcancel.stop="handleMaskTap"></view>
+
+    <view ref="cardView" class="room-dialog__card">
+      <view v-if="hasHead" class="room-dialog__head" @tap="hideKeyboard">
+        <text v-if="hasTitle" class="room-dialog__title" :class="{ 'room-dialog__title--center': isCenterStyle }">{{ title }}</text>
+        <view
+          v-if="hasCloseButton"
+          class="room-dialog__close"
+          :class="{ 'room-dialog__close--pressed': pressedTarget == 'close' }"
+          @tap.stop="handleCloseTap"
+          @touchstart="handleButtonTouchStart('close')"
+          @touchend="handleButtonTouchEnd"
+          @touchcancel="handleButtonTouchEnd"
+        >
+          <RoomIcon class="room-dialog__close-icon" src="/uni_modules/roomkit-uvue/static/room_close.png" />
+        </view>
+      </view>
+
+      <text
+        v-if="hasMessage"
+        class="room-dialog__message"
+        :class="{ 'room-dialog__message--center': isCenterStyle, 'room-dialog__message--spaced': hasHead }"
+        @tap="hideKeyboard"
+      >{{ message }}</text>
+
+      <view v-if="hasContentSlot" class="room-dialog__content" :class="{ 'room-dialog__content--spaced': hasContentSpacing }">
+        <slot name="contentView"></slot>
+      </view>
+
+      <view v-if="hasAction" class="room-dialog__actions" @tap="hideKeyboard">
+        <view
+          v-if="hasSecondaryButton"
+          class="room-dialog__button room-dialog__button--ghost"
+          :class="{ 'room-dialog__button--ghost-pressed': pressedTarget == 'secondary' }"
+          @tap.stop="handleSecondaryTap"
+          @touchstart="handleButtonTouchStart('secondary')"
+          @touchend="handleButtonTouchEnd"
+          @touchcancel="handleButtonTouchEnd"
+        >
+          <text class="room-dialog__button-text room-dialog__button-text--ghost">{{ secondaryButtonText }}</text>
+        </view>
+        <view v-if="hasSecondaryButton && hasPrimaryButton" class="room-dialog__button-gap"></view>
+        <view
+          v-if="hasPrimaryButton"
+          class="room-dialog__button"
+          :class="primaryButtonClass"
+          @tap.stop="handlePrimaryTap"
+          @touchstart="handleButtonTouchStart('primary')"
+          @touchend="handleButtonTouchEnd"
+          @touchcancel="handleButtonTouchEnd"
+        >
+          <text class="room-dialog__button-text" :class="primaryButtonTextClass">{{ primaryButtonText }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, useSlots, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import type { Variant } from '@/uni_modules/roomkit-uvue/constants/base'
+import type { PressedTarget } from '@/uni_modules/roomkit-uvue/types/base'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { MEASURE_RETRY_MAX } from '@/uni_modules/roomkit-uvue/constants/base'
+import { fetchComponentRect } from '@/uni_modules/roomkit-uvue/utils/componentRect'
+import type { ComponentRect } from '@/uni_modules/roomkit-uvue/utils/componentRect'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+    title?: string
+    message?: string
+    primaryButtonText?: string
+    primaryButtonVariant?: Variant
+    secondaryButtonText?: string
+    hasCloseButton?: boolean
+    isMaskClosable?: boolean
+  }>(),
+  {
+    modelValue: false,
+    title: '',
+    message: '',
+    primaryButtonText: '',
+    primaryButtonVariant: 'PRIMARY',
+    secondaryButtonText: '',
+    hasCloseButton: false,
+    isMaskClosable: true,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+  (e: 'primaryClick'): void
+  (e: 'secondaryClick'): void
+  (e: 'cancel'): void
+}>()
+
+const slots = useSlots()
+// #ifdef APP-ANDROID
+const hasContentSlot = computed<boolean>((): boolean => slots.get('contentView') != null)
+// #endif
+// #ifndef APP-ANDROID
+const hasContentSlot = computed<boolean>((): boolean => (slots as UTSJSONObject)['contentView'] != null)
+// #endif
+const pressedTarget = ref<PressedTarget>('')
+const cardView = ref<UniElement | null>(null)
+const cardHeightPx = ref<number>(0)
+const keyboardHeightPx = ref<number>(0)
+let keyboardListenerID: number | null = null
+
+const KEYBOARD_GAP_PX = rpxToPx(40)
+const windowHeightPx = uni.getSystemInfoSync().windowHeight
+
+const rootStyle = computed<string>((): string => {
+  const cardBottomPx = (windowHeightPx + cardHeightPx.value) / 2
+  const keyboardTopPx = windowHeightPx - keyboardHeightPx.value
+  const shiftPx = Math.max(0, cardBottomPx - (keyboardTopPx - KEYBOARD_GAP_PX))
+  return 'padding-bottom: ' + (shiftPx * 2).toString() + 'px;'
+})
+
+watch(
+  (): boolean => props.modelValue,
+  (isVisible: boolean | null) => {
+    if (isVisible != true) return
+    nextTick(() => {
+      fetchComponentRect(cardView.value, MEASURE_RETRY_MAX).then((rect: ComponentRect | null) => {
+        if (rect != null) cardHeightPx.value = rect!.height
+      })
+    })
+  },
+  { immediate: true }
+)
+
+const hasTitle = computed<boolean>((): boolean => props.title.length > 0)
+const hasMessage = computed<boolean>((): boolean => props.message.length > 0)
+const hasPrimaryButton = computed<boolean>((): boolean => props.primaryButtonText.length > 0)
+const hasSecondaryButton = computed<boolean>((): boolean => props.secondaryButtonText.length > 0)
+const hasAction = computed<boolean>((): boolean => hasPrimaryButton.value || hasSecondaryButton.value)
+const hasHead = computed<boolean>((): boolean => hasTitle.value || props.hasCloseButton)
+const isCenterStyle = computed<boolean>((): boolean => !props.hasCloseButton)
+const hasContentSpacing = computed<boolean>((): boolean => hasTitle.value || hasMessage.value || props.hasCloseButton)
+
+const primaryButtonVariantName = computed<string>((): string => {
+  if (props.primaryButtonVariant == 'GHOST') return 'ghost'
+  if (props.primaryButtonVariant == 'DANGER') return 'danger'
+  return 'primary'
+})
+const primaryButtonVariantClass = computed<string>((): string => 'room-dialog__button--' + primaryButtonVariantName.value)
+const primaryButtonClass = computed<string>((): string => {
+  if (pressedTarget.value == 'primary') return primaryButtonVariantClass.value + ' ' + primaryButtonVariantClass.value + '-pressed'
+  return primaryButtonVariantClass.value
+})
+const primaryButtonTextClass = computed<string>((): string => 'room-dialog__button-text--' + primaryButtonVariantName.value)
+
+function hideKeyboard(): void {
+  uni.hideKeyboard()
+}
+
+onMounted(() => {
+  keyboardListenerID = uni.onKeyboardHeightChange((res: OnKeyboardHeightChangeCallbackResult): void => {
+    keyboardHeightPx.value = res.height > 0 ? res.height : 0
+  })
+})
+
+onUnmounted(() => {
+  uni.offKeyboardHeightChange(keyboardListenerID)
+  keyboardListenerID = null
+})
+
+function dismiss(): void {
+  hideKeyboard()
+  emit('update:modelValue', false)
+}
+
+function cancel(): void {
+  dismiss()
+  emit('cancel')
+}
+
+function handleMaskTap(): void {
+  if (props.isMaskClosable) cancel()
+  else hideKeyboard()
+}
+
+function handleCloseTap(): void {
+  cancel()
+}
+
+function handleSecondaryTap(): void {
+  dismiss()
+  emit('secondaryClick')
+}
+
+function handlePrimaryTap(): void {
+  dismiss()
+  emit('primaryClick')
+}
+
+const handleButtonTouchStart = (target: PressedTarget): void => {
+  hideKeyboard()
+  pressedTarget.value = target
+}
+
+function handleButtonTouchEnd(): void {
+  pressedTarget.value = ''
+}
+</script>
+
+<style>
+.room-dialog {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 9999;
+  padding-left: 74rpx;
+  padding-right: 74rpx;
+  justify-content: center;
+}
+
+.room-dialog__mask {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(20, 19, 20, 0.32);
+}
+
+.room-dialog__card {
+  padding-top: 36rpx;
+  padding-right: 32rpx;
+  padding-bottom: 28rpx;
+  padding-left: 32rpx;
+  background-color: #FFFFFF;
+  border-radius: 24rpx;
+  flex-direction: column;
+}
+
+.room-dialog__head {
+  flex-direction: row;
+  align-items: center;
+}
+
+.room-dialog__title {
+  flex: 1;
+  font-size: 32rpx;
+  font-weight: 600;
+  color: #1C1B1C;
+  text-align: left;
+}
+
+.room-dialog__title--center {
+  text-align: center;
+}
+
+.room-dialog__close {
+  width: 54rpx;
+  height: 54rpx;
+  margin-left: 16rpx;
+  border-radius: 16rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.room-dialog__close--pressed {
+  background-color: rgba(28, 27, 28, 0.06);
+}
+
+.room-dialog__close-icon {
+  width: 32rpx;
+  height: 32rpx;
+}
+
+.room-dialog__message {
+  font-size: 28rpx;
+  color: #636263;
+  line-height: 36rpx;
+  text-align: left;
+}
+
+.room-dialog__message--center {
+  text-align: center;
+}
+
+.room-dialog__message--spaced {
+  margin-top: 16rpx;
+}
+
+.room-dialog__content {
+  flex-direction: column;
+}
+
+.room-dialog__content--spaced {
+  margin-top: 24rpx;
+}
+
+.room-dialog__actions {
+  margin-top: 32rpx;
+  flex-direction: row;
+}
+
+.room-dialog__button {
+  flex: 1;
+  height: 80rpx;
+  border-radius: 16rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.room-dialog__button-gap {
+  width: 16rpx;
+}
+
+.room-dialog__button--ghost {
+  background-color: rgba(28, 27, 28, 0.06);
+}
+
+.room-dialog__button--ghost-pressed {
+  background-color: #e4e4e4;
+}
+
+.room-dialog__button--primary {
+  background-color: #0071E3;
+}
+
+.room-dialog__button--primary-pressed {
+  background-color: rgba(0, 113, 227, 0.14);
+}
+
+.room-dialog__button--danger {
+  background-color: #FF453A;
+}
+
+.room-dialog__button--danger-pressed {
+  background-color: #F23F35;
+}
+
+.room-dialog__button-text {
+  font-size: 28rpx;
+  font-weight: bold;
+}
+
+.room-dialog__button-text--ghost {
+  color: #1C1B1C;
+}
+
+.room-dialog__button-text--primary {
+  color: #FFFFFF;
+}
+
+.room-dialog__button-text--danger {
+  color: #FFFFFF;
+}
+</style>

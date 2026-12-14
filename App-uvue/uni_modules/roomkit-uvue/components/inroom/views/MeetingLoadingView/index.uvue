@@ -1,0 +1,204 @@
+<template>
+  <view
+    v-if="isShown"
+    class="meeting-loading-view"
+    :style="'opacity: ' + rootOpacity.toString() + '; transition-duration: ' + FADE_MS.toString() + 'ms;'"
+    @touchstart.stop="noop"
+  >
+    <view class="meeting-loading-view__layer">
+      <view class="meeting-loading-view__spinner" :style="spinnerStyle">
+        <view class="meeting-loading-view__track" :style="ringStyle"></view>
+        <view :id="ARC_ELEMENT_ID" class="meeting-loading-view__arc" :style="arcStyle"></view>
+      </view>
+    </view>
+    <view class="meeting-loading-view__layer meeting-loading-view__layer--text">
+      <text class="meeting-loading-view__text">{{ t('MeetingView.Joining', null) }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, nextTick, onUnmounted } from 'vue'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import type { Timer } from '@/uni_modules/roomkit-uvue/types/base'
+import {
+  FADE_MS,
+  SPINNER_SIZE_RPX,
+  SPINNER_STROKE_WIDTH_RPX,
+  SPINNER_CENTER_OFFSET_RPX,
+  SPIN_DURATION_MS,
+} from '@/uni_modules/roomkit-uvue/constants/inRoom'
+
+const ARC_ELEMENT_ID = 'meeting-loading-arc'
+
+const isShown = ref<boolean>(false)
+const rootOpacity = ref<number>(0)
+const rotationDeg = ref<number>(0)
+const spinDurationMs = ref<number>(0)
+
+let hideTimer: Timer = null
+let spinTimer: Timer = null
+let spinAnimation: UniAnimation | null = null
+
+const spinnerSizePx = rpxToPx(SPINNER_SIZE_RPX)
+
+const spinnerStyle = computed<string>((): string => {
+  const marginBottomPx = rpxToPx(SPINNER_CENTER_OFFSET_RPX) * 2
+  return `width: ${spinnerSizePx}px; height: ${spinnerSizePx}px; margin-bottom: ${marginBottomPx}px;`
+})
+
+const ringStyle = computed<string>((): string => {
+  const borderWidthPx = rpxToPx(SPINNER_STROKE_WIDTH_RPX)
+  return `width: ${spinnerSizePx}px; height: ${spinnerSizePx}px; border-radius: ${spinnerSizePx / 2}px; border-width: ${borderWidthPx}px;`
+})
+
+const arcStyle = computed<string>((): string => {
+  return ringStyle.value + ` transform: rotate(${rotationDeg.value}deg); transition: transform ${spinDurationMs.value}ms linear;`
+})
+
+function clearHideTimer(): void {
+  if (hideTimer == null) return
+  clearTimeout(hideTimer!)
+  hideTimer = null
+}
+
+function turnOneRound(): void {
+  spinDurationMs.value = SPIN_DURATION_MS
+  rotationDeg.value += 360
+}
+
+function buildSpinKeyframes(): UniAnimationKeyframe[] {
+  const frames: UniAnimationKeyframe[] = []
+  frames.push({ transform: 'rotate(0deg)' } as UniAnimationKeyframe)
+  frames.push({ transform: 'rotate(360deg)' } as UniAnimationKeyframe)
+  return frames
+}
+
+function startTimerSpin(): void {
+  if (spinTimer != null) return
+  turnOneRound()
+  spinTimer = setInterval(() => {
+    turnOneRound()
+  }, SPIN_DURATION_MS)
+}
+
+function startSpin(attempt: number = 0): void {
+  if (!isShown.value || spinAnimation != null) return
+  const el = uni.getElementById(ARC_ELEMENT_ID)
+  if (el != null) {
+    const animation = el!.animate(buildSpinKeyframes(), {
+      duration: SPIN_DURATION_MS,
+      easing: 'linear',
+      iterations: Infinity,
+    })
+    if (animation != null) {
+      spinAnimation = animation
+      return
+    }
+  }
+  if (attempt == 0) {
+    setTimeout(() => {
+      startSpin(1)
+    }, 100)
+    return
+  }
+  startTimerSpin()
+}
+
+function stopSpin(): void {
+  if (spinAnimation != null) {
+    spinAnimation!.cancel()
+    spinAnimation = null
+  }
+  if (spinTimer == null) return
+  clearInterval(spinTimer!)
+  spinTimer = null
+}
+
+async function show(): Promise<void> {
+  clearHideTimer()
+  isShown.value = true
+  await nextTick()
+  rootOpacity.value = 1
+  startSpin()
+}
+
+function hide(): void {
+  clearHideTimer()
+  rootOpacity.value = 0
+  hideTimer = setTimeout(() => {
+    hideTimer = null
+    isShown.value = false
+    stopSpin()
+  }, FADE_MS)
+}
+
+onUnmounted(() => {
+  clearHideTimer()
+  stopSpin()
+})
+
+defineExpose({ show, hide })
+</script>
+
+<style>
+.meeting-loading-view {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: #F5F4F5;
+  transition-property: opacity;
+  transition-timing-function: ease;
+}
+
+.meeting-loading-view__layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.meeting-loading-view__layer--text {
+  padding-top: 128rpx;
+}
+
+.meeting-loading-view__spinner {
+  position: relative;
+}
+
+.meeting-loading-view__track {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.09);
+}
+
+.meeting-loading-view__arc {
+  position: absolute;
+  top: 0;
+  left: 0;
+  border-style: solid;
+  transform-origin: 50% 50%;
+  border-top-color: #0071E3;
+  border-right-color: #0071E3;
+  border-bottom-color: transparent;
+  border-left-color: transparent;
+}
+
+.meeting-loading-view__text {
+  font-size: 32rpx;
+  font-weight: 500;
+  color: #636263;
+  text-align: center;
+}
+</style>

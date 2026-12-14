@@ -1,0 +1,180 @@
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { DeviceStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { RoomParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { SPEAKER_HOLD_MS } from '@/uni_modules/roomkit-uvue/constants/base'
+import {
+  PAGE_CAPACITY,
+  ITEM_ASPECT_RATIO,
+  CONTENT_INSET_RPX,
+  ITEM_GAP_RPX,
+  FLOATING_INSET_RPX,
+  GRID_ROW_COUNT,
+  SCREEN_PAGE_KEY_PREFIX,
+  VideoStreamType,
+} from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { FloatingPosition, PositionedCell, Rect, Size } from '@/uni_modules/roomkit-uvue/types/roomView'
+
+type FloatingSideMap = {
+  LEFT: number
+  RIGHT: number
+}
+export const FloatingSide: FloatingSideMap = {
+  LEFT: 0,
+  RIGHT: 1,
+}
+
+export const DEFAULT_FLOATING_POSITION: FloatingPosition = { side: FloatingSide.RIGHT, verticalFraction: 0 } as FloatingPosition
+
+export type SpeakerState = {
+  userID: string
+  silentSinceMs: number
+}
+
+const EMPTY_RECT: Rect = { left: 0, top: 0, width: 0, height: 0 } as Rect
+
+function clamp(value: number, minimum: number, maximum: number): number {
+  return Math.min(Math.max(value, minimum), maximum)
+}
+
+function calcContentMargin(stage: Size): number {
+  return Math.min(rpxToPx(CONTENT_INSET_RPX), Math.min(stage.width, stage.height) / 8)
+}
+
+function calcFloatingMargin(stage: Size): number {
+  return Math.min(rpxToPx(FLOATING_INSET_RPX), Math.min(stage.width, stage.height) / 4)
+}
+
+function calcContentRect(stage: Size): Rect {
+  const edge = calcContentMargin(stage)
+  return { left: edge, top: edge, width: stage.width - edge * 2, height: stage.height - edge * 2 } as Rect
+}
+
+function splitStage(count: number, columns: number, rows: number, stage: Size): Rect[] {
+  const edgeInset = calcContentMargin(stage)
+  const itemGap = Math.min(rpxToPx(ITEM_GAP_RPX), Math.min(stage.width, stage.height) / 8)
+  const widthPerColumn = (stage.width - edgeInset * 2 - itemGap * (columns - 1)) / columns
+  const heightPerRow = (stage.height - edgeInset * 2 - itemGap * (rows - 1)) / rows
+  const width = Math.max(Math.min(widthPerColumn, heightPerRow * ITEM_ASPECT_RATIO), 0)
+  const height = width / ITEM_ASPECT_RATIO
+  const gridTop = (stage.height - height * rows - itemGap * (rows - 1)) / 2
+
+  const rects: Rect[] = [] as Rect[]
+  for (let index = 0; index < count; index++) {
+    const row = Math.floor(index / columns)
+    const itemsInRow = Math.min(columns, count - row * columns)
+    const rowWidth = width * itemsInRow + itemGap * (itemsInRow - 1)
+    const rowLeft = (stage.width - rowWidth) / 2
+    rects.push({ left: rowLeft + (index % columns) * (width + itemGap), top: gridTop + row * (height + itemGap), width: width, height: height } as Rect)
+  }
+  return rects
+}
+
+export function calcParticipantsRect(count: number, hasMultiplePages: boolean, stage: Size): Rect[] {
+  if (stage.width <= 0 || stage.height <= 0) return [] as Rect[]
+  if (hasMultiplePages) return splitStage(PAGE_CAPACITY, 3, GRID_ROW_COUNT, stage).slice(0, count)
+  if (count == 1) return [calcContentRect(stage)] as Rect[]
+  if (count == 2) return splitStage(2, 2, 1, stage)
+  if (count == 3 || count == 4) return splitStage(count, 2, GRID_ROW_COUNT, stage)
+  return splitStage(count, 3, GRID_ROW_COUNT, stage)
+}
+
+export function calcScreenRects(stage: Size): Rect[] {
+  return stage.width <= 0 || stage.height <= 0 ? [EMPTY_RECT] as Rect[] : [calcContentRect(stage)] as Rect[]
+}
+
+export function buildPositionedCells(
+  members: RoomParticipant[],
+  isScreenPage: boolean,
+  hasMultiplePages: boolean,
+  stage: Size
+): PositionedCell[] {
+  const rects = isScreenPage ? calcScreenRects(stage) : calcParticipantsRect(members.length, hasMultiplePages, stage)
+  const keyPrefix = isScreenPage ? SCREEN_PAGE_KEY_PREFIX : 'participant:'
+  const streamType = isScreenPage ? VideoStreamType.SCREEN : VideoStreamType.CAMERA
+  const cells: PositionedCell[] = [] as PositionedCell[]
+  members.forEach((participant: RoomParticipant, index: number): void => {
+    if (index >= rects.length) return
+    const rect = rects[index]
+    const key = `${keyPrefix}${participant.userID}`
+    const left = Math.round(rect.left)
+    const top = Math.round(rect.top)
+    const width = Math.round(rect.width)
+    const height = Math.round(rect.height)
+    cells.push({ key: key, participant: participant, streamType: streamType, left: left, top: top, width: width, height: height } as PositionedCell)
+  })
+  return cells
+}
+
+export function pickSpeaker(
+  candidates: RoomParticipant[],
+  getVolume: (userID: string) => number,
+  previous: SpeakerState | null,
+  nowMs: number
+): SpeakerState | null {
+  const speaking = candidates.filter((participant: RoomParticipant): boolean => participant.microphoneStatus == DeviceStatusValue.ON)
+  let loudest: RoomParticipant | null = null
+  for (const participant of speaking) {
+    if (getVolume(participant.userID) > 0 && (loudest == null || getVolume(participant.userID) > getVolume(loudest.userID))) {
+      loudest = participant
+    }
+  }
+  const loudestState: SpeakerState | null = loudest == null ? null : ({ userID: loudest.userID, silentSinceMs: 0 } as SpeakerState)
+  if (previous == null) return loudestState
+  const heldState = previous
+  const heldParticipant = speaking.find((participant: RoomParticipant): boolean => participant.userID == heldState.userID)
+  if (heldParticipant == null) return loudestState
+  if (getVolume(heldState.userID) > 0 || loudest == null) return { userID: heldState.userID, silentSinceMs: 0 } as SpeakerState
+  const silentSince = heldState.silentSinceMs > 0 ? heldState.silentSinceMs : nowMs
+  if (nowMs - silentSince >= SPEAKER_HOLD_MS) return loudestState
+  return { userID: heldState.userID, silentSinceMs: silentSince } as SpeakerState
+}
+
+function calcFloatingBounds(stage: Size): Rect {
+  if (stage.width <= 0 || stage.height <= 0) return EMPTY_RECT
+  const content = calcContentRect(stage)
+  const inset = Math.min(calcFloatingMargin(stage), Math.min(content.width, content.height) / 4)
+  return {
+    left: content.left + inset,
+    top: content.top + inset,
+    width: Math.max(content.width - inset * 2, 0),
+    height: Math.max(content.height - inset * 2, 0),
+  } as Rect
+}
+
+export function calcFloatingRect(stage: Size, position: FloatingPosition): Rect {
+  const bounds = calcFloatingBounds(stage)
+  if (bounds.width <= 0 || bounds.height <= 0) return EMPTY_RECT
+  const preferredWidth = Math.min(stage.width * 0.24, rpxToPx(240))
+  const widthFittingHeight = bounds.height * ITEM_ASPECT_RATIO
+  const width = Math.min(preferredWidth, widthFittingHeight)
+  const height = width / ITEM_ASPECT_RATIO
+  const maxTop = bounds.top + bounds.height - height
+  const top = bounds.top + Math.max(maxTop - bounds.top, 0) * clamp(position.verticalFraction, 0, 1)
+  const left = position.side == FloatingSide.LEFT ? bounds.left : bounds.left + bounds.width - width
+  return { left: left, top: top, width: width, height: height } as Rect
+}
+
+export function dragFloatingRect(start: Rect, stage: Size, dx: number, dy: number): Rect {
+  const bounds = calcFloatingBounds(stage)
+  if (bounds.width <= 0) return start
+  const maxLeft = Math.max(bounds.left + bounds.width - start.width, bounds.left)
+  const maxTop = Math.max(bounds.top + bounds.height - start.height, bounds.top)
+  return {
+    left: Math.round(clamp(start.left + dx, bounds.left, maxLeft)),
+    top: Math.round(clamp(start.top + dy, bounds.top, maxTop)),
+    width: Math.round(start.width),
+    height: Math.round(start.height),
+  } as Rect
+}
+
+export function settleFloatingPosition(start: Rect, stage: Size, dx: number, dy: number): FloatingPosition {
+  const dragged = dragFloatingRect(start, stage, dx, dy)
+  const bounds = calcFloatingBounds(stage)
+  if (bounds.height <= 0) return DEFAULT_FLOATING_POSITION
+  const maxTop = Math.max(bounds.top + bounds.height - dragged.height, bounds.top)
+  const top = clamp(dragged.top, bounds.top, maxTop)
+  return {
+    side: dragged.left + dragged.width / 2 < bounds.left + bounds.width / 2 ? FloatingSide.LEFT : FloatingSide.RIGHT,
+    verticalFraction: maxTop > bounds.top ? (top - bounds.top) / (maxTop - bounds.top) : 0,
+  } as FloatingPosition
+}

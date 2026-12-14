@@ -1,0 +1,75 @@
+import { ref } from 'vue'
+import { getNavigationBarInset } from '@/uni_modules/tuikit-atomicx-uvue'
+import {
+  CONTROL_PANEL_MODE_HIDDEN,
+  CONTROL_PANEL_MODE_COLLAPSED,
+  CONTROL_PANEL_MODE_EXPANDED,
+  INSET_RETRY_DELAYS_MS
+} from '../constants/controlPanel.uts'
+
+const PAD_TOP_RPX: number = 28
+const PAD_BOTTOM_RPX: number = 48
+const BUFFER_RPX: number = 8
+const INSET_EPSILON_RPX: number = 0.5
+
+function readScreenWidthPx(): number {
+  try {
+    const width = uni.getSystemInfoSync().screenWidth
+    return width > 0 ? width : 375
+  } catch (e) {
+    return 375
+  }
+}
+
+function convertPxToRpx(px: number): number {
+  return (px * 750) / readScreenWidthPx()
+}
+
+function readBottomInsetRpx(): number {
+  let px = 0
+  try {
+    const native = getNavigationBarInset()
+    if (!isNaN(native) && native > 0) px = native
+  } catch (e) {
+  }
+  try {
+    const windowInset = uni.getSystemInfoSync().safeAreaInsets?.bottom ?? 0
+    if (windowInset > px) px = windowInset
+  } catch (e) {
+  }
+  return convertPxToRpx(px)
+}
+
+const bottomInsetRpx = ref<number>(readBottomInsetRpx())
+
+export function updateBottomInset(logicalPx: number): void {
+  if (isNaN(logicalPx) || logicalPx < 0) return
+  const rpx = convertPxToRpx(logicalPx)
+  if (Math.abs(rpx - bottomInsetRpx.value) < INSET_EPSILON_RPX) return
+  bottomInsetRpx.value = rpx
+}
+
+export function retryReadBottomInset(): void {
+  INSET_RETRY_DELAYS_MS.forEach((delay: number) => {
+    setTimeout(() => {
+      const next = readBottomInsetRpx()
+      if (next - bottomInsetRpx.value > INSET_EPSILON_RPX) bottomInsetRpx.value = next
+    }, delay)
+  })
+}
+
+export function getControlPanelMode(immersive: boolean, isMulti: boolean): string {
+  if (immersive && !isMulti) return CONTROL_PANEL_MODE_HIDDEN
+  if (immersive && isMulti) return CONTROL_PANEL_MODE_COLLAPSED
+  return CONTROL_PANEL_MODE_EXPANDED
+}
+
+export function calcControlPanelHeight(mode: string, isTwoRow: boolean): number {
+  const inset = bottomInsetRpx.value
+  if (mode == CONTROL_PANEL_MODE_COLLAPSED) {
+    return PAD_TOP_RPX + 92 + PAD_BOTTOM_RPX + inset + BUFFER_RPX
+  }
+  let content = 116 + 54
+  if (isTwoRow) content += 52 + 104
+  return PAD_TOP_RPX + content + PAD_BOTTOM_RPX + inset + BUFFER_RPX
+}

@@ -14,6 +14,7 @@
 @Component
 export struct TUIVideoView {
   viewId: string = ''
+  controller: XComponentController = new XComponentController()
   onViewReady: (viewId: string) => void = (viewId: string) => {}
   onViewReleased: (viewId: string) => void = (viewId: string) => {}
 
@@ -21,7 +22,8 @@ export struct TUIVideoView {
     XComponent({
       id: this.viewId,
       type: XComponentType.SURFACE,
-      libraryname: 'liteavsdk'
+      libraryname: 'liteavsdk',
+      controller: this.controller
     })
       .onLoad(() => {
         this.onViewReady(this.viewId)
