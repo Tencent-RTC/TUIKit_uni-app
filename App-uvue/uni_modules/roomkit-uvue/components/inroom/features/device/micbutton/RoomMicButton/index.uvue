@@ -1,0 +1,242 @@
+<template>
+  <view class="bottom-btn">
+    <view
+      class="bottom-hit"
+      :style="rootStyle"
+      @tap="toggleMicrophone"
+      @touchstart="handlePressStart"
+      @touchend="handlePressEnd"
+      @touchcancel="handlePressEnd"
+    >
+      <view class="bottom-icon-box">
+        <view class="mic-glyph" :style="iconSizeStyle">
+          <RoomMicLevelView
+            v-if="isLevelVisible"
+            class="mic-level"
+            :volume="levelVolume"
+            :width="ICON_SIZE_PX"
+            :height="ICON_SIZE_PX"
+          />
+          <RoomIcon
+            class="mic-icon"
+            :style="iconSizeStyle"
+            :src="micIconSrc"
+          />
+        </view>
+        <view v-if="!hasPermission && !isMicBlocked" class="permission-badge">
+          <text class="permission-badge__mark">!</text>
+        </view>
+      </view>
+    </view>
+    <RoomToast
+      v-model:visible="isToastVisible"
+      :text="toastMessage"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
+import { onAppShow } from '@dcloudio/uni-app'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { DeviceStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { isManagerRole } from '@/uni_modules/roomkit-uvue/utils/permission'
+import { throttle } from '@/uni_modules/tuikit-atomicx-uvue/utils/lodash'
+import type { ThrottledAction } from '@/uni_modules/tuikit-atomicx-uvue/utils/lodash'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import RoomToast from '@/uni_modules/roomkit-uvue/components/base/Toast/index.uvue'
+import RoomMicLevelView from '@/uni_modules/roomkit-uvue/components/inroom/features/device/micbutton/RoomMicLevelView/index.uvue'
+import { enableMicrophone } from '@/uni_modules/roomkit-uvue/hooks/useLocalDevice'
+import { promptOpenSettings } from '@/uni_modules/tuikit-atomicx-uvue/utils/localDeviceControl'
+import { isPermissionPermanentlyDenied } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { getDevicePermission } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import {
+  ICON_SIZE_RPX,
+  UPDATE_INTERVAL_MS,
+  ROOM_DISABLED_ALPHA,
+  PRESSED_SCALE,
+  PRESSED_DURATION,
+} from '@/uni_modules/roomkit-uvue/constants/device'
+import { LOCAL_VOLUME_KEY } from '@/uni_modules/roomkit-uvue/constants/common'
+import { acceptTap } from '@/uni_modules/roomkit-uvue/utils/tapThrottle'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+const { currentRoom } = useRoomState()
+const participantStore = useRoomParticipantState()
+const localParticipant = participantStore.localParticipant
+const speakingUsers = participantStore.speakingUsers
+
+const ICON_SIZE_PX = rpxToPx(ICON_SIZE_RPX)
+
+const hasPermission = ref<boolean>(true)
+const isPressed = ref<boolean>(false)
+const volume = ref<number | null>(null)
+const isToastVisible = ref<boolean>(false)
+const toastMessage = ref<string>('')
+
+const isMicOn = computed<boolean>((): boolean => {
+  const participant = localParticipant.value
+  if (participant == null) return false
+  return participant.microphoneStatus == DeviceStatusValue.ON
+})
+
+const isAllMicDisabled = computed<boolean>((): boolean => currentRoom.value?.isAllMicrophoneDisabled == true)
+
+const isMicBlocked = computed<boolean>((): boolean => {
+  const participant = localParticipant.value
+  if (participant == null) return false
+  return isAllMicDisabled.value && !isManagerRole(participant.role)
+})
+
+const isLevelVisible = computed<boolean>((): boolean => volume.value != null)
+
+const levelVolume = computed<number>((): number => volume.value ?? 0)
+
+const micIconSrc = computed<string>((): string =>
+  isMicOn.value
+    ? '/uni_modules/roomkit-uvue/static/room_mic_on.png'
+    : '/uni_modules/roomkit-uvue/static/room_mic_off.png'
+)
+
+const iconSizeStyle = `width: ${ICON_SIZE_PX}px; height: ${ICON_SIZE_PX}px;`
+
+const rootStyle = computed<string>((): string => {
+  const alpha = !isMicOn.value && isMicBlocked.value ? ROOM_DISABLED_ALPHA : 1
+  if (!isPressed.value) return `opacity: ${alpha};`
+  return `opacity: ${alpha}; transform: scale(${PRESSED_SCALE}); transition-duration: ${PRESSED_DURATION}ms;`
+})
+
+const sampleLocalVolume: ThrottledAction = throttle((): void => {
+  if (isMicOn.value) {
+    volume.value = speakingUsers.value.get(LOCAL_VOLUME_KEY) ?? 0
+  } else {
+    volume.value = null
+  }
+}, UPDATE_INTERVAL_MS)
+
+function showToast(key: string): void {
+  toastMessage.value = t(key, null)
+  isToastVisible.value = true
+}
+
+function handlePressStart(): void {
+  isPressed.value = true
+}
+
+function handlePressEnd(): void {
+  isPressed.value = false
+}
+
+function refreshPermission(): void {
+  hasPermission.value = getDevicePermission('microphone') == 'granted'
+}
+
+async function toggleMicrophone(): Promise<void> {
+  if (!acceptTap('mic')) return
+  isPressed.value = false
+  if (isMicOn.value) {
+    try {
+      await participantStore.muteMicrophone()
+    } catch (e: any) {
+      showSdkError(e)
+    }
+    return
+  }
+  if (isMicBlocked.value) {
+    showToast('Device.AllMicDisabled')
+    return
+  }
+  const isOpened = await enableMicrophone()
+  refreshPermission()
+  if (isOpened) return
+  if (isPermissionPermanentlyDenied('microphone')) promptOpenSettings('microphone')
+}
+
+watch(speakingUsers, () => {
+  sampleLocalVolume.run()
+})
+
+watch(
+  isMicOn,
+  (isOn: boolean) => {
+    if (isOn) hasPermission.value = true
+    sampleLocalVolume.run()
+  },
+  { immediate: true }
+)
+
+onMounted(() => {
+  refreshPermission()
+})
+
+onAppShow((_options: OnShowOptions) => {
+  refreshPermission()
+})
+
+onUnmounted(() => {
+  sampleLocalVolume.cancel()
+})
+</script>
+
+<style>
+.bottom-btn {
+  align-items: center;
+  justify-content: center;
+}
+
+.bottom-hit {
+  align-items: center;
+  justify-content: center;
+  transition-property: transform;
+}
+
+.bottom-icon-box {
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 44rpx;
+  background-color: rgba(28, 27, 28, 0.06);
+  align-items: center;
+  justify-content: center;
+}
+
+.mic-glyph {
+  position: relative;
+}
+
+.mic-icon {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.mic-level {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.permission-badge {
+  position: absolute;
+  top: 12rpx;
+  right: 8rpx;
+  width: 28rpx;
+  height: 28rpx;
+  border-radius: 999rpx;
+  border-width: 3rpx;
+  border-style: solid;
+  border-color: #FFFFFF;
+  background-color: #FF9F0A;
+  align-items: center;
+  justify-content: center;
+}
+
+.permission-badge__mark {
+  color: #1C1B1C;
+  font-size: 18rpx;
+  font-weight: 700;
+  line-height: 22rpx;
+}
+</style>

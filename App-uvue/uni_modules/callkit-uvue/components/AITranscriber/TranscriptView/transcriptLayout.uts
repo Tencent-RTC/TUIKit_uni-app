@@ -1,0 +1,159 @@
+import { type TranscriberMessage } from '@/uni_modules/tuikit-atomicx-uvue/types/ai/aiTranscriber'
+import {
+  TRANSCRIPT_FONT_SIZE_SMALL,
+  TRANSCRIPT_FONT_SIZE_LARGE,
+  type TranscriptFontSize
+} from '../useTranscription'
+
+export const MAX_GROUPS: number = 2
+export const HINT_DURATION_MS: number = 1000
+export const SILENCE_TIMEOUT_MS: number = 3000
+export const LEAVE_DURATION_MS: number = 300
+export const ENTER_DELAY_MS: number = 16
+
+export const CARD_PADDING_X_RPX: number = 24
+export const CARD_PADDING_Y_RPX: number = 20
+export const GROUP_GAP_RPX: number = 16
+export const ORIGIN_GAP_RPX: number = 4
+export const NOTE_LINE_RPX: number = 84
+
+export const CARD_OUTER_MARGIN_RPX: number = 48
+export const CONTENT_WIDTH_RPX: number = 750 - CARD_OUTER_MARGIN_RPX * 2 - CARD_PADDING_X_RPX * 2
+export const SPEAKER_GAP_RPX: number = 16
+export const SPEAKER_MAX_RPX: number = 200
+export const ORIGIN_INDENT_RPX: number = 21
+
+export type CaptionGroup = {
+  uid: number
+  speakerId: string
+  message: TranscriberMessage
+  shown: boolean
+  leaving: boolean
+}
+
+export type CaptionRowView = {
+  uid: number
+  speaker: string
+  primary: string
+  origin: string
+  shown: boolean
+  leaving: boolean
+  fontRpx: number
+  lineRpx: number
+  originFontRpx: number
+  originLineRpx: number
+  heightRpx: number
+  rowStyle: string
+  speakerStyle: string
+  textStyle: string
+  originStyle: string
+}
+
+export function estimateTextWidthRpx(text: string, fontRpx: number): number {
+  let em: number = 0
+  for (let i = 0; i < text.length; i++) {
+    em += (text.charCodeAt(i) ?? 0) >= 0x2e80 ? 1 : 0.56
+  }
+  return em * fontRpx
+}
+
+export function estimateLines(text: string, fontRpx: number, widthRpx: number): number {
+  if (text.length == 0) return 1
+  const usable = Math.max(widthRpx, fontRpx)
+  return Math.max(1, Math.ceil(estimateTextWidthRpx(text, fontRpx) / usable))
+}
+
+export function getSpeakerFontSize(size: TranscriptFontSize): number {
+  if (size == TRANSCRIPT_FONT_SIZE_SMALL) return 28
+  if (size == TRANSCRIPT_FONT_SIZE_LARGE) return 36
+  return 32
+}
+
+export function getSpeakerLineHeight(size: TranscriptFontSize): number {
+  if (size == TRANSCRIPT_FONT_SIZE_SMALL) return 40
+  if (size == TRANSCRIPT_FONT_SIZE_LARGE) return 48
+  return 44
+}
+
+export function getOriginFontSize(size: TranscriptFontSize): number {
+  if (size == TRANSCRIPT_FONT_SIZE_SMALL) return 22
+  if (size == TRANSCRIPT_FONT_SIZE_LARGE) return 30
+  return 26
+}
+
+export function getOriginLineHeight(size: TranscriptFontSize): number {
+  if (size == TRANSCRIPT_FONT_SIZE_SMALL) return 32
+  if (size == TRANSCRIPT_FONT_SIZE_LARGE) return 40
+  return 36
+}
+
+export function getSpeakerKey(message: TranscriberMessage): string {
+  return message.speakerUserId.length > 0 ? message.speakerUserId : message.speakerUserName
+}
+
+export function buildMessageKey(message: TranscriberMessage): string {
+  return message.segmentId + '#' + (message.isCompleted ? '1' : '0') + '#' + message.sourceText
+    + '#' + JSON.stringify(message.translationTexts)
+}
+
+export function getLatestMessagePerSpeaker(list: TranscriberMessage[]): Map<string, TranscriberMessage> {
+  const latest: Map<string, TranscriberMessage> = new Map<string, TranscriberMessage>()
+  for (let i = 0; i < list.length; i++) {
+    const message = list[i]
+    const key = getSpeakerKey(message)
+    if (key.length == 0) continue
+    const prev = latest.get(key)
+    if (prev == null || message.timestamp >= prev!.timestamp) latest.set(key, message)
+  }
+  return latest
+}
+
+export function buildCaptionRow(
+  group: CaptionGroup,
+  targetLanguage: string,
+  showOriginal: boolean,
+  size: TranscriptFontSize,
+  isFirst: boolean
+): CaptionRowView {
+  const message = group.message
+  const translated = message.translationTexts.getString(targetLanguage) ?? ''
+  const primary = translated.length > 0 ? translated : message.sourceText
+  const origin = showOriginal && translated.length > 0 && translated != message.sourceText ? message.sourceText : ''
+  const lineRpx = getSpeakerLineHeight(size)
+  const fontRpx = getSpeakerFontSize(size)
+  const originFontRpx = getOriginFontSize(size)
+  const originLineRpx = getOriginLineHeight(size)
+  const speaker = message.speakerUserName.length > 0 ? message.speakerUserName : message.speakerUserId
+  const primaryLines = estimateLines(primary, fontRpx, CONTENT_WIDTH_RPX)
+  const originLines = origin.length > 0 ? estimateLines(origin, originFontRpx, CONTENT_WIDTH_RPX - ORIGIN_INDENT_RPX) : 0
+  let rowStyle = 'opacity: ' + (group.shown ? '1' : '0') + ';'
+  if (!group.leaving) {
+    rowStyle += ' margin-top: ' + (isFirst ? '0rpx;' : GROUP_GAP_RPX.toString() + 'rpx;')
+  }
+  return {
+    uid: group.uid,
+    speaker: speaker,
+    primary: primary,
+    origin: origin,
+    shown: group.shown,
+    leaving: group.leaving,
+    fontRpx: fontRpx,
+    lineRpx: lineRpx,
+    originFontRpx: originFontRpx,
+    originLineRpx: originLineRpx,
+    heightRpx: originLineRpx + primaryLines * lineRpx + (origin.length > 0 ? ORIGIN_GAP_RPX + originLines * originLineRpx : 0),
+    rowStyle: rowStyle,
+    speakerStyle: 'font-size: ' + originFontRpx.toString() + 'rpx; line-height: ' + originLineRpx.toString() + 'rpx;',
+    textStyle: 'font-size: ' + fontRpx.toString() + 'rpx; line-height: ' + lineRpx.toString() + 'rpx;',
+    originStyle: 'font-size: ' + originFontRpx.toString() + 'rpx; line-height: ' + originLineRpx.toString() + 'rpx;'
+  } as CaptionRowView
+}
+
+export function calcListHeight(rows: CaptionRowView[]): number {
+  if (rows.length == 0) return 0
+  let total: number = 0
+  for (let i = 0; i < rows.length; i++) {
+    total += rows[i].heightRpx
+  }
+  return total + GROUP_GAP_RPX * (rows.length - 1)
+}

@@ -252,7 +252,6 @@ export function reportScene(scene: string) {
   reportUIComponentType(metrics!)
 }
 
-
 export function reportUIPlatform(platform : number = 52) {
   // 显式上报后，不再被延迟的默认值 52 覆盖
   hasReportedUIPlatform = true
@@ -275,6 +274,7 @@ export function setFramework(component: number = 21) {
       callback = (jsonData: string): void => {
       }
     )
+    ExperimentalApiInvoker.shared.setFrameworkInfo(component.toInt())
   });
 }
 
@@ -282,6 +282,7 @@ export function setCallFramework(component: number = 17) {
   DispatchQueue.main.async(execute = (): void => {
     const data = { "api": "setFramework", "params": { "framework": 11, "component": component } }
     ExperimentalApiInvoker.shared.callCallExperimentalAPI(JSON.stringify(data) ?? "")
+    ExperimentalApiInvoker.shared.setFrameworkInfo(component.toInt())
   });
 }
 
@@ -312,6 +313,55 @@ export function enableMultiDeviceAbility(enable: Boolean) {
   })
 }
 
+export function warmUpCallDevice() {
+  DispatchQueue.main.async(execute = (): void => {
+    CallStateStore.shared.ensureStarted()
+  })
+}
+
+export function getNavigationBarInset(): number {
+  return -1
+}
+
+export function showNativeToast(message: string) {
+  DispatchQueue.main.async(execute = (): void => {
+    ToastManager.show(message)
+  })
+}
+
+export function showFloatBanner(options: string) {
+  DispatchQueue.main.async(execute = (): void => {
+    FloatBannerManager.shared.show(options)
+  })
+}
+
+export function hideFloatBanner() {
+  DispatchQueue.main.async(execute = (): void => {
+    FloatBannerManager.shared.hide()
+  })
+}
+
+@UTSJS.keepAlive
+export function addFloatBannerClickListener(click: () => void) {
+  DispatchQueue.main.async(execute = (): void => {
+    FloatBannerManager.shared.setClickListener(click)
+  })
+}
+
+@UTSJS.keepAlive
+export function addFloatBannerActionListener(onAction: (action: string) => void) {
+  DispatchQueue.main.async(execute = (): void => {
+    FloatBannerManager.shared.setActionListener(onAction)
+  })
+}
+
+@UTSJS.keepAlive
+export function removeFloatBannerListeners() {
+  DispatchQueue.main.async(execute = (): void => {
+    FloatBannerManager.shared.removeListeners()
+  })
+}
+
 /**
  * 启动悬浮窗
  */
@@ -324,13 +374,18 @@ export function startFloatView(options: string, callback: (code: number, message
   })
 }
 
+export function handOverCameraPreview(): boolean {
+  return FloatViewManager.shared.handOverCameraPreview()
+}
+
 /**
  * 停止悬浮窗
  */
-export function stopFloatView() {
+export function stopFloatView(complete: () => void) {
   DispatchQueue.main.async(execute = (): void => {
     console.log("stopFloatView called")
     FloatViewManager.shared.stopFloatView()
+    complete()
   })
 }
 
@@ -370,7 +425,6 @@ export function startAudioForegroundService() {
 export function stopAudioForegroundService() {
 }
 
-
 /**
  * 将 uni 静态资源路径（/static/xxx.png）转换为原生可识别的绝对路径
  * 原生自定义组件（CallCoreView）无法解析 /static 相对路径，需转为沙箱绝对路径
@@ -379,12 +433,33 @@ export function getStaticResourcePath(path: string): string {
   return UTSiOS.getResourcePath(path)
 }
 
-// 通话铃声能力已下线，保留空实现与 Android 对齐，避免调用方编译报错
-export function playCallRingtone(path: string, loop: boolean) {
+/**
+ * 播放通话铃声
+ * iOS 走 TRTC 音效混音器（CallRingtonePlayer），与通话音频共用 AVAudioSession，
+ * 切后台、开麦后仍可出声；InnerAudioContext 在这些场景下会被系统静音。
+ * @param path uni 资源路径（/uni_modules/xxx.mp3）或绝对路径
+ * @param loop 是否循环
+ * @param fallbackPath path 播放失败时改播的铃声，空串表示不回退
+ */
+export function playCallRingtone(path: string, loop: boolean, fallbackPath: string = "") {
+  DispatchQueue.main.async(execute = (): void => {
+    const realPath: string = UTSiOS.getResourcePath(path)
+    let realFallbackPath: string = ""
+    if (fallbackPath.length > 0) {
+      realFallbackPath = UTSiOS.getResourcePath(fallbackPath)
+    }
+    console.log(`[playCallRingtone] path=${path} realPath=${realPath} fallback=${realFallbackPath} loop=${loop}`)
+    CallRingtonePlayer.shared.play(realPath, fallbackPath = realFallbackPath, loop = loop)
+  })
 }
 
-// 通话铃声能力已下线，保留空实现与 Android 对齐，避免调用方编译报错
+/**
+ * 停止通话铃声
+ */
 export function stopCallRingtone() {
+  DispatchQueue.main.async(execute = (): void => {
+    CallRingtonePlayer.shared.stop()
+  })
 }
 
 /**
@@ -461,8 +536,23 @@ export function fetchLogFileList(): string {
 export function shareLog(row: number) {
   DispatchQueue.main.async(execute = (): void => {
     console.log("shareLog called, row:", row)
-    LogUpload.shared.shareLog(Int(row))
+    LogUpload.shared.shareLog(Int(row), viewController = UTSiOS.getCurrentViewController())
   })
+}
+
+// ================= KeepScreenOn: acquireKeepScreenOn / releaseKeepScreenOn ====================
+
+/**
+ * iOS 屏幕常亮由 uni.setKeepScreenOn → UIApplication.shared.isIdleTimerDisabled 稳定生效，
+ * 与页面栈无关，不需要按窗口配对，此处仅作跨端契约空实现。
+ */
+export function acquireKeepScreenOn(_tag: string) {
+}
+
+/**
+ * 与 [acquireKeepScreenOn] 配对；iOS 由上层 uni.setKeepScreenOn(false) 释放。
+ */
+export function releaseKeepScreenOn(_tag: string) {
 }
 
 // ================= Atomic Engine Bridge（atomicx-core invoke / query / subscribe / unsubscribe） =================
@@ -486,12 +576,37 @@ export function invokeAtomicApi(
 ) {
   DispatchQueue.main.async(execute = (): void => {
     ensureUIPlatformReported()
+    if (api == "RoomModule.leaveRoom" || api == "RoomModule.endRoom") {
+      RoomViewReleaser.markLeaving(id)
+    }
+    if (api == "RoomModule.joinRoom" || api == "RoomModule.createAndJoinRoom") {
+      RoomViewReleaser.clearLeaving(id)
+    }
+    // iOS 屏幕共享需要拉起系统广播面板并完成扩展握手（Darwin 通知，不依赖 App Group），由 ScreenShareCoordinator 接管（Android 无此流程）
+    const handled: boolean = ScreenShareCoordinator.shared.intercept(api, (code: NSNumber, message: string, data: string): void => {
+      callback(code as number, message, data);
+    });
+    if (handled) {
+      return;
+    }
+    if (api == "CallModule.callExperimentalAPI") {
+      CallPictureInPictureRefresher.shared.onConfig(paramsJson)
+    }
     EngineBridge.invoke(
       api,
       AtomicCoreBridge.parseParams(api, paramsJson),
       id,
       (code: NSNumber, message: string, data: string): void => {
-        callback(code as number, message, data);
+        // 进房 / 退房成功后注册 / 移除系统录屏监听
+        ScreenShareCoordinator.shared.onRoomLifecycleResult(api, code);
+        const resultCode: number = code as number;
+        // 退房失败时恢复渲染器的绑定能力（成功则保持 leaving，直到下次进房）
+        if (resultCode != 0 && (api == "RoomModule.leaveRoom" || api == "RoomModule.endRoom")) {
+          DispatchQueue.main.async(execute = (): void => {
+            RoomViewReleaser.clearLeaving(id)
+          })
+        }
+        callback(resultCode, message, data);
       }
     );
   });

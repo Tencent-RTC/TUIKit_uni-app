@@ -1,0 +1,400 @@
+<template>
+  <view class="history-panel">
+    <view class="history-filter">
+      <view v-for="tab in filterTabs" :key="tab.key" :class="tab.tabClass" @click="selectFilter(tab.index)">
+        <text :class="tab.textClass">{{ tab.label }}</text>
+      </view>
+      <text class="history-filter-mode" @click="toggleMode">{{ modeText }}</text>
+    </view>
+    <scroll-view class="history-scroll" scroll-y="true" :show-scrollbar="false" @click="onBlankTap">
+      <view v-for="section in sections" :key="section.key" class="history-section">
+        <text v-if="section.title.length > 0" class="history-group">{{ section.title }}</text>
+        <view class="history-card">
+          <view v-for="row in section.rows" :key="row.id" :class="row.dividerClass">
+            <view class="history-delete" @click="onDeleteTap(row.callId, row.id)">
+              <image class="history-delete-icon" :src="deleteIcon" mode="aspectFit" />
+            </view>
+            <view :class="rowClassOf(row.id)" :style="rowStyleOf(row.id)"
+              @touchstart="onTouchStart($event, row.id)"
+              @touchmove="onTouchMove($event, row.id)"
+              @touchend="onTouchEnd($event, row.id)"
+              @touchcancel="onTouchCancel(row.id)"
+              @click="onRowTap(row.id)">
+              <image class="history-avatar" :src="defaultAvatar" mode="aspectFit" />
+              <view class="history-info">
+                <text :class="row.nameClass">{{ row.name }}</text>
+                <view class="history-sub-row">
+                  <image class="history-direction" :src="row.directionIcon" mode="aspectFit" />
+                  <text :class="row.subClass">{{ row.sub }}</text>
+                </view>
+              </view>
+              <text class="history-time">{{ row.time }}</text>
+            </view>
+          </view>
+        </view>
+      </view>
+      <view v-if="allRows.length == 0" class="history-empty">
+        <image class="history-empty-icon" :src="emptyIcon" mode="aspectFit" />
+        <text class="history-empty-title">{{ emptyTitle }}</text>
+        <text v-if="emptySub.length > 0" class="history-empty-sub">{{ emptySub }}</text>
+      </view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onMounted, ref } from 'vue'
+import { t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import {
+  CallMediaType,
+  type RecentCall,
+  type DeleteRecentCallsOptions
+} from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { getCallImageSrc, getDefaultAvatarSrc } from '@/uni_modules/callkit-uvue/utils/icons.uts'
+import { showToast } from '@/uni_modules/callkit-uvue/components/Common/CallToast/useCallToast.uts'
+
+type TouchPoint = {
+  x: number
+  y: number
+}
+
+type FilterTab = {
+  key: string
+  index: number
+  label: string
+  tabClass: string
+  textClass: string
+}
+
+type HistoryRowView = {
+  id: string
+  callId: string
+  name: string
+  sub: string
+  time: string
+  missed: boolean
+  dayKey: string
+  dayLabel: string
+  directionIcon: string
+  dividerClass: string
+  nameClass: string
+  subClass: string
+}
+
+type HistorySection = {
+  key: string
+  title: string
+  rows: HistoryRowView[]
+}
+
+const DELETE_WIDTH: number = 56
+const OVER_PULL: number = 10
+const SWIPE_LOCK: number = 6
+const OPEN_AT: number = 40
+const CLICK_GUARD_MS: number = 400
+const MOVE_FRAME_MS: number = 16
+
+const callState = useCallState()
+const loginState = useLoginState()
+const defaultAvatar: string = getDefaultAvatarSrc()
+const outIcon: string = getCallImageSrc('call_out')
+const inIcon: string = getCallImageSrc('call_in')
+const missedIcon: string = getCallImageSrc('call_in_missed')
+const emptyIcon: string = getCallImageSrc('history_empty')
+const deleteIcon: string = getCallImageSrc('trash')
+const filterIndex = ref<number>(0)
+const groupMode = ref<number>(0)
+const expandedID = ref<string>('')
+const dragID = ref<string>('')
+const dragShift = ref<number>(0)
+
+let swipeID: string = ''
+let swipeStartX: number = 0
+let swipeStartY: number = 0
+let swipeBase: number = 0
+let swipeShift: number = 0
+let swipeActive: boolean = false
+let guardAt: number = 0
+let lastMoveRenderAt: number = 0
+
+function pad2(value: number): string {
+  return value < 10 ? '0' + value.toString() : value.toString()
+}
+
+function dayKeyOf(ms: number): string {
+  if (ms <= 0) return 'unknown'
+  const date = new Date(ms)
+  return date.getFullYear().toString() + '-' + date.getMonth().toString() + '-' + date.getDate().toString()
+}
+
+function dayLabelOf(ms: number): string {
+  if (ms <= 0) return t('call.historyGroupEarlier')
+  const key = dayKeyOf(ms)
+  if (key == dayKeyOf(Date.now())) return t('call.historyGroupToday')
+  if (key == dayKeyOf(Date.now() - 86400000)) return t('call.historyGroupYesterday')
+  return t('call.historyGroupEarlier')
+}
+
+function formatClock(ms: number, dayMode: boolean): string {
+  if (ms <= 0) return ''
+  const date = new Date(ms)
+  const key = dayKeyOf(ms)
+  const today = dayKeyOf(Date.now())
+  const yesterday = dayKeyOf(Date.now() - 86400000)
+  const sameDay = dayMode ? (key == today || key == yesterday) : key == today
+  if (sameDay) return pad2(date.getHours()) + ':' + pad2(date.getMinutes())
+  return pad2(date.getMonth() + 1) + '-' + pad2(date.getDate())
+}
+
+function formatDuration(seconds: number): string {
+  const total = Math.floor(seconds)
+  return pad2(Math.floor(total / 60)) + ':' + pad2(total % 60)
+}
+
+function subTextOf(record: RecentCall, missed: boolean, outgoing: boolean): string {
+  const media = record.mediaType == CallMediaType.Video ? t('call.videoCallLabel') : t('call.audioCallLabel')
+  if (record.duration > 0) {
+    const dir = outgoing ? t('call.historyOutgoing') : t('call.historyIncoming')
+    return t('call.historyAnswered', {
+      dir: dir,
+      duration: formatDuration(record.duration),
+      media: media
+    } as UTSJSONObject)
+  }
+  const dir = missed ? t('call.historyIncomingMissed')
+    : (outgoing ? t('call.historyOutgoing') : t('call.historyIncoming'))
+  return t('call.historyUnanswered', { dir: dir, media: media } as UTSJSONObject)
+}
+
+function rowStyleOf(id: string): string {
+  let px = 0
+  if (dragID.value == id) px = dragShift.value
+  else if (expandedID.value == id) px = -DELETE_WIDTH
+  return 'transform: translateX(' + px.toString() + 'px);'
+}
+
+function rowClassOf(id: string): string {
+  return dragID.value == id ? 'history-row history-row-dragging' : 'history-row'
+}
+
+const selfID = computed<string>((): string => {
+  const profile = loginState.loginUserInfo.value
+  if (profile == null) return ''
+  return profile!.userID ?? ''
+})
+
+const filterTabs = computed<FilterTab[]>((): FilterTab[] => {
+  const labels: string[] = [t('call.historyAll'), t('call.historyMissed')]
+  const keys: string[] = ['all', 'missed']
+  const result: FilterTab[] = []
+  for (let i = 0; i < labels.length; i++) {
+    const active = filterIndex.value == i
+    result.push({
+      key: keys[i],
+      index: i,
+      label: labels[i],
+      tabClass: active ? 'history-filter-tab history-filter-tab-on' : 'history-filter-tab',
+      textClass: active ? 'history-filter-text history-filter-text-on' : 'history-filter-text'
+    } as FilterTab)
+  }
+  return result
+})
+
+const modeText = computed<string>((): string => {
+  return (groupMode.value == 0 ? t('call.historyAllMode') : t('call.historyDayMode')) + ' ▾'
+})
+
+function displayName(inviterId: string, inviteeIds: string[]): string {
+  if (inviterId == selfID.value && inviteeIds.length > 0) return inviteeIds[0]
+  return inviterId.length > 0 ? inviterId : '—'
+}
+
+const allRows = computed<HistoryRowView[]>((): HistoryRowView[] => {
+  const result: HistoryRowView[] = []
+  const records = callState.recentCalls.value
+  const dayMode = groupMode.value == 1
+  for (let i = 0; i < records.length; i++) {
+    const record = records[i]
+    const missed = record.result == 1 || (record.duration == 0 && record.inviterId != selfID.value)
+    if (filterIndex.value == 1 && !missed) continue
+    const outgoing = record.inviterId == selfID.value
+    const rowID = record.callId + ':' + record.startTime.toString() + ':' + i.toString()
+    result.push({
+      id: rowID,
+      callId: record.callId,
+      name: displayName(record.inviterId, record.inviteeIds),
+      sub: subTextOf(record, missed, outgoing),
+      time: formatClock(record.startTime, dayMode),
+      missed: missed,
+      dayKey: dayKeyOf(record.startTime),
+      dayLabel: dayLabelOf(record.startTime),
+      directionIcon: missed ? missedIcon : (outgoing ? outIcon : inIcon),
+      dividerClass: 'history-row-wrap',
+      nameClass: missed ? 'history-name history-name-missed' : 'history-name',
+      subClass: missed ? 'history-sub history-sub-missed' : 'history-sub'
+    } as HistoryRowView)
+  }
+  return result
+})
+
+const sections = computed<HistorySection[]>((): HistorySection[] => {
+  const list = allRows.value
+  const result: HistorySection[] = []
+  if (groupMode.value == 0) {
+    if (list.length > 0) {
+      result.push({ key: 'flat', title: '', rows: list } as HistorySection)
+      list[0].dividerClass = 'history-row-wrap'
+      for (let i = 1; i < list.length; i++) {
+        list[i].dividerClass = 'history-row-wrap history-row-wrap-divider'
+      }
+    }
+    return result
+  }
+  for (let i = 0; i < list.length; i++) {
+    const row = list[i]
+    let section: HistorySection | null = null
+    for (let j = 0; j < result.length; j++) {
+      if (result[j].key == row.dayKey) {
+        section = result[j]
+        break
+      }
+    }
+    if (section == null) {
+      section = { key: row.dayKey, title: row.dayLabel, rows: [] as HistoryRowView[] } as HistorySection
+      result.push(section)
+    }
+    row.dividerClass = section!.rows.length > 0
+      ? 'history-row-wrap history-row-wrap-divider' : 'history-row-wrap'
+    section!.rows.push(row)
+  }
+  return result
+})
+
+const emptyTitle = computed<string>((): string => {
+  return filterIndex.value == 1 ? t('call.historyMissedEmpty') : t('call.historyEmpty')
+})
+
+const emptySub = computed<string>((): string => {
+  return filterIndex.value == 1 ? '' : t('call.historyEmptySub')
+})
+
+function resetSwipe(): void {
+  swipeID = ''
+  swipeActive = false
+  swipeShift = 0
+  lastMoveRenderAt = 0
+  dragID.value = ''
+  dragShift.value = 0
+}
+
+function selectFilter(index: number): void {
+  filterIndex.value = index
+  expandedID.value = ''
+  resetSwipe()
+}
+
+function toggleMode(): void {
+  groupMode.value = groupMode.value == 0 ? 1 : 0
+  expandedID.value = ''
+  resetSwipe()
+}
+
+function readPoint(e: any): TouchPoint | null {
+  const event = e as UniTouchEvent
+  let list = event.changedTouches
+  if (list.length == 0) list = event.touches
+  if (list.length == 0) return null
+  return { x: list[0].pageX, y: list[0].pageY } as TouchPoint
+}
+
+function onTouchStart(e: any, id: string): void {
+  const point = readPoint(e)
+  if (point == null) return
+  swipeID = id
+  swipeStartX = point!.x
+  swipeStartY = point!.y
+  swipeBase = expandedID.value == id ? -DELETE_WIDTH : 0
+  swipeShift = swipeBase
+  swipeActive = false
+  dragID.value = ''
+  dragShift.value = 0
+  if (expandedID.value.length > 0 && expandedID.value != id) expandedID.value = ''
+}
+
+function onTouchMove(e: any, id: string): void {
+  if (swipeID != id) return
+  const point = readPoint(e)
+  if (point == null) return
+  const dx = point!.x - swipeStartX
+  const dy = point!.y - swipeStartY
+  if (!swipeActive) {
+    if (Math.abs(dx) < SWIPE_LOCK) return
+    if (Math.abs(dx) <= Math.abs(dy)) {
+      resetSwipe()
+      return
+    }
+    swipeActive = true
+  }
+  let next = Math.round(swipeBase + dx)
+  if (next > 0) next = 0
+  if (next < -(DELETE_WIDTH + OVER_PULL)) next = -(DELETE_WIDTH + OVER_PULL)
+  swipeShift = next
+  const now = Date.now()
+  if (now - lastMoveRenderAt < MOVE_FRAME_MS) return
+  lastMoveRenderAt = now
+  if (dragID.value != id) dragID.value = id
+  if (dragShift.value != next) dragShift.value = next
+}
+
+function onTouchEnd(_e: any, id: string): void {
+  if (swipeID != id) return
+  const wasActive = swipeActive
+  const shift = swipeShift
+  resetSwipe()
+  if (!wasActive) return
+  guardAt = Date.now()
+  expandedID.value = shift < -OPEN_AT ? id : ''
+}
+
+function onTouchCancel(id: string): void {
+  if (swipeID != id) return
+  resetSwipe()
+}
+
+function guarded(): boolean {
+  return Date.now() - guardAt < CLICK_GUARD_MS
+}
+
+function onRowTap(_id: string): void {
+  if (guarded()) return
+  if (expandedID.value.length > 0) expandedID.value = ''
+}
+
+function onBlankTap(): void {
+  if (guarded()) return
+  if (expandedID.value.length > 0) expandedID.value = ''
+}
+
+function onDeleteTap(callId: string, rowID: string): void {
+  if (guarded()) return
+  if (expandedID.value != rowID) return
+  expandedID.value = ''
+  const options = {
+    callIdList: [callId],
+    fail: (code: number, _message: string): void => {
+      showToast(t('call.failed', { detail: code.toString() } as UTSJSONObject))
+    }
+  } as DeleteRecentCallsOptions
+  callState.deleteRecentCalls(options)
+}
+
+onMounted((): void => {
+  callState.queryRecentCalls(null)
+})
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

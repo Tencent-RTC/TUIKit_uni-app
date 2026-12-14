@@ -1,0 +1,94 @@
+/**
+ * 房间生命周期编排（state 模块内部使用，不对外暴露）。
+ *
+ * 子 state 实现 {@link RoomLifecycleHooks} 后通过 {@link registerRoomLifecycle}
+ * 注册，即可在 RoomState 编排进/退房时被回调：
+ *   1. 进房前广播 beforeEnterRoom(roomID)，用于注册 observer、绑定 roomID
+ *   2. 进房成功后广播 afterEnterRoom(info)，用于基于房间信息初始化状态
+ *   3. 退房后广播 didLeaveRoom(roomID)，用于解绑 observer、清空状态
+ *
+ * 钩子内禁止抛错；广播器会 catch 并 warn 但不会中断后续广播。
+ *
+ * @internal
+ */
+import { RoomInfo } from '../../../types/room/room'
+
+/**
+ * 房间生命周期钩子。四个钩子全部可选，子 state 只关心自己需要的时机即可实现。
+ *
+ * @internal
+ */
+export type RoomLifecycleHooks = {
+  beforeEnterRoom?: (roomID: string) => void
+  afterEnterRoom?: (info: RoomInfo) => void
+  didLeaveRoom?: (roomID: string) => void
+  /** 登出 / 换账号：只做本地清理（解绑订阅、清空状态），不向引擎发请求。 */
+  didLogout?: () => void
+}
+
+const lifecycleSubscribers: RoomLifecycleHooks[] = []
+
+/**
+ * 子 state 自注册入口。幂等：同一实例重复注册不会重复触发。
+ * @internal
+ */
+export function registerRoomLifecycle(target: RoomLifecycleHooks): void {
+  if (lifecycleSubscribers.indexOf(target) >= 0) return
+  lifecycleSubscribers.push(target)
+}
+
+/**
+ * 取消注册。仅用于测试或按需销毁子 state 场景。
+ * @internal
+ */
+export function unregisterRoomLifecycle(target: RoomLifecycleHooks): void {
+  const index = lifecycleSubscribers.indexOf(target)
+  if (index < 0) return
+  lifecycleSubscribers.splice(index, 1)
+}
+
+function safeInvokeLifecycle(label: string, fn: () => void): void {
+  try {
+    fn()
+  } catch (e) {
+    console.error(`[RoomLifecycle] subscriber threw in ${label}:`, e)
+  }
+}
+
+function snapshotSubscribers(): RoomLifecycleHooks[] {
+  return lifecycleSubscribers.slice()
+}
+
+/**
+ * 房间生命周期广播器，供 RoomState 内部编排使用。
+ * @internal
+ */
+export type RoomLifecycleBroadcaster = {
+  beforeEnterRoom: (roomID: string) => void
+  afterEnterRoom: (info: RoomInfo) => void
+  didLeaveRoom: (roomID: string) => void
+  didLogout: () => void
+}
+
+export const roomLifecycle: RoomLifecycleBroadcaster = {
+  beforeEnterRoom: (roomID: string): void => {
+    snapshotSubscribers().forEach((s: RoomLifecycleHooks) => {
+      safeInvokeLifecycle('beforeEnterRoom', (): void => { s.beforeEnterRoom?.(roomID) })
+    })
+  },
+  afterEnterRoom: (info: RoomInfo): void => {
+    snapshotSubscribers().forEach((s: RoomLifecycleHooks) => {
+      safeInvokeLifecycle('afterEnterRoom', (): void => { s.afterEnterRoom?.(info) })
+    })
+  },
+  didLeaveRoom: (roomID: string): void => {
+    snapshotSubscribers().forEach((s: RoomLifecycleHooks) => {
+      safeInvokeLifecycle('didLeaveRoom', (): void => { s.didLeaveRoom?.(roomID) })
+    })
+  },
+  didLogout: (): void => {
+    snapshotSubscribers().forEach((s: RoomLifecycleHooks) => {
+      safeInvokeLifecycle('didLogout', (): void => { s.didLogout?.() })
+    })
+  },
+}

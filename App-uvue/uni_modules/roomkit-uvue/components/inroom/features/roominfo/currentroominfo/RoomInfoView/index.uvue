@@ -1,0 +1,237 @@
+<template>
+  <view class="room-info-view">
+    <view class="room-info-view__chip" :class="{ 'room-info-view__chip--stacked': layout.stacked }" @tap="handleDetailOpen">
+      <view class="room-info-view__title">
+        <text class="room-info-view__name" :style="'max-width: ' + rpxToPx(layout.nameMaxWidth).toString() + 'px;'">{{ roomName }}</text>
+        <RoomIcon v-if="layout.stacked" class="room-info-view__caret" :style="chevronStyle" :src="chevronSrc" />
+      </view>
+      <view v-if="!layout.stacked" class="room-info-view__divider"></view>
+      <view class="room-info-view__duration">
+        <text
+          v-for="(cell, index) in durationChars"
+          :key="index"
+          class="room-info-view__digit"
+          :class="{ 'room-info-view__digit--small': layout.stacked }"
+          :style="cell.widthStyle"
+        >{{ cell.char }}</text>
+      </view>
+      <RoomIcon v-if="!layout.stacked" class="room-info-view__caret" :style="chevronStyle" :src="chevronSrc" />
+    </view>
+
+    <RoomPopup :visible="isDetailOpen" contentHeight="AUTO" @dismiss="handleDetailClose">
+      <RoomInfoPopup :roomInfo="roomInfo" />
+    </RoomPopup>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch, onMounted, onUnmounted } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { durationCellRpx, calcTopBarLayout } from '@/uni_modules/roomkit-uvue/utils/topBarLayout'
+import type { TopBarLayout } from '@/uni_modules/roomkit-uvue/utils/topBarLayout'
+import RoomPopup from '@/uni_modules/roomkit-uvue/components/base/Popup/index.uvue'
+import RoomInfoPopup from '@/uni_modules/roomkit-uvue/components/inroom/features/roominfo/currentroominfo/RoomInfoPopup/index.uvue'
+import { MS_PER_SECOND, SECONDS_PER_MINUTE } from '@/uni_modules/roomkit-uvue/constants/common'
+import {
+  TIMER_TICK_MS,
+  MINUTES_PER_HOUR,
+  MILLIS_MAGNITUDE,
+  CARET_OPEN_ROTATION_DEG,
+  CARET_ROTATION_DURATION_MS,
+} from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import type { Timer } from '@/uni_modules/roomkit-uvue/types/base'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+type DurationChar = {
+  char: string
+  widthStyle: string
+}
+
+type TimerBase = {
+  roomID: string
+  startedAtMs: number
+}
+
+const CARET_ACCENT_SRC = '/uni_modules/roomkit-uvue/static/room_chevron_down_accent.png'
+const CARET_TERTIARY_SRC = '/uni_modules/roomkit-uvue/static/room_chevron_down.png'
+const DIGIT_PAD_THRESHOLD = 10
+
+const props = withDefaults(
+  defineProps<{
+    maxWidth: number
+    roomID?: string
+  }>(),
+  {
+    roomID: '',
+  }
+)
+
+const { currentRoom } = useRoomState()
+
+const isDetailOpen = ref<boolean>(false)
+const roomName = ref<string>('')
+const durationText = ref<string>('00:00')
+let tickTimer: Timer = null
+let timerBase: TimerBase | null = null
+
+const roomInfo = computed<RoomInfo | null>((): RoomInfo | null => {
+  const room = currentRoom.value
+  if (room == null) return null
+  return room.roomID == props.roomID ? room : null
+})
+
+const layout = computed<TopBarLayout>((): TopBarLayout => calcTopBarLayout(roomName.value, durationText.value, props.maxWidth))
+
+const durationChars = computed<DurationChar[]>((): DurationChar[] => {
+  const cells: DurationChar[] = []
+  const text = durationText.value
+  for (let i = 0; i < text.length; i++) {
+    const char = text.charAt(i)
+    cells.push({
+      char: char,
+      widthStyle: `width: ${rpxToPx(durationCellRpx(char, layout.value.durationFont))}px;`,
+    } as DurationChar)
+  }
+  return cells
+})
+
+const chevronSrc = computed<string>((): string => (isDetailOpen.value ? CARET_ACCENT_SRC : CARET_TERTIARY_SRC))
+
+const chevronStyle = computed<string>((): string => {
+  const rotationDeg = isDetailOpen.value ? CARET_OPEN_ROTATION_DEG : 0
+  return `transform: rotate(${rotationDeg}deg); transition-duration: ${CARET_ROTATION_DURATION_MS}ms;`
+})
+
+function handleDetailOpen(): void {
+  if (props.roomID.trim().length == 0) return
+  isDetailOpen.value = true
+}
+
+function handleDetailClose(): void {
+  isDetailOpen.value = false
+}
+
+function formatTimePart(value: number): string {
+  return value < DIGIT_PAD_THRESHOLD ? `0${value}` : `${value}`
+}
+
+function updateDuration(): void {
+  const base = timerBase
+  if (base == null || base.startedAtMs <= 0) return
+  const totalSeconds = Math.max(0, Math.floor((Date.now() - base.startedAtMs) / MS_PER_SECOND))
+  const minutes = Math.floor(totalSeconds / SECONDS_PER_MINUTE)
+  const seconds = totalSeconds % SECONDS_PER_MINUTE
+  durationText.value =
+    minutes < MINUTES_PER_HOUR
+      ? `${formatTimePart(minutes)}:${formatTimePart(seconds)}`
+      : `${formatTimePart(Math.floor(minutes / MINUTES_PER_HOUR))}:${formatTimePart(minutes % MINUTES_PER_HOUR)}:${formatTimePart(seconds)}`
+}
+
+function syncRoomInfo(): void {
+  const room = currentRoom.value
+  if (room == null) return
+  if (room.roomID != props.roomID) return
+  if (room.roomName.length > 0 && roomName.value != room.roomName) {
+    roomName.value = room.roomName
+  }
+  if (timerBase == null || timerBase!.roomID != room.roomID) {
+    const createTime = room.createTime ?? 0
+    timerBase = {
+      roomID: room.roomID,
+      startedAtMs: createTime <= 0 ? 0 : (createTime >= MILLIS_MAGNITUDE ? createTime : createTime * MS_PER_SECOND),
+    } as TimerBase
+  }
+  updateDuration()
+}
+
+watch(
+  (): RoomInfo | null => currentRoom.value,
+  () => {
+    syncRoomInfo()
+  },
+  { deep: true }
+)
+
+watch(
+  (): string => props.roomID,
+  () => {
+    syncRoomInfo()
+  }
+)
+
+onMounted(() => {
+  syncRoomInfo()
+  tickTimer = setInterval(() => {
+    updateDuration()
+  }, TIMER_TICK_MS)
+})
+
+onUnmounted(() => {
+  const timer = tickTimer
+  if (timer != null) clearInterval(timer)
+  tickTimer = null
+})
+</script>
+
+<style>
+.room-info-view__chip {
+  padding-top: 8rpx;
+  padding-right: 12rpx;
+  padding-bottom: 8rpx;
+  padding-left: 12rpx;
+  border-radius: 16rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.room-info-view__chip--stacked {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.room-info-view__title {
+  flex-direction: row;
+  align-items: center;
+}
+
+.room-info-view__name {
+  color: #1C1B1C;
+  font-size: 28rpx;
+  font-weight: 600;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.room-info-view__divider {
+  width: 2rpx;
+  height: 24rpx;
+  margin-left: 14rpx;
+  margin-right: 14rpx;
+  background-color: rgba(28, 27, 28, 0.22);
+}
+
+.room-info-view__duration {
+  flex-direction: row;
+}
+
+.room-info-view__digit {
+  color: #636263;
+  font-size: 28rpx;
+  font-weight: 500;
+  lines: 1;
+  text-align: center;
+}
+
+.room-info-view__digit--small {
+  font-size: 24rpx;
+}
+
+.room-info-view__caret {
+  width: 22rpx;
+  height: 22rpx;
+  margin-left: 4rpx;
+  transition-property: transform;
+}
+</style>

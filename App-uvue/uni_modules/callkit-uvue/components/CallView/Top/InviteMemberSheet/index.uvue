@@ -1,0 +1,659 @@
+<template>
+  <view v-if="visible" class="tuicallkit-invite" :style="pageStyle">
+    <view class="tuicallkit-invite-nav" @click="hideKeyboard">
+      <view class="tuicallkit-invite-back" @click.stop="close">
+        <image class="tuicallkit-invite-back-icon" :src="backIcon" mode="aspectFit"></image>
+      </view>
+      <text class="tuicallkit-invite-title">{{ tt('call.inviteTitle') }}</text>
+      <view class="tuicallkit-invite-nav-space"></view>
+    </view>
+
+    <view class="tuicallkit-invite-search" @click.stop="focusInput">
+      <view :class="fieldClass">
+        <image class="tuicallkit-invite-field-icon" :src="searchIcon" mode="aspectFit"></image>
+        <input
+          class="tuicallkit-invite-input"
+          type="text"
+          confirm-type="search"
+          :value="query"
+          :focus="inputFocus"
+          :maxlength="64"
+          :placeholder="tt('call.inviteSearchPlaceholder')"
+          placeholder-style="color:#A6ABB3"
+          @input="updateQuery"
+          @focus="markInputFocused"
+          @blur="markInputBlurred"
+          @confirm="submitSearch"
+        />
+        <view v-if="query.length > 0" class="tuicallkit-invite-clear" @click.stop="clearSearch">
+          <text class="tuicallkit-invite-clear-mark">×</text>
+        </view>
+      </view>
+      <view class="tuicallkit-invite-go" @click.stop="submitSearch">
+        <text class="tuicallkit-invite-go-text">{{ tt('call.inviteSearch') }}</text>
+      </view>
+    </view>
+
+    <scroll-view class="tuicallkit-invite-list" scroll-y @touchstart="hideKeyboard">
+      <view v-for="section in sections" :key="section.key" class="tuicallkit-invite-section">
+        <view class="tuicallkit-invite-section-head">
+          <text class="tuicallkit-invite-section-name">{{ section.title }}</text>
+          <view v-if="section.remain >= 0" class="tuicallkit-invite-section-remain">
+            <text class="tuicallkit-invite-section-count">{{ tt('call.inviteRemainPrefix') }}</text>
+            <text class="tuicallkit-invite-section-remain-num">{{ section.remain }}</text>
+            <text class="tuicallkit-invite-section-count">{{ tt('call.inviteRemainSuffix') }}</text>
+          </view>
+          <text v-else-if="section.count.length > 0" class="tuicallkit-invite-section-count">{{ section.count }}</text>
+        </view>
+        <view class="tuicallkit-invite-card">
+          <view
+            v-for="(row, index) in section.rows"
+            :key="row.userID"
+            :class="index > 0 ? row.rowClass + ' tuicallkit-invite-row-divider' : row.rowClass"
+            @click.stop="toggleRowPick(row, section.manual)"
+          >
+            <image :class="row.avatarClass" :src="row.avatarSrc" mode="aspectFill"></image>
+            <view class="tuicallkit-invite-info">
+              <text :class="row.nameClass">{{ row.name }}</text>
+              <text class="tuicallkit-invite-id">{{ row.idText }}</text>
+            </view>
+            <view v-if="row.isFriend" :class="row.tagClass">
+              <text :class="row.tagTextClass">{{ tt('call.inviteFriendTag') }}</text>
+            </view>
+            <text v-if="section.manual" class="tuicallkit-invite-add">{{ tt('call.inviteAdd') }}</text>
+            <view v-else :class="row.tickClass">
+              <text v-if="row.joined || row.picked" class="tuicallkit-invite-tick-mark">✓</text>
+            </view>
+          </view>
+        </view>
+      </view>
+      <view v-if="sections.length == 0" class="tuicallkit-invite-empty">
+        <text class="tuicallkit-invite-empty-text">{{ emptyText }}</text>
+      </view>
+    </scroll-view>
+
+    <view class="tuicallkit-invite-footer" @click="hideKeyboard">
+      <view :class="submitClass" @click.stop="submit">
+        <text :class="submitTextClass">{{ tt('call.inviteConfirm') }}</text>
+      </view>
+      <view :style="safeBottomStyle"></view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onUnmounted, ref, watch } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { useContactState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/ContactState'
+import {
+  useGroupMemberState,
+  type UseGroupMemberStateOptions,
+  type UseGroupMemberStateReturn
+} from '@/uni_modules/tuikit-atomicx-uvue/state/chat/GroupMemberState'
+import { type ContactInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/contact'
+import { type GroupMember } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/group'
+import { CallParticipantStatus, type InviteOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { registerLocale, t, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from './locales/index'
+import { getCallImageSrc, getDefaultAvatarSrc } from '../../../../utils/icons'
+import { showToast } from '../../../Common/CallToast/useCallToast'
+
+registerLocale(zhCN, en)
+
+const MAX_PARTICIPANTS: number = 9
+const MIN_BOTTOM_CLEARANCE_RPX: number = 68
+
+type PartyUser = {
+  userID: string
+  name: string
+  avatarURL: string
+}
+
+type InviteRow = {
+  userID: string
+  name: string
+  avatarSrc: string
+  idText: string
+  isFriend: boolean
+  joined: boolean
+  picked: boolean
+  rowClass: string
+  avatarClass: string
+  nameClass: string
+  tagClass: string
+  tagTextClass: string
+  tickClass: string
+}
+
+type InviteSection = {
+  key: string
+  title: string
+  count: string
+  remain: number
+  manual: boolean
+  rows: InviteRow[]
+}
+
+const props = withDefaults(defineProps<{
+  visible?: boolean
+}>(), {
+  visible: false
+})
+
+const emit = defineEmits<{
+  (e: 'update:visible', value: boolean): void
+  (e: 'close'): void
+  (e: 'invite', ids: string[]): void
+}>()
+
+const callState = useCallState()
+const contact = useContactState('tuicallkit-invite')
+const defaultAvatar: string = getDefaultAvatarSrc()
+const backIcon: string = getCallImageSrc('nav_back', false)
+const searchIcon: string = getCallImageSrc('search', false)
+
+let groupMemberStore: UseGroupMemberStateReturn | null = null
+let searchSeq: number = 0
+
+const picked = ref<PartyUser[]>([] as PartyUser[])
+const query = ref<string>('')
+const search = ref<string>('')
+const focused = ref<boolean>(false)
+const inputFocus = ref<boolean>(false)
+const manualUser = ref<PartyUser>({ userID: '', name: '', avatarURL: '' } as PartyUser)
+const manualActive = ref<boolean>(false)
+const isSearching = ref<boolean>(false)
+const isSubmitting = ref<boolean>(false)
+const rawList = ref<PartyUser[]>([] as PartyUser[])
+
+function readWindowWidth(): number {
+  try {
+    const width = uni.getSystemInfoSync().windowWidth
+    return width > 0 ? width : 375
+  } catch (e) {
+    return 375
+  }
+}
+
+const windowWidthPx: number = readWindowWidth()
+const minBottomClearancePx: number = (MIN_BOTTOM_CLEARANCE_RPX * windowWidthPx) / 750
+
+function readStatusBarHeight(): number {
+  try {
+    const height = uni.getSystemInfoSync().statusBarHeight
+    return height > 0 ? height : 0
+  } catch (e) {
+    return 0
+  }
+}
+
+function readBottomInset(): number {
+  try {
+    return uni.getSystemInfoSync().safeAreaInsets?.bottom ?? 0
+  } catch (e) {
+    return 0
+  }
+}
+
+const pageStyle = computed<string>((): string => 'padding-top: ' + readStatusBarHeight().toString() + 'px;')
+const safeBottomStyle = computed<string>((): string => {
+  const height = Math.max(readBottomInset(), minBottomClearancePx)
+  return 'height: ' + height.toString() + 'px;'
+})
+
+const isGroup = computed<boolean>((): boolean => {
+  const call = callState.activeCall.value
+  return call != null && call!.chatGroupId.length > 0
+})
+const selfID = computed<string>((): string => callState.selfInfo.value?.id ?? '')
+const hasPicks = computed<boolean>((): boolean => picked.value.length > 0)
+const inputActive = computed<boolean>((): boolean => focused.value || query.value.length > 0)
+const fieldClass = computed<string>((): string => inputActive.value
+  ? 'tuicallkit-invite-field tuicallkit-invite-field-active'
+  : 'tuicallkit-invite-field')
+const submitClass = computed<string>((): string => hasPicks.value
+  ? 'tuicallkit-invite-submit'
+  : 'tuicallkit-invite-submit tuicallkit-invite-submit-disabled')
+const submitTextClass = computed<string>((): string => hasPicks.value
+  ? 'tuicallkit-invite-submit-text'
+  : 'tuicallkit-invite-submit-text tuicallkit-invite-submit-text-disabled')
+
+function mapFriends(list: ContactInfo[]): PartyUser[] {
+  const result: PartyUser[] = [] as PartyUser[]
+  list.forEach((info: ContactInfo): void => {
+    const name = info.nickname ?? ''
+    result.push({
+      userID: info.userID,
+      name: name.length > 0 ? name : info.userID,
+      avatarURL: info.avatarURL ?? ''
+    } as PartyUser)
+  })
+  return result
+}
+
+function mapMembers(list: GroupMember[]): PartyUser[] {
+  const result: PartyUser[] = [] as PartyUser[]
+  list.forEach((member: GroupMember): void => {
+    const card = member.nameCard ?? ''
+    const nick = member.nickname ?? ''
+    const name = card.length > 0 ? card : (nick.length > 0 ? nick : member.userID)
+    result.push({
+      userID: member.userID,
+      name,
+      avatarURL: member.avatarURL ?? ''
+    } as PartyUser)
+  })
+  return result
+}
+
+function updateUserList(): void {
+  if (isGroup.value && groupMemberStore != null) {
+    rawList.value = mapMembers(groupMemberStore!.memberList.value)
+  } else {
+    rawList.value = mapFriends(contact.friendList.value)
+  }
+}
+
+function isJoined(id: string): boolean {
+  const found = callState.allParticipants.value.find((participant) => participant.id == id)
+  return found != null && found!.status != CallParticipantStatus.None
+}
+
+function isPicked(id: string): boolean {
+  return picked.value.some((user: PartyUser): boolean => user.userID == id)
+}
+
+const partyCount = computed<number>((): number => {
+  let count = 1
+  callState.allParticipants.value.forEach((participant): void => {
+    if (participant.id != selfID.value && participant.status != CallParticipantStatus.None) count++
+  })
+  return count
+})
+
+const occupied = computed<number>((): number => partyCount.value + picked.value.length)
+const remainCount = computed<number>((): number => Math.max(0, MAX_PARTICIPANTS - occupied.value))
+
+const poolUsers = computed<PartyUser[]>((): PartyUser[] => {
+  const result: PartyUser[] = [] as PartyUser[]
+  rawList.value.forEach((user: PartyUser): void => {
+    if (user.userID != selfID.value) result.push(user)
+  })
+  return result
+})
+
+const extraUsers = computed<PartyUser[]>((): PartyUser[] => {
+  return picked.value.filter((user: PartyUser): boolean => {
+    return poolUsers.value.find((pool: PartyUser): boolean => pool.userID == user.userID) == null
+  })
+})
+
+function buildInviteRow(user: PartyUser, isFriend: boolean): InviteRow {
+  const joined = isJoined(user.userID)
+  const wasPicked = isPicked(user.userID)
+  return {
+    userID: user.userID,
+    name: user.name,
+    avatarSrc: user.avatarURL.length > 0 ? user.avatarURL : defaultAvatar,
+    idText: t('call.inviteUserID', { id: user.userID } as UTSJSONObject),
+    isFriend,
+    joined,
+    picked: wasPicked,
+    rowClass: 'tuicallkit-invite-row',
+    avatarClass: joined
+      ? 'tuicallkit-invite-avatar tuicallkit-invite-avatar-joined'
+      : 'tuicallkit-invite-avatar',
+    nameClass: joined
+      ? 'tuicallkit-invite-name tuicallkit-invite-name-joined'
+      : 'tuicallkit-invite-name',
+    tagClass: joined
+      ? 'tuicallkit-invite-tag tuicallkit-invite-tag-joined'
+      : 'tuicallkit-invite-tag',
+    tagTextClass: joined
+      ? 'tuicallkit-invite-tag-text tuicallkit-invite-tag-text-joined'
+      : 'tuicallkit-invite-tag-text',
+    tickClass: joined
+      ? 'tuicallkit-invite-tick tuicallkit-invite-tick-joined'
+      : (wasPicked ? 'tuicallkit-invite-tick tuicallkit-invite-tick-picked' : 'tuicallkit-invite-tick')
+  } as InviteRow
+}
+
+function matchKeyword(user: PartyUser, key: string): boolean {
+  return user.name.toLowerCase().indexOf(key) >= 0 || user.userID.toLowerCase().indexOf(key) >= 0
+}
+
+const orderedPool = computed<PartyUser[]>((): PartyUser[] => {
+  const joined: PartyUser[] = [] as PartyUser[]
+  const rest: PartyUser[] = [] as PartyUser[]
+  poolUsers.value.forEach((user: PartyUser): void => {
+    if (isJoined(user.userID)) joined.push(user)
+    else rest.push(user)
+  })
+  return joined.concat(rest)
+})
+
+const sections = computed<InviteSection[]>((): InviteSection[] => {
+  const friendTag = !isGroup.value
+  const result: InviteSection[] = [] as InviteSection[]
+  const q = search.value
+  if (q.length > 0) {
+    const key = q.toLowerCase()
+    const rows: InviteRow[] = [] as InviteRow[]
+    poolUsers.value.forEach((user: PartyUser): void => {
+      if (matchKeyword(user, key)) rows.push(buildInviteRow(user, friendTag))
+    })
+    extraUsers.value.forEach((user: PartyUser): void => {
+      if (matchKeyword(user, key)) rows.push(buildInviteRow(user, false))
+    })
+    if (rows.length > 0) {
+      result.push({
+        key: 'result',
+        title: t('call.inviteSecResults'),
+        count: t('call.inviteMatchCount', { count: rows.length.toString() } as UTSJSONObject),
+        remain: -1,
+        manual: false,
+        rows
+      } as InviteSection)
+      return result
+    }
+    if (manualActive.value) {
+      result.push({
+        key: 'manual',
+        title: t('call.inviteSecResults'),
+        count: t('call.inviteMatchCount', { count: '1' } as UTSJSONObject),
+        remain: -1,
+        manual: true,
+        rows: [buildInviteRow(manualUser.value, false)] as InviteRow[]
+      } as InviteSection)
+    }
+    return result
+  }
+  let remain = remainCount.value
+  if (extraUsers.value.length > 0) {
+    const rows: InviteRow[] = [] as InviteRow[]
+    extraUsers.value.forEach((user: PartyUser): void => {
+      rows.push(buildInviteRow(user, false))
+    })
+    result.push({
+      key: 'extras',
+      title: t('call.inviteSecOthers'),
+      count: '',
+      remain,
+      manual: false,
+      rows
+    } as InviteSection)
+    remain = -1
+  }
+  if (poolUsers.value.length > 0) {
+    const rows: InviteRow[] = [] as InviteRow[]
+    orderedPool.value.forEach((user: PartyUser): void => {
+      rows.push(buildInviteRow(user, friendTag))
+    })
+    result.push({
+      key: 'pool',
+      title: isGroup.value ? t('call.inviteSecMembers') : t('call.inviteSecFriends'),
+      count: '',
+      remain,
+      manual: false,
+      rows
+    } as InviteSection)
+  }
+  return result
+})
+
+const emptyText = computed<string>((): string => {
+  if (search.value.length > 0) return t('call.inviteNoMatch')
+  return isGroup.value ? t('call.inviteEmptyMembers') : t('call.inviteEmptyFriends')
+})
+
+function showLimitToast(): void {
+  showToast(t('call.inviteLimit', { max: MAX_PARTICIPANTS.toString() } as UTSJSONObject))
+}
+
+function showJoinedToast(name: string): void {
+  showToast(t('call.inviteInCall', { name } as UTSJSONObject))
+}
+
+function addPickedUser(user: PartyUser): boolean {
+  if (occupied.value >= MAX_PARTICIPANTS) return false
+  picked.value = picked.value.concat([user] as PartyUser[])
+  return true
+}
+
+function fetchUsers(ids: string[]): Promise<PartyUser[]> {
+  return contact.getContactInfo(ids).then((list: ContactInfo[]): PartyUser[] => {
+    const result: PartyUser[] = [] as PartyUser[]
+    list.forEach((info: ContactInfo): void => {
+      if (info.userID.length == 0 || ids.indexOf(info.userID) < 0) return
+      const name = info.nickname ?? ''
+      result.push({
+        userID: info.userID,
+        name: name.length > 0 ? name : info.userID,
+        avatarURL: info.avatarURL ?? ''
+      } as PartyUser)
+    })
+    return result
+  }).catch((): PartyUser[] => [] as PartyUser[])
+}
+
+function clearSearch(): void {
+  searchSeq++
+  query.value = ''
+  search.value = ''
+  manualActive.value = false
+}
+
+function updateQuery(event: UniInputEvent): void {
+  query.value = event.detail.value
+}
+
+function markInputFocused(): void {
+  focused.value = true
+  inputFocus.value = true
+}
+
+function markInputBlurred(): void {
+  focused.value = false
+  inputFocus.value = false
+}
+
+function focusInput(): void {
+  focused.value = true
+  inputFocus.value = true
+}
+
+function hideKeyboard(): void {
+  focused.value = false
+  inputFocus.value = false
+  try {
+    uni.hideKeyboard()
+  } catch (e) {
+  }
+}
+
+function splitIds(text: string): string[] {
+  let normalized = text
+  const separators: string[] = [',', '，', ';', '；', '、'] as string[]
+  separators.forEach((separator: string): void => {
+    normalized = normalized.split(separator).join(' ')
+  })
+  return normalized.split(' ').filter((id: string): boolean => id.length > 0)
+}
+
+async function addUsersByIds(rawIds: string[]): Promise<void> {
+  const ids: string[] = [] as string[]
+  rawIds.forEach((id: string): void => {
+    if (ids.indexOf(id) < 0) ids.push(id)
+  })
+  const skipped: string[] = [] as string[]
+  const fresh: string[] = [] as string[]
+  ids.forEach((id: string): void => {
+    if (id == selfID.value || isJoined(id) || isPicked(id)) skipped.push(id)
+    else fresh.push(id)
+  })
+  const known: Map<string, PartyUser> = new Map<string, PartyUser>()
+  poolUsers.value.forEach((user: PartyUser): void => {
+    known.set(user.userID, user)
+  })
+  const unknown: string[] = fresh.filter((id: string): boolean => !known.has(id))
+  const seq = ++searchSeq
+  if (unknown.length > 0) {
+    isSearching.value = true
+    const found = await fetchUsers(unknown)
+    isSearching.value = false
+    if (seq != searchSeq || !props.visible) return
+    found.forEach((user: PartyUser): void => {
+      known.set(user.userID, user)
+    })
+  }
+  const missing: string[] = unknown.filter((id: string): boolean => !known.has(id))
+  let limitHit = false
+  fresh.forEach((id: string): void => {
+    const user = known.get(id)
+    if (user != null && !addPickedUser(user!)) limitHit = true
+  })
+  clearSearch()
+  if (limitHit) {
+    showLimitToast()
+  } else if (missing.length > 0) {
+    showToast(t('call.inviteIdsUnregistered', { ids: missing.join('、') } as UTSJSONObject))
+  } else if (skipped.length > 0) {
+    showToast(t('call.inviteSkipped', { ids: skipped.join('、') } as UTSJSONObject))
+  }
+}
+
+async function submitSearch(): Promise<void> {
+  if (isSearching.value) return
+  const q = query.value.trim()
+  if (q.length == 0) {
+    clearSearch()
+    showToast(t('call.inviteSearchNeedQuery'))
+    return
+  }
+  if (!isGroup.value && splitIds(q).length > 1) {
+    await addUsersByIds(splitIds(q))
+    return
+  }
+  const key = q.toLowerCase()
+  const hasLocalHit = poolUsers.value.some((user: PartyUser): boolean => matchKeyword(user, key))
+    || extraUsers.value.some((user: PartyUser): boolean => matchKeyword(user, key))
+  if (hasLocalHit || isGroup.value) {
+    manualActive.value = false
+    search.value = q
+    return
+  }
+  if (q == selfID.value || isJoined(q)) {
+    const participant = callState.allParticipants.value.find((item) => item.id == q)
+    showJoinedToast(participant != null && participant!.name.length > 0 ? participant!.name : q)
+    return
+  }
+  const seq = ++searchSeq
+  isSearching.value = true
+  const found = await fetchUsers([q] as string[])
+  isSearching.value = false
+  if (seq != searchSeq || !props.visible) return
+  if (found.length == 0) {
+    search.value = ''
+    manualActive.value = false
+    showToast(t('call.inviteUnregistered'))
+    return
+  }
+  manualUser.value = found[0]
+  manualActive.value = true
+  search.value = q
+}
+
+function toggleRowPick(row: InviteRow, manual: boolean): void {
+  if (row.joined) {
+    showJoinedToast(row.name)
+    return
+  }
+  if (row.picked) {
+    picked.value = picked.value.filter((user: PartyUser): boolean => user.userID != row.userID)
+    return
+  }
+  if (!addPickedUser({ userID: row.userID, name: row.name, avatarURL: row.avatarSrc } as PartyUser)) {
+    showLimitToast()
+    return
+  }
+  if (manual || search.value.length > 0) clearSearch()
+}
+
+function resetAndReloadList(): void {
+  clearSearch()
+  focused.value = false
+  inputFocus.value = false
+  picked.value = [] as PartyUser[]
+  isSearching.value = false
+  isSubmitting.value = false
+  const call = callState.activeCall.value
+  const groupID = call == null ? '' : call!.chatGroupId
+  if (groupID.length > 0) {
+    groupMemberStore = useGroupMemberState({ groupID } as UseGroupMemberStateOptions)
+    groupMemberStore!.loadMembers().then((): void => {
+      updateUserList()
+    }).catch((): void => {
+    })
+  } else {
+    groupMemberStore = null
+    contact.loadFriends().then((): void => {
+      updateUserList()
+    }).catch((): void => {
+    })
+  }
+  updateUserList()
+}
+
+watch(contact.friendList, (): void => {
+  updateUserList()
+})
+
+watch(callState.allParticipants, (): void => {
+  updateUserList()
+})
+
+const close = (): void => {
+  emit('update:visible', false)
+  emit('close')
+}
+
+watch((): boolean => {
+  return props.visible
+}, (open: boolean): void => {
+  if (open) resetAndReloadList()
+}, { immediate: true })
+
+watch(callState.activeCall, (): void => {
+  const call = callState.activeCall.value
+  if ((call == null || call!.callId.length == 0) && props.visible) close()
+})
+
+onUnmounted((): void => {
+  contact.destroyStore()
+  if (groupMemberStore != null) groupMemberStore!.destroyStore()
+})
+
+function submit(): void {
+  if (isSubmitting.value || picked.value.length == 0) return
+  const ids: string[] = [] as string[]
+  picked.value.forEach((user: PartyUser): void => {
+    ids.push(user.userID)
+  })
+  isSubmitting.value = true
+  close()
+  const options = {
+    participantIds: ids,
+    success: (): void => {
+      emit('invite', ids)
+    },
+    fail: (code: number, message: string): void => {
+      isSubmitting.value = false
+    }
+  } as InviteOptions
+  callState.invite(options)
+}
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

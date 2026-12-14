@@ -1,0 +1,285 @@
+<template>
+  <view class="call-entry">
+    <view v-if="entryTab == 0" class="entry-call-page">
+      <ContactsPanel :modelValue="userIDs" @update:modelValue="updateUserIDs" />
+      <view class="entry-bottom">
+        <view class="params-row">
+          <view class="params-chip" @click="toggleMedia">
+            <text class="params-chip-text">{{ mediaLabel }}</text>
+            <text class="params-chip-arrow">▾</text>
+          </view>
+          <view :class="captionChipClass" @click="toggleCaption">
+            <text :class="captionChipTextClass">{{ captionLabel }}</text>
+          </view>
+          <view v-if="isVideo" class="params-chip" @click="openResolutionPicker">
+            <text class="params-chip-text">{{ resolutionLabel }}</text>
+            <text class="params-chip-arrow">▾</text>
+          </view>
+          <view class="params-settings" @click="openSettings">
+            <image class="params-settings-icon" :src="settingsIcon" mode="aspectFit" />
+          </view>
+        </view>
+        <view :class="callButtonClass" @click="startCall">
+          <text class="call-button-text">{{ tt('call.startCall') }}</text>
+        </view>
+      </view>
+    </view>
+
+    <CallHistoryPanel v-else class="entry-history-page" />
+
+    <view class="entry-tabbar" :style="tabBarStyle">
+      <view class="entry-tab" @click="selectTab(0)">
+        <image class="entry-tab-icon" :src="callTabIcon" mode="aspectFit" />
+        <text :class="entryTab == 0 ? 'entry-tab-text entry-tab-text-on' : 'entry-tab-text'">{{ tt('call.tabCall') }}</text>
+      </view>
+      <view class="entry-tab" @click="selectTab(1)">
+        <image class="entry-tab-icon" :src="historyTabIcon" mode="aspectFit" />
+        <text :class="entryTab == 1 ? 'entry-tab-text entry-tab-text-on' : 'entry-tab-text'">{{ tt('call.tabHistory') }}</text>
+      </view>
+    </view>
+
+    <view v-if="resolutionPickerVisible" class="params-picker-mask" @click="closeResolutionPicker">
+      <view class="params-picker" @click.stop>
+        <text class="params-picker-title">{{ tt('call.resolution') }}</text>
+        <view v-for="option in resolutionOptions" :key="option" class="params-picker-row" @click="pickResolutionByLabel(option)">
+          <text :class="option == resolutionLabel ? 'params-picker-label params-picker-label-on' : 'params-picker-label'">{{ option }}</text>
+          <text v-if="option == resolutionLabel" class="params-picker-check">✓</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref } from 'vue'
+import { onLoad, onShow } from '@dcloudio/uni-app'
+import { registerLocale, t, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { CallParticipantStatus, type CallsOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { CallErrorCodeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/call/enumValues'
+import {
+  type OpenLocalCameraOptions,
+  type OpenLocalMicrophoneOptions,
+  type UpdateVideoQualityOptions
+} from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { checkCallPermissionWithDialog } from '@/uni_modules/tuikit-atomicx-uvue/utils/callPermission'
+import { useCallKitConfig, useTUICallKit } from '@/uni_modules/callkit-uvue/index.uts'
+import { showToast } from '@/uni_modules/callkit-uvue/components/Common/CallToast/useCallToast.uts'
+import { getCallImageSrc } from '@/uni_modules/callkit-uvue/utils/icons.uts'
+import { zhCN, en } from './locales/index'
+import { useCallSettingsStore } from './composables/callSettingsStore'
+import { RESOLUTION_OPTIONS, Media, mediaToCallType } from './composables/callEntryState'
+import ContactsPanel from './components/ContactsPanel/index.uvue'
+import CallHistoryPanel from './components/CallHistoryPanel/index.uvue'
+
+registerLocale(zhCN, en)
+
+const callState = useCallState()
+const deviceState = useDeviceState()
+const loginState = useLoginState()
+const facade = useTUICallKit()
+const config = useCallKitConfig()
+const settingsStore = useCallSettingsStore()
+
+const userIDs = ref<string[]>([])
+const entryTab = ref<number>(0)
+const mediaIndex = ref<number>(0)
+const resolutionIndex = ref<number>(1)
+const captionOn = ref<boolean>(config.enableAITranscriber.value)
+const isCalling = ref<boolean>(false)
+const resolutionPickerVisible = ref<boolean>(false)
+
+let bottomInset = 0
+try {
+  bottomInset = uni.getSystemInfoSync().safeAreaInsets?.bottom ?? 0
+} catch (e) {
+}
+const tabBarStyle: string = 'height: ' + (58 + bottomInset).toString() + 'px;'
+
+const settingsIcon: string = getCallImageSrc('settings')
+const callTabOffIcon: string = getCallImageSrc('tab_call')
+const callTabOnIcon: string = getCallImageSrc('tab_call_on')
+const historyTabOffIcon: string = getCallImageSrc('tab_history')
+const historyTabOnIcon: string = getCallImageSrc('tab_history_on')
+
+const callTabIcon = computed<string>((): string => {
+  return entryTab.value == 0 ? callTabOnIcon : callTabOffIcon
+})
+
+const historyTabIcon = computed<string>((): string => {
+  return entryTab.value == 1 ? historyTabOnIcon : historyTabOffIcon
+})
+
+const resolutionOptions = computed<string[]>((): string[] => {
+  const options: string[] = []
+  for (let i = 0; i < RESOLUTION_OPTIONS.length; i++) {
+    if (RESOLUTION_OPTIONS[i].videoQuality == null) continue
+    options.push(t(RESOLUTION_OPTIONS[i].labelKey))
+  }
+  return options
+})
+
+const isVideo = computed<boolean>((): boolean => mediaIndex.value == 0)
+
+const mediaLabel = computed<string>((): string => {
+  return isVideo.value ? t('call.chipVideo') : t('call.chipAudio')
+})
+
+const captionLabel = computed<string>((): string => {
+  return captionOn.value ? t('call.chipCaptionOn') : t('call.chipCaptionOff')
+})
+
+const resolutionLabel = computed<string>((): string => {
+  return t(RESOLUTION_OPTIONS[resolutionIndex.value].labelKey)
+})
+
+const captionChipClass = computed<string>((): string => {
+  return captionOn.value ? 'params-chip params-chip-on' : 'params-chip'
+})
+
+const captionChipTextClass = computed<string>((): string => {
+  return captionOn.value ? 'params-chip-text params-chip-text-on' : 'params-chip-text'
+})
+
+const callButtonClass = computed<string>((): string => {
+  return isCalling.value || userIDs.value.length == 0 ? 'call-button call-button-disabled' : 'call-button'
+})
+
+function updateUserIDs(ids: string[]): void {
+  userIDs.value = ids
+}
+
+function selectTab(index: number): void {
+  entryTab.value = index
+  resolutionPickerVisible.value = false
+}
+
+function toggleMedia(): void {
+  mediaIndex.value = mediaIndex.value == 0 ? 1 : 0
+}
+
+function toggleCaption(): void {
+  const next = !captionOn.value
+  captionOn.value = next
+  facade.enableAITranscriber(next)
+}
+
+function openSettings(): void {
+  uni.navigateTo({ url: '/pages/call/settings/index' })
+}
+
+function openResolutionPicker(): void {
+  resolutionPickerVisible.value = true
+}
+
+function closeResolutionPicker(): void {
+  resolutionPickerVisible.value = false
+}
+
+function pickResolutionByLabel(label: string): void {
+  for (let i = 0; i < RESOLUTION_OPTIONS.length; i++) {
+    if (RESOLUTION_OPTIONS[i].videoQuality == null) continue
+    if (t(RESOLUTION_OPTIONS[i].labelKey) != label) continue
+    resolutionIndex.value = i
+    break
+  }
+  resolutionPickerVisible.value = false
+}
+
+function resolveSelfID(): string {
+  const profile = loginState.loginUserInfo.value
+  if (profile == null) return ''
+  return profile!.userID ?? ''
+}
+
+async function startCall(): Promise<void> {
+  if (isCalling.value) return
+  if (userIDs.value.length == 0) {
+    showToast(t('call.needPeer'))
+    return
+  }
+
+  const selfID = resolveSelfID()
+  const calleeIDs: string[] = []
+  for (let i = 0; i < userIDs.value.length; i++) {
+    if (userIDs.value[i] != selfID) calleeIDs.push(userIDs.value[i])
+  }
+  if (calleeIDs.length == 0) {
+    showToast(t('call.selfOnly'))
+    return
+  }
+
+  const selfInfo = callState.selfInfo.value
+  if (selfInfo != null &&
+    (selfInfo!.status == CallParticipantStatus.Waiting || selfInfo!.status == CallParticipantStatus.Accept)) {
+    showToast(t('call.inCalling'))
+    return
+  }
+
+  const media = isVideo.value ? Media.VIDEO : Media.AUDIO
+  if (media == Media.VIDEO && RESOLUTION_OPTIONS[resolutionIndex.value].videoQuality == null) {
+    showToast(t('call.resolution2kUnsupported'))
+    return
+  }
+
+  isCalling.value = true
+  const hasPermission = await checkCallPermissionWithDialog(isVideo.value ? 1 : 0, '')
+  if (!hasPermission) {
+    isCalling.value = false
+    return
+  }
+
+  if (media == Media.VIDEO) {
+    const quality = RESOLUTION_OPTIONS[resolutionIndex.value].videoQuality
+    if (quality != null) {
+      deviceState.updateVideoQuality({ quality: quality! } as UpdateVideoQualityOptions)
+    }
+    deviceState.openLocalCamera({ isFront: true } as OpenLocalCameraOptions)
+  }
+
+  const microphoneOptions = {
+    fail: (error: number, _message: string): void => {
+      if (error == -1104) {
+        setTimeout(() => {
+          deviceState.openLocalMicrophone(null)
+        }, 200)
+      }
+    }
+  } as OpenLocalMicrophoneOptions
+  deviceState.openLocalMicrophone(microphoneOptions)
+
+  callState.setCallFramework(14)
+  const options = {
+    participantIds: calleeIDs,
+    mediaType: mediaToCallType(media),
+    params: settingsStore.callParams(),
+    success: (): void => {
+      isCalling.value = false
+    },
+    fail: (code: number, _message: string): void => {
+      if (code == CallErrorCodeValue.PACKAGE_NOT_PURCHASED) {
+        showToast(t('call.packageNotPurchased'))
+      } else {
+        showToast(t('call.failed', { detail: code.toString() } as UTSJSONObject))
+      }
+      isCalling.value = false
+    }
+  } as CallsOptions
+  callState.calls(options)
+}
+
+onLoad((_options: OnLoadOptions): void => {
+  uni.setNavigationBarTitle({ title: t('call.title') })
+})
+
+onShow(() => {
+  settingsStore.applyFacadeSettings()
+  captionOn.value = config.enableAITranscriber.value
+})
+</script>
+
+<style lang="scss">
+@import './call.scss';
+</style>

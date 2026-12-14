@@ -4,6 +4,7 @@ import com.tencent.imsdk.v2.V2TIMManager
 import io.trtc.tuikit.atomicxcore.api.ExperimentalAPICallback
 import io.trtc.tuikit.atomicxcore.api.call.CallStore
 import io.trtc.tuikit.atomicxcore.api.room.RoomStore
+import io.trtc.tuikit.atomicxcore.engine.EngineBridge
 import org.json.JSONObject
 
 private const val TAG = "UTS-ExperimentalApi: "
@@ -39,6 +40,14 @@ object ExperimentalApiInvoker {
     /** Call 模块的实验性接口（setFramework / setBlurBackground / enableMultiDeviceAbility 等）。 */
     fun callCallExperimentalAPI(jsonString: String) {
         CallStore.shared.callExperimentalAPI(jsonString)
+    }
+
+    /**
+     * TRTC 进房时的 ReportFrameworkInfo 只从 TUIKitFrameworkInfo 取 framework，
+     * 为空则回退上报 native(1)。LoginModule.setFramework → SetTUIKitFrameworkInfo 是唯一写入口。
+     */
+    fun setFrameworkInfo(component: Int) {
+        EngineBridge.invoke("LoginModule.setFramework", mapOf("framework" to 11, "component" to component))
     }
 
     private fun parseApi(jsonString: String): String {

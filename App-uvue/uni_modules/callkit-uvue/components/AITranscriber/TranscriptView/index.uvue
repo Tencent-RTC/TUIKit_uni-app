@@ -1,0 +1,296 @@
+<template>
+  <view v-if="cardVisible" class="tuicallkit-transcript" :style="cardStyle" @click.stop="emitOpenSettings">
+    <view class="tuicallkit-transcript-list" :style="listStyle">
+      <text v-if="hintVisible" class="tuicallkit-transcript-note">{{ tt('call.ccEnabledHint') }}</text>
+      <view v-for="row in rows" :key="row.uid" class="tuicallkit-transcript-row" :style="row.rowStyle">
+        <text class="tuicallkit-transcript-speaker" :style="row.speakerStyle">{{ row.speaker }}</text>
+        <text class="tuicallkit-transcript-text" :style="row.textStyle">{{ row.primary }}</text>
+        <view v-if="row.origin.length > 0" class="tuicallkit-transcript-origin">
+          <text class="tuicallkit-transcript-origin-text" :style="row.originStyle">{{ row.origin }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import { tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useAITranscriberState } from '@/uni_modules/tuikit-atomicx-uvue/state/ai/AITranscriberState'
+import { type TranscriberMessage } from '@/uni_modules/tuikit-atomicx-uvue/types/ai/aiTranscriber'
+import { useTranscription } from '../useTranscription'
+import {
+  MAX_GROUPS,
+  HINT_DURATION_MS,
+  SILENCE_TIMEOUT_MS,
+  LEAVE_DURATION_MS,
+  ENTER_DELAY_MS,
+  CARD_PADDING_X_RPX,
+  CARD_PADDING_Y_RPX,
+  NOTE_LINE_RPX,
+  type CaptionGroup,
+  type CaptionRowView,
+  buildCaptionRow,
+  calcListHeight,
+  buildMessageKey,
+  getLatestMessagePerSpeaker
+} from './transcriptLayout'
+
+const RENDER_SETTLE_MS: number = 50
+const DEFAULT_MAX_HEIGHT_RATIO: number = 0.4
+
+const props = withDefaults(defineProps<{
+  callId?: string
+  hidden?: boolean
+  maxHeight?: number
+}>(), {
+  callId: '',
+  hidden: false,
+  maxHeight: 0
+})
+
+const emit = defineEmits<{
+  (e: 'open-settings'): void
+  (e: 'card-visible-change', visible: boolean): void
+}>()
+
+const { showOriginal, fontSize, targetLanguage } = useTranscription()
+
+const groups = ref<CaptionGroup[]>([])
+const hintVisible = ref<boolean>(true)
+
+const silenceTimers: Map<number, number> = new Map<number, number>()
+const pendingTimers: number[] = []
+const lastSeen: Map<string, string> = new Map<string, string>()
+let nextUid: number = 1
+let baselineReady: boolean = false
+let hintTimer: number = -1
+
+function removePendingTimer(timer: number): void {
+  const next: number[] = []
+  for (let i = 0; i < pendingTimers.length; i++) {
+    if (pendingTimers[i] != timer) next.push(pendingTimers[i])
+  }
+  pendingTimers.length = 0
+  for (let i = 0; i < next.length; i++) pendingTimers.push(next[i])
+}
+
+function runTaskAfterDelay(task: () => void, delay: number): void {
+  const timer = setTimeout((): void => {
+    removePendingTimer(timer)
+    task()
+  }, delay)
+  pendingTimers.push(timer)
+}
+
+function findGroup(uid: number): CaptionGroup | null {
+  for (let i = 0; i < groups.value.length; i++) {
+    if (groups.value[i].uid == uid) return groups.value[i]
+  }
+  return null
+}
+
+function replaceGroup(uid: number, update: (group: CaptionGroup) => void): void {
+  const next: CaptionGroup[] = []
+  for (let i = 0; i < groups.value.length; i++) {
+    const group = groups.value[i]
+    if (group.uid == uid) update(group)
+    next.push(group)
+  }
+  groups.value = next
+}
+
+function removeGroup(uid: number): void {
+  const group = findGroup(uid)
+  if (group == null || group!.leaving) return
+  const timer = silenceTimers.get(uid)
+  if (timer != null) clearTimeout(timer!)
+  silenceTimers.delete(uid)
+  replaceGroup(uid, (item: CaptionGroup): void => {
+    item.leaving = true
+    item.shown = false
+  })
+  runTaskAfterDelay((): void => {
+    const next: CaptionGroup[] = []
+    for (let i = 0; i < groups.value.length; i++) {
+      if (groups.value[i].uid != uid) next.push(groups.value[i])
+    }
+    groups.value = next
+  }, LEAVE_DURATION_MS)
+}
+
+function startSilenceTimer(uid: number): void {
+  const previous = silenceTimers.get(uid)
+  if (previous != null) clearTimeout(previous!)
+  silenceTimers.set(uid, setTimeout((): void => {
+    removeGroup(uid)
+  }, SILENCE_TIMEOUT_MS))
+}
+
+function clearHintTimer(): void {
+  if (hintTimer >= 0) {
+    clearTimeout(hintTimer)
+    removePendingTimer(hintTimer)
+    hintTimer = -1
+  }
+}
+
+function showMessage(speakerId: string, message: TranscriberMessage): void {
+  if (hintVisible.value) {
+    clearHintTimer()
+    hintVisible.value = false
+  }
+  let existing: CaptionGroup | null = null
+  for (let i = 0; i < groups.value.length; i++) {
+    if (groups.value[i].speakerId == speakerId && !groups.value[i].leaving) {
+      existing = groups.value[i]
+      break
+    }
+  }
+  if (existing != null) {
+    replaceGroup(existing!.uid, (item: CaptionGroup): void => {
+      item.message = message
+    })
+    startSilenceTimer(existing!.uid)
+    return
+  }
+  const active: CaptionGroup[] = []
+  for (let i = 0; i < groups.value.length; i++) {
+    if (!groups.value[i].leaving) active.push(groups.value[i])
+  }
+  if (active.length >= MAX_GROUPS) removeGroup(active[0].uid)
+  const uid = nextUid++
+  const next: CaptionGroup[] = groups.value.slice()
+  next.push({ uid: uid, speakerId: speakerId, message: message, shown: false, leaving: false } as CaptionGroup)
+  groups.value = next
+  startSilenceTimer(uid)
+  runTaskAfterDelay((): void => {
+    const created = findGroup(uid)
+    if (created != null && !created!.leaving) {
+      replaceGroup(uid, (item: CaptionGroup): void => {
+        item.shown = true
+      })
+    }
+  }, ENTER_DELAY_MS)
+}
+
+const messageList = computed<TranscriberMessage[]>((): TranscriberMessage[] => {
+  if (props.callId.length == 0) return []
+  return useAITranscriberState(props.callId).realtimeMessageList.value
+})
+
+watch(messageList, (list: TranscriberMessage[]): void => {
+  const latest = getLatestMessagePerSpeaker(list)
+  latest.forEach((message: TranscriberMessage, speakerId: string): void => {
+    const signature = buildMessageKey(message)
+    if (lastSeen.get(speakerId) == signature) return
+    lastSeen.set(speakerId, signature)
+    if (baselineReady) showMessage(speakerId, message)
+  })
+  baselineReady = true
+}, { immediate: true, deep: true })
+
+function startHintTimer(): void {
+  if (!hintVisible.value || props.hidden || hintTimer >= 0) return
+  nextTick((): void => {
+    if (!hintVisible.value || props.hidden || hintTimer >= 0) return
+    hintTimer = setTimeout((): void => {
+      removePendingTimer(hintTimer)
+      hintTimer = -1
+      hintVisible.value = false
+    }, RENDER_SETTLE_MS + HINT_DURATION_MS)
+    pendingTimers.push(hintTimer)
+  })
+}
+
+watch((): boolean => props.hidden, (hidden: boolean): void => {
+  if (hidden) clearHintTimer()
+  else startHintTimer()
+}, { immediate: true })
+
+const rows = computed<CaptionRowView[]>((): CaptionRowView[] => {
+  const result: CaptionRowView[] = []
+  let activeIndex: number = 0
+  for (let i = 0; i < groups.value.length; i++) {
+    const group = groups.value[i]
+    const isFirst = !group.leaving && activeIndex == 0
+    if (!group.leaving) activeIndex++
+    result.push(buildCaptionRow(group, targetLanguage.value, showOriginal.value, fontSize.value, isFirst))
+  }
+  return result
+})
+
+const activeRows = computed<CaptionRowView[]>((): CaptionRowView[] => {
+  return rows.value.filter((row: CaptionRowView): boolean => !row.leaving)
+})
+
+const listHeight = computed<number>((): number => calcListHeight(activeRows.value))
+
+const contentHeight = computed<number>((): number => {
+  if (hintVisible.value) return NOTE_LINE_RPX + CARD_PADDING_Y_RPX * 2
+  if (activeRows.value.length == 0) return 0
+  return listHeight.value + CARD_PADDING_Y_RPX * 2
+})
+
+let windowHeightRpx: number = 0
+try {
+  const info = uni.getSystemInfoSync()
+  if (info.windowWidth > 0 && info.windowHeight > 0) {
+    windowHeightRpx = (info.windowHeight * 750) / info.windowWidth
+  }
+} catch (e) {
+}
+
+const effectiveMaxHeight = computed<number>((): number => {
+  if (props.maxHeight > 0) return props.maxHeight
+  return windowHeightRpx > 0 ? Math.round(windowHeightRpx * DEFAULT_MAX_HEIGHT_RATIO) : 0
+})
+
+const cardHeight = computed<number>((): number => {
+  if (effectiveMaxHeight.value > 0) return Math.min(contentHeight.value, effectiveMaxHeight.value)
+  return contentHeight.value
+})
+
+function trimOverflow(): void {
+  if (hintVisible.value || effectiveMaxHeight.value <= 0) return
+  if (contentHeight.value <= effectiveMaxHeight.value) return
+  if (activeRows.value.length > 1) removeGroup(activeRows.value[0].uid)
+}
+
+watch(contentHeight, (): void => trimOverflow())
+watch(effectiveMaxHeight, (): void => trimOverflow())
+
+const cardVisible = computed<boolean>((): boolean => {
+  return !props.hidden && (hintVisible.value || groups.value.length > 0)
+})
+
+watch(cardVisible, (visible: boolean): void => {
+  emit('card-visible-change', visible)
+}, { immediate: true })
+
+const cardStyle = computed<string>((): string => 'height: ' + cardHeight.value.toString() + 'rpx;')
+
+const listStyle = computed<string>((): string => {
+  return 'left: ' + CARD_PADDING_X_RPX.toString() + 'rpx;'
+    + ' right: ' + CARD_PADDING_X_RPX.toString() + 'rpx;'
+    + ' bottom: ' + CARD_PADDING_Y_RPX.toString() + 'rpx;'
+})
+
+function emitOpenSettings(): void {
+  emit('open-settings')
+}
+
+onUnmounted((): void => {
+  silenceTimers.forEach((timer: number): void => {
+    clearTimeout(timer)
+  })
+  silenceTimers.clear()
+  for (let i = 0; i < pendingTimers.length; i++) clearTimeout(pendingTimers[i])
+  pendingTimers.length = 0
+  clearHintTimer()
+})
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

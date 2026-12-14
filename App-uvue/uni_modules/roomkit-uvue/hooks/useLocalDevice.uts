@@ -1,0 +1,50 @@
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { AudioOutput, SetAudioRouteOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { openMicrophone, openCamera } from '@/uni_modules/tuikit-atomicx-uvue/utils/localDeviceControl'
+import { showSdkError, showSdkErrorCode } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+import { isManagerRole } from '@/uni_modules/roomkit-uvue/utils/permission'
+import { ConnectConfig } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+
+export async function enableMicrophone(): Promise<boolean> {
+  try {
+    const result = await openMicrophone((code: number, message: string): void => {
+      showSdkErrorCode(code)
+    })
+    if (result == 'success') await useRoomParticipantState().unmuteMicrophone()
+    return result != 'denied'
+  } catch (error: any) {
+    showSdkError(error)
+    return true
+  }
+}
+
+export async function enableCamera(): Promise<boolean> {
+  try {
+    const result = await openCamera((code: number, message: string): void => {
+      showSdkErrorCode(code)
+    })
+    return result != 'denied'
+  } catch (error: any) {
+    showSdkError(error)
+    return true
+  }
+}
+
+export function resetLocalDevices(): void {
+  useDeviceState().isFrontCamera.value = true
+}
+
+export async function applyConnectConfig(config: ConnectConfig): Promise<void> {
+  const room = useRoomState().currentRoom.value
+  const role = useRoomParticipantState().localParticipant.value?.role
+  const isRestricted = role != null && !isManagerRole(role)
+  const isMicBlocked = room?.isAllMicrophoneDisabled == true && isRestricted
+  const isCameraBlocked = room?.isAllCameraDisabled == true && isRestricted
+  if (config.autoEnableMicrophone && !isMicBlocked) await enableMicrophone()
+  if (config.autoEnableCamera && !isCameraBlocked) await enableCamera()
+  useDeviceState().setAudioRoute({
+    audioRoute: config.autoEnableSpeaker ? AudioOutput.SPEAKERPHONE : AudioOutput.EARPIECE,
+  } as SetAudioRouteOptions)
+}

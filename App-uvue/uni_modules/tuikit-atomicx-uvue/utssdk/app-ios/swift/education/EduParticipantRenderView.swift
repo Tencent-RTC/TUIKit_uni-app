@@ -74,21 +74,18 @@ public class EduParticipantRenderView: UIView {
         let next = value as? String ?? ""
         if next == userName { return }
         userName = next
-        updateParticipantOnly()
     }
 
     public func setAvatarURL(_ value: Any) {
         let next = value as? String ?? ""
         if next == avatarURL { return }
         avatarURL = next
-        updateParticipantOnly()
     }
 
     public func setNameCard(_ value: Any) {
         let next = value as? String ?? ""
         if next == nameCard { return }
         nameCard = next
-        updateParticipantOnly()
     }
 
     public func setHasStream(_ value: Any) {
@@ -109,7 +106,7 @@ public class EduParticipantRenderView: UIView {
         let next: FillMode = (value as? NSNumber)?.intValue == 1 ? .fit : .fill
         if next == fillMode { return }
         fillMode = next
-        renderer?.setFillMode(fillMode: next)
+        renderer?.setFillMode(next == .fit ? 1 : 0)
     }
 
     public func setActive(_ value: Any) {
@@ -125,23 +122,6 @@ public class EduParticipantRenderView: UIView {
     }
 
     // MARK: - Rendering
-
-    /// `RoomParticipantView` 的 init / updateParticipant 只接受完整的 `RoomParticipant` 对象，
-    /// 这里用 UI 层下传的字段拼出渲染所需的最小对象，不再自行订阅引擎查成员列表。
-    private func buildParticipant() -> RoomParticipant {
-        var participant = RoomParticipant()
-        participant.userID = userID
-        participant.userName = userName
-        participant.avatarURL = avatarURL
-        participant.nameCard = nameCard
-        let status: DeviceStatus = hasStream ? .on : .off
-        if streamType == .screen {
-            participant.screenShareStatus = status
-        } else {
-            participant.cameraStatus = status
-        }
-        return participant
-    }
 
     private func trace(_ message: String) {
         if message == lastTrace { return }
@@ -160,33 +140,27 @@ public class EduParticipantRenderView: UIView {
     }
 
     private func bind() {
-        let key = "\(roomID)|\(userID)|\(streamType)"
-        if let current = renderer, boundKey == key {
-            current.updateParticipant(participant: buildParticipant())
-            current.setFillMode(fillMode: fillMode)
-            updateActive()
-            return
+        if renderer == nil {
+            let created = RoomParticipantView()
+            created.isUserInteractionEnabled = streamType == .screen
+            created.frame = bounds
+            created.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            addSubview(created)
+            renderer = created
+            boundKey = ""
         }
-        releaseRenderer()
-        let view = RoomParticipantView(streamType: streamType, participant: buildParticipant())
-        view.setActive(isActive: false)
-        view.setFillMode(fillMode: fillMode)
-        view.isUserInteractionEnabled = streamType == .screen
-        view.frame = bounds
-        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        addSubview(view)
-        view.updateStreamType(streamType: streamType)
-        view.updateParticipant(participant: buildParticipant())
-        renderer = view
-        boundKey = key
-        layoutRenderer()
+        guard let view = renderer else { return }
+        let key = "\(roomID)|\(userID)|\(streamType)"
+        if boundKey != key {
+            boundKey = key
+            view.setRoomID(roomID)
+            view.setUserID(userID)
+            view.setStreamType(streamType == .screen ? 1 : 0)
+            layoutRenderer()
+        }
+        view.setFillMode(fillMode == .fit ? 1 : 0)
         updateActive()
         trace("bound, size=\(Int(bounds.width))x\(Int(bounds.height)) active=\(isActive)")
-    }
-
-    private func updateParticipantOnly() {
-        guard let view = renderer else { return }
-        view.updateParticipant(participant: buildParticipant())
     }
 
     private func updateActive() {
@@ -194,7 +168,7 @@ public class EduParticipantRenderView: UIView {
         let rendererSize = view.bounds
         let ready = isActive && window != nil && bounds.width > 0 && bounds.height > 0
             && rendererSize.width > 0 && rendererSize.height > 0
-        view.setActive(isActive: ready)
+        view.setActive(ready)
         if !ready {
             trace("renderer inactive, active=\(isActive) attached=\(window != nil) host=\(Int(bounds.width))x\(Int(bounds.height)) renderer=\(Int(rendererSize.width))x\(Int(rendererSize.height))")
         }
@@ -202,7 +176,7 @@ public class EduParticipantRenderView: UIView {
 
     private func releaseRenderer() {
         guard let view = renderer else { return }
-        view.setActive(isActive: false)
+        view.setActive(false)
         view.removeFromSuperview()
         renderer = nil
         boundKey = ""

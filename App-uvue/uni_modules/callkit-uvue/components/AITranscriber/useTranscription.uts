@@ -1,0 +1,161 @@
+import { ref, type Ref } from 'vue'
+import { useAITranscriberState } from '@/uni_modules/tuikit-atomicx-uvue/state/ai/AITranscriberState'
+import {
+  SOURCE_LANGUAGE_CHINESE_ENGLISH,
+  type StartTranscriptionOptions,
+  type StopTranscriptionOptions,
+  type TranscriptionConfig
+} from '@/uni_modules/tuikit-atomicx-uvue/types/ai/aiTranscriber'
+import { useCallKitConfig } from '../CallKitConfig'
+
+export type TranscriptFontSize = string
+
+export type UseTranscriptionReturn = {
+  enabled: Ref<boolean>
+  showOriginal: Ref<boolean>
+  fontSize: Ref<TranscriptFontSize>
+  targetLanguage: Ref<string>
+  isDefault: Ref<boolean>
+  setTranscriptionEnabled: (value: boolean) => void
+  setShowOriginalText: (value: boolean) => void
+  setFontSize: (value: TranscriptFontSize) => void
+  setTargetLanguage: (value: string) => void
+  toggleSavePreferences: () => void
+}
+
+export const TRANSCRIPT_FONT_SIZE_SMALL: string = 'small'
+export const TRANSCRIPT_FONT_SIZE_MEDIUM: string = 'medium'
+export const TRANSCRIPT_FONT_SIZE_LARGE: string = 'large'
+
+const STORAGE_SHOW_ORIGINAL: string = 'TUICallKit_TranscriptionShowOriginal'
+const STORAGE_FONT_SIZE: string = 'TUICallKit_TranscriptionFontSize'
+const STORAGE_TARGET_LANGUAGE: string = 'TUICallKit_TranscriptionTargetLanguage'
+const STORAGE_IS_DEFAULT: string = 'TUICallKit_TranscriptionIsDefault'
+
+function readString(key: string, fallback: string): string {
+  try {
+    const value = uni.getStorageSync(key)
+    if (typeof value == 'string' && (value as string).length > 0) return value as string
+  } catch (e) {
+  }
+  return fallback
+}
+
+function readBoolean(key: string, fallback: boolean): boolean {
+  try {
+    const value = uni.getStorageSync(key)
+    if (typeof value == 'boolean') return value as boolean
+  } catch (e) {
+  }
+  return fallback
+}
+
+const showOriginal: Ref<boolean> = ref<boolean>(false)
+const fontSize: Ref<TranscriptFontSize> = ref<TranscriptFontSize>(TRANSCRIPT_FONT_SIZE_LARGE)
+const targetLanguage: Ref<string> = ref<string>('en')
+const isDefault: Ref<boolean> = ref<boolean>(true)
+
+let loaded: boolean = false
+let appliedCallId: string = ''
+
+function loadPreferences(): void {
+  if (loaded) return
+  loaded = true
+  showOriginal.value = readBoolean(STORAGE_SHOW_ORIGINAL, false)
+  const storedFontSize = readString(STORAGE_FONT_SIZE, TRANSCRIPT_FONT_SIZE_LARGE)
+  fontSize.value = (storedFontSize == TRANSCRIPT_FONT_SIZE_SMALL || storedFontSize == TRANSCRIPT_FONT_SIZE_MEDIUM)
+    ? storedFontSize
+    : TRANSCRIPT_FONT_SIZE_LARGE
+  targetLanguage.value = readString(STORAGE_TARGET_LANGUAGE, 'en')
+  isDefault.value = readBoolean(STORAGE_IS_DEFAULT, true)
+}
+
+function savePreferences(): void {
+  if (!isDefault.value) return
+  try {
+    uni.setStorageSync(STORAGE_SHOW_ORIGINAL, showOriginal.value)
+    uni.setStorageSync(STORAGE_FONT_SIZE, fontSize.value)
+    uni.setStorageSync(STORAGE_TARGET_LANGUAGE, targetLanguage.value)
+    uni.setStorageSync(STORAGE_IS_DEFAULT, true)
+  } catch (e) {
+    console.error('[useTranscription] persist error: ' + `${e}`)
+  }
+}
+
+function setTranscriptionEnabled(value: boolean): void {
+  useCallKitConfig().setAITranscriberEnabled(value)
+}
+
+function setShowOriginalText(value: boolean): void {
+  showOriginal.value = value
+  savePreferences()
+}
+
+function setFontSize(value: TranscriptFontSize): void {
+  fontSize.value = value
+  savePreferences()
+}
+
+function setTargetLanguage(value: string): void {
+  targetLanguage.value = value
+  savePreferences()
+}
+
+function toggleSavePreferences(): void {
+  isDefault.value = !isDefault.value
+  try {
+    uni.setStorageSync(STORAGE_IS_DEFAULT, isDefault.value)
+  } catch (e) {
+    console.error('[useTranscription] toggleSavePreferences error: ' + `${e}`)
+  }
+  if (isDefault.value) savePreferences()
+}
+
+export function startOrStopTranscription(callId: string, canRun: boolean): void {
+  const enabled = useCallKitConfig().enableAITranscriber.value
+  const shouldRun = enabled && canRun && callId.length > 0
+  if (!shouldRun) {
+    if (appliedCallId.length > 0) {
+      const stopOptions = {
+        fail: (code: number, message: string): void => {
+          console.error('[Transcription] stop fail ' + code.toString() + ' ' + message)
+        }
+      } as StopTranscriptionOptions
+      useAITranscriberState(appliedCallId).stopTranscription(stopOptions)
+      appliedCallId = ''
+    }
+    return
+  }
+  if (appliedCallId == callId) return
+  appliedCallId = callId
+  const startOptions = {
+    myLanguage: SOURCE_LANGUAGE_CHINESE_ENGLISH,
+    config: { enableTranslation: true } as TranscriptionConfig,
+    fail: (code: number, message: string): void => {
+      console.error('[Transcription] start fail ' + code.toString() + ' ' + message)
+      if (appliedCallId == callId) {
+        appliedCallId = ''
+        useCallKitConfig().setAITranscriberEnabled(false)
+      }
+    }
+  } as StartTranscriptionOptions
+  useAITranscriberState(callId).startTranscription(startOptions)
+}
+
+export function useTranscription(): UseTranscriptionReturn {
+  loadPreferences()
+  return {
+    enabled: useCallKitConfig().enableAITranscriber,
+    showOriginal,
+    fontSize,
+    targetLanguage,
+    isDefault,
+    setTranscriptionEnabled: (value: boolean): void => { setTranscriptionEnabled(value); },
+    setShowOriginalText: (value: boolean): void => { setShowOriginalText(value); },
+    setFontSize: (value: TranscriptFontSize): void => { setFontSize(value); },
+    setTargetLanguage: (value: string): void => { setTargetLanguage(value); },
+    toggleSavePreferences: (): void => { toggleSavePreferences(); }
+  } as UseTranscriptionReturn
+}
+
+export default useTranscription

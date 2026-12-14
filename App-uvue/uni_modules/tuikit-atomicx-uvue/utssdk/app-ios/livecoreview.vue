@@ -17,8 +17,18 @@
                 type: String,
                 default: "PLAY_VIEW"
             },
+            "playEnabled": {
+                type: Boolean,
+                default: true
+            },
         },
         watch: {
+            "playEnabled": {
+                handler(newValue : Boolean, oldValue : Boolean) {
+                    this.$el.updatePlayEnabled(newValue as Any)
+                },
+                immediate: true
+            },
             "liveID": {
                 handler(newValue : String, oldValue : String) {
                     console.log(`${STREAM_TAG} liveID newValue, ${newValue}`);
@@ -49,6 +59,7 @@
             // 先设置 viewType，再设置 liveID：liveID 一旦设置就会订阅事件并绑定渲染 view，
             // 此时必须已经知道是 AtomicPusher 还是 AtomicPlayer。
             this.$el.updateViewType(this.viewType as Any)
+            this.$el.updatePlayEnabled(this.playEnabled as Any)
             if (this.liveID.length > 0) {
                 this.$el.updateRenderView(this.liveID as Any);
             }

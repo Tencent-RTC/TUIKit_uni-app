@@ -1,0 +1,185 @@
+<template>
+  <view v-if="visible" class="tuicallkit-video-overlay">
+    <view v-if="cameraOff" class="tuicallkit-video-overlay-selfoff">
+      <image
+        v-if="selfAvatar.length > 0"
+        class="tuicallkit-video-overlay-selfoff-backdrop"
+        :src="selfAvatar"
+        mode="aspectFill"
+      ></image>
+      <view class="tuicallkit-video-overlay-selfoff-mask"></view>
+      <view class="tuicallkit-video-overlay-selfoff-ring"></view>
+      <image
+        class="tuicallkit-video-overlay-selfoff-avatar"
+        :src="selfAvatarSrc"
+        mode="aspectFill"
+      ></image>
+    </view>
+
+    <view v-if="!cameraOff" class="tuicallkit-video-overlay-peer" :style="peerStyle">
+      <image class="tuicallkit-video-overlay-avatar" :src="calleeAvatarSrc" mode="aspectFill"></image>
+      <text class="tuicallkit-video-overlay-name">{{ calleeName }}</text>
+    </view>
+
+    <text class="tuicallkit-video-overlay-tip" :style="callingStyle">{{ callingText }}</text>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { DeviceStatus } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { type CallParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { registerLocale, t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from './locales/index'
+import { getDefaultAvatarSrc } from '../../../../../../utils/icons'
+import { findPeer } from '../../../../../../utils/participants'
+import { getLocalProfile, loadMissingProfiles } from '../../../../../../utils/contactProfiles'
+import { callLeaving } from '../../../../../../utils/callLeaving'
+
+registerLocale(zhCN, en)
+
+type WindowSize = {
+  width: number
+  height: number
+}
+
+const DOTS: string[] = ['', '.', '..', '...'] as string[]
+
+withDefaults(defineProps<{
+  visible?: boolean
+}>(), {
+  visible: false
+})
+
+const callState = useCallState()
+const deviceState = useDeviceState()
+const defaultAvatar: string = getDefaultAvatarSrc()
+
+const calleeName = ref<string>('')
+const calleeAvatar = ref<string>('')
+const selfAvatar = ref<string>('')
+const dotCount = ref<number>(0)
+let dotTimer: number = -1
+
+function readWindowSize(): WindowSize {
+  try {
+    const info = uni.getSystemInfoSync()
+    return {
+      width: info.windowWidth > 0 ? info.windowWidth : 375,
+      height: info.windowHeight > 0 ? info.windowHeight : 0
+    } as WindowSize
+  } catch (e) {
+    return { width: 375, height: 0 } as WindowSize
+  }
+}
+
+const windowSize: WindowSize = readWindowSize()
+
+function convertRpxToPx(value: number): number {
+  return (value * windowSize.width) / 750
+}
+
+function getPeer(): CallParticipant | null {
+  return findPeer(callState.allParticipants.value, callState.selfInfo.value?.id ?? '')
+}
+
+function getPeerId(peer: CallParticipant | null): string {
+  if (peer != null && peer!.id.length > 0) return peer!.id
+  const call = callState.activeCall.value
+  if (call != null && call!.inviteeIds.length > 0) return call!.inviteeIds[0]
+  return ''
+}
+
+function setProfiles(): void {
+  const peer = getPeer()
+  const peerId = getPeerId(peer)
+  const selfInfo = callState.selfInfo.value
+  const selfId = selfInfo?.id ?? ''
+  const peerCached = getLocalProfile(peerId)
+  const selfCached = getLocalProfile(selfId)
+  calleeName.value = peer != null && peer!.name.length > 0
+    ? peer!.name
+    : (peerCached != null && peerCached!.name.length > 0 ? peerCached!.name : peerId)
+  calleeAvatar.value = peer != null && peer!.avatarURL.length > 0
+    ? peer!.avatarURL
+    : (peerCached != null ? peerCached!.avatar : '')
+  selfAvatar.value = selfInfo != null && selfInfo!.avatarURL.length > 0
+    ? selfInfo!.avatarURL
+    : (selfCached != null ? selfCached!.avatar : '')
+}
+
+function loadProfiles(): void {
+  setProfiles()
+  const ids: string[] = [] as string[]
+  const peerId = getPeerId(getPeer())
+  const selfId = callState.selfInfo.value?.id ?? ''
+  if (peerId.length > 0) ids.push(peerId)
+  if (selfId.length > 0) ids.push(selfId)
+  if (ids.length > 0) {
+    loadMissingProfiles(ids, (): void => {
+      setProfiles()
+    })
+  }
+}
+
+watch(callState.allParticipants, (): void => {
+  loadProfiles()
+}, { immediate: true })
+
+watch(callState.selfInfo, (): void => {
+  loadProfiles()
+})
+
+watch(callState.activeCall, (): void => {
+  loadProfiles()
+})
+
+const cameraOff = computed<boolean>((): boolean => deviceState.cameraStatus.value != DeviceStatus.ON)
+const calleeAvatarSrc = computed<string>((): string => calleeAvatar.value.length > 0 ? calleeAvatar.value : defaultAvatar)
+const selfAvatarSrc = computed<string>((): string => selfAvatar.value.length > 0 ? selfAvatar.value : defaultAvatar)
+const callingText = computed<string>((): string => t('call.callingVideo') + DOTS[dotCount.value])
+
+const peerStyle = computed<string>((): string => {
+  const top = Math.max(0, windowSize.height * 0.44 - convertRpxToPx(146))
+  return 'top: ' + top.toString() + 'px;'
+})
+
+const callingStyle = computed<string>((): string => {
+  const top = Math.max(0, (windowSize.height * 569) / 852 - convertRpxToPx(20))
+  return 'top: ' + top.toString() + 'px;'
+})
+
+function stopDots(): void {
+  if (dotTimer >= 0) {
+    clearInterval(dotTimer)
+    dotTimer = -1
+  }
+}
+
+function startDots(): void {
+  stopDots()
+  if (callLeaving.value) return
+  dotCount.value = 0
+  dotTimer = setInterval((): void => {
+    dotCount.value = (dotCount.value + 1) % 4
+  }, 300)
+}
+
+watch(callLeaving, (leaving: boolean): void => {
+  if (leaving) stopDots()
+})
+
+onMounted((): void => {
+  startDots()
+})
+
+onUnmounted((): void => {
+  stopDots()
+})
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

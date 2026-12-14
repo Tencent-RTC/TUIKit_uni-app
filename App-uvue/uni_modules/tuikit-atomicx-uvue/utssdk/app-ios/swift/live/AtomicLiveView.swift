@@ -138,7 +138,7 @@ private struct AtomicMultiplied {
 }
 
 private func atomicIsFullCanvas(_ region: AtomicLayoutRegion, _ canvas: AtomicLayoutCanvas) -> Bool {
-    return region.x == 0 && region.y == 0 && region.w == canvas.w && region.h == canvas.h
+    return region.x.isZero && region.y.isZero && region.w == canvas.w && region.h == canvas.h
 }
 
 /// 计算画布基于容器的比例
@@ -258,6 +258,11 @@ public class AtomicLiveRenderView: UIView {
         impl?.setViewType(viewTypeStr == "PUSH_VIEW" ? .pushView : .playView)
     }
 
+    public func updatePlayEnabled(_ enabled: Any) {
+        guard let enabledValue = enabled as? Bool else { return }
+        impl?.setPlayEnabled(enabledValue)
+    }
+
     /// 供 UTS 组件调用：liveID 变化时重置并重新订阅（等价于原生的 setLiveID）。
     public func updateRenderView(_ liveID: Any) {
         guard let liveIDStr = liveID as? String, !liveIDStr.isEmpty else {
@@ -289,6 +294,7 @@ final class AtomicLiveViewImpl {
 
     private var liveID = ""
     private var playingLiveID = ""
+    private var playEnabled = true
     private var mode: AtomicViewListMode = .seatSingle
     private var canvas = AtomicLayoutCanvas()
     private var userVolumes: [String: Int] = [:]
@@ -365,6 +371,18 @@ final class AtomicLiveViewImpl {
         }
     }
 
+    func setPlayEnabled(_ enabled: Bool) {
+        atomicRunOnMain { [self] in
+            if enabled == playEnabled { return }
+            playEnabled = enabled
+            if enabled {
+                startPlayIfNeeded()
+            } else {
+                stopPlayIfNeeded()
+            }
+        }
+    }
+
     func onDetachedFromWindow() {
         atomicRunOnMain { [self] in
             unsubscribeEvents()
@@ -387,7 +405,7 @@ final class AtomicLiveViewImpl {
     /// 即使进了房（AtomicPlayer.joinChannel）也没有画面和声音。
     /// 推流端（PUSH_VIEW）由 AtomicPusher 驱动，无需此步。
     private func startPlayIfNeeded() {
-        guard renderType == .playView, !liveID.isEmpty, playingLiveID != liveID else { return }
+        guard renderType == .playView, playEnabled, !liveID.isEmpty, playingLiveID != liveID else { return }
         let targetLiveID = liveID
         playingLiveID = targetLiveID
         console.log(atomicLiveViewTag, "startPlay liveID:\(targetLiveID)")

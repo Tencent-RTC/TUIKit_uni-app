@@ -1,0 +1,164 @@
+<template>
+  <view v-if="visible" class="base-tz-picker">
+    <NavBar :title="tt('timezonePicker.title')" @back="handleCancelTap">
+      <template #right>
+        <view class="base-tz-picker__confirm" @tap="handleConfirmTap">
+          <image class="base-tz-picker__icon" src="/uni_modules/roomkit-uvue/static/room_schedule_selected.png" mode="aspectFit" />
+        </view>
+      </template>
+    </NavBar>
+
+    <scroll-view
+      class="base-tz-picker__list"
+      :scroll-y="true"
+      :scroll-into-view="scrollId"
+      :show-scrollbar="false"
+    >
+      <view
+        v-for="item in options"
+        :key="item.value"
+        :id="buildItemId(item.value)"
+        class="base-tz-picker__item"
+        @tap="handleItemTap(item.value)"
+      >
+        <text
+          class="base-tz-picker__label"
+          :class="{ 'base-tz-picker__label--selected': item.value == pickedValue }"
+        >{{ item.label }}</text>
+      </view>
+      <view class="base-tz-picker__safe"></view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, watch, onUnmounted } from 'vue'
+import NavBar from '@/pages/room/components/base/NavBar/index.uvue'
+import { tt, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from '@/pages/room/locales/index'
+import type { TimezoneOption } from '@/pages/room/utils/timezones'
+import { SCROLL_DELAY_MS, NO_SELECTION } from '@/pages/room/constants/preRoom'
+import type { Timer } from '@/uni_modules/roomkit-uvue/types/base'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    visible?: boolean
+    options?: TimezoneOption[]
+    selectedValue?: number
+  }>(),
+  {
+    visible: false,
+    options: (): TimezoneOption[] => [] as TimezoneOption[],
+    selectedValue: NO_SELECTION,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'cancel'): void
+  (e: 'select', value: number): void
+}>()
+
+// uvue 的 script setup 内无法声明模块级计数器，用时间戳 + 随机数保证同页多实例 id 唯一
+const idPrefix: string = 'tz-' + Date.now().toString() + '-' + Math.floor(Math.random() * 1000000).toString()
+const pickedValue = ref<number>(NO_SELECTION)
+const scrollId = ref<string>('')
+let scrollTimer: Timer = null
+
+const buildItemId = (value: number): string => {
+  return idPrefix + '-' + value.toString()
+}
+
+const clearScrollTimer = (): void => {
+  if (scrollTimer == null) return
+  clearTimeout(scrollTimer!)
+  scrollTimer = null
+}
+
+watch(
+  (): boolean => props.visible,
+  (isVisible: boolean) => {
+    if (!isVisible) return
+    pickedValue.value = props.selectedValue
+    scrollId.value = ''
+    clearScrollTimer()
+    scrollTimer = setTimeout(() => {
+      scrollTimer = null
+      if (props.selectedValue >= 0) scrollId.value = buildItemId(props.selectedValue)
+    }, SCROLL_DELAY_MS)
+  },
+  { immediate: true }
+)
+
+onUnmounted(() => {
+  clearScrollTimer()
+})
+
+function handleItemTap(value: number): void {
+  pickedValue.value = value
+}
+
+function handleCancelTap(): void {
+  emit('cancel')
+}
+
+function handleConfirmTap(): void {
+  if (pickedValue.value < 0) {
+    emit('cancel')
+    return
+  }
+  emit('select', pickedValue.value)
+}
+</script>
+
+<style>
+.base-tz-picker {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 100;
+  background-color: #FFFFFF;
+  flex-direction: column;
+}
+
+.base-tz-picker__confirm {
+  width: 88rpx;
+  height: 88rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.base-tz-picker__icon {
+  width: 48rpx;
+  height: 48rpx;
+}
+
+.base-tz-picker__list {
+  flex: 1;
+}
+
+.base-tz-picker__item {
+  height: 112rpx;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.base-tz-picker__label {
+  font-size: 32rpx;
+  color: #22262E;
+}
+
+.base-tz-picker__label--selected {
+  color: #1C66E5;
+}
+
+.base-tz-picker__safe {
+  height: 40rpx;
+}
+</style>

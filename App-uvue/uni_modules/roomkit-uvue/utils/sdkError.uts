@@ -1,0 +1,128 @@
+import { showToast } from '@/uni_modules/tuikit-atomicx-uvue/utils/toast'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+
+/**
+ * SDK 错误码 → 本地化文案，并统一以 Toast 呈现。
+ * 文案在 roomkit-uvue/locales 里，这里只维护“码 → 文案 key”的映射。
+ */
+
+export type SdkError = {
+  code: number
+  desc: string
+}
+
+// 调用方需要按名字比对的错误码
+export type SdkErrorCodes = {
+  PASSWORD_REQUIRED: number
+  WRONG_PASSWORD: number
+}
+
+export const SDK_ERROR_CODES: SdkErrorCodes = {
+  PASSWORD_REQUIRED: 100018,
+  WRONG_PASSWORD: 100019,
+} as SdkErrorCodes
+
+const FALLBACK_CODE = 0
+const FALLBACK_MESSAGE_KEY = 'RoomError.Failure.Default'
+
+// 不打扰用户的错误码：这类失败静默处理
+const SILENT_CODES: Set<number> = new Set<number>()
+SILENT_CODES.add(100100)
+
+const ERROR_MESSAGES: Map<number, string> = new Map<number, string>()
+ERROR_MESSAGES.set(-1, FALLBACK_MESSAGE_KEY)
+ERROR_MESSAGES.set(-2, 'RoomError.Failure.TooFrequent')
+ERROR_MESSAGES.set(-1001, 'RoomError.Failure.InvalidParameter')
+ERROR_MESSAGES.set(-1002, 'RoomError.Failure.NotLoggedIn')
+ERROR_MESSAGES.set(100001, 'RoomError.Failure.Server')
+ERROR_MESSAGES.set(100002, 'RoomError.Failure.InvalidParameter')
+ERROR_MESSAGES.set(100003, 'RoomEntry.Failure.RoomExists')
+ERROR_MESSAGES.set(100004, 'RoomEntry.Failure.RoomNotFound')
+ERROR_MESSAGES.set(100006, FALLBACK_MESSAGE_KEY)
+ERROR_MESSAGES.set(100007, 'RoomError.Failure.Package')
+ERROR_MESSAGES.set(100008, 'RoomEntry.Failure.RoomFull')
+ERROR_MESSAGES.set(100011, 'RoomEntry.Failure.RoomExists')
+ERROR_MESSAGES.set(100012, 'RoomError.Failure.TooFrequent')
+ERROR_MESSAGES.set(100017, 'RoomChat.Failure.Muted')
+ERROR_MESSAGES.set(100018, 'RoomEntry.Failure.PasswordRequired')
+ERROR_MESSAGES.set(100019, 'RoomEntry.Failure.WrongPassword')
+ERROR_MESSAGES.set(100020, 'Participants.Failure.AdminLimit')
+ERROR_MESSAGES.set(100026, 'RoomEntry.Failure.SensitiveWord')
+ERROR_MESSAGES.set(101072, 'RoomError.Failure.Package')
+ERROR_MESSAGES.set(-2105, 'RoomEntry.Failure.IllegalRoomId')
+ERROR_MESSAGES.set(-2107, 'RoomEntry.Failure.IllegalRoomName')
+ERROR_MESSAGES.set(-1100, 'Device.Failure.CameraStartFailed')
+ERROR_MESSAGES.set(-1101, 'Device.Failure.CameraNoPermission')
+ERROR_MESSAGES.set(-1102, 'Device.Failure.CameraOccupied')
+ERROR_MESSAGES.set(-1103, 'Device.Failure.CameraNoDevice')
+ERROR_MESSAGES.set(-1104, 'Device.Failure.MicStartFailed')
+ERROR_MESSAGES.set(-1105, 'Device.Failure.MicNoPermission')
+ERROR_MESSAGES.set(-1106, 'Device.Failure.MicOccupied')
+ERROR_MESSAGES.set(-1107, 'Device.Failure.MicNoDevice')
+ERROR_MESSAGES.set(-1108, 'ScreenShare.Failure.SourceUnavailable')
+ERROR_MESSAGES.set(-1109, 'ScreenShare.Failure.Failed')
+ERROR_MESSAGES.set(-1110, 'Device.Failure.AudioInterrupted')
+ERROR_MESSAGES.set(-2361, 'Device.AllMicDisabled')
+ERROR_MESSAGES.set(-2371, 'Device.AllCamDisabled')
+ERROR_MESSAGES.set(-2373, 'ScreenShare.Failure.OwnerAdminOnly')
+ERROR_MESSAGES.set(-2380, 'RoomChat.Failure.MutedAll')
+ERROR_MESSAGES.set(12061, 'ScreenShare.Failure.Unsupported')
+
+const CODE_KEYWORD = 'code'
+const CHAR_CODE_SPACE = 32
+const CHAR_CODE_ZERO = 48
+const CHAR_CODE_NINE = 57
+
+// 从 "xxx, code: -1101, yyy" 这类文案里抠出错误码
+function extractCodeFromDescription(desc: string): number | null {
+  let searchFrom = 0
+  while (searchFrom < desc.length) {
+    const keywordIndex = desc.indexOf(CODE_KEYWORD, searchFrom)
+    if (keywordIndex < 0) return null
+    let cursor = keywordIndex + CODE_KEYWORD.length
+    searchFrom = cursor
+    const separator = cursor < desc.length ? desc.charAt(cursor) : ''
+    if (separator != '=' && separator != ':') continue
+    cursor++
+    while (cursor < desc.length && (desc.charCodeAt(cursor) ?? 0) <= CHAR_CODE_SPACE) cursor++
+    const numberStart = cursor
+    if (cursor < desc.length && desc.charAt(cursor) == '-') cursor++
+    const digitStart = cursor
+    while (cursor < desc.length && (desc.charCodeAt(cursor) ?? 0) >= CHAR_CODE_ZERO && (desc.charCodeAt(cursor) ?? 0) <= CHAR_CODE_NINE) cursor++
+    if (cursor > digitStart) return parseInt(desc.substring(numberStart, cursor)) ?? 0
+  }
+  return null
+}
+
+/** 把 SDK 抛出的各种形态（string / UTSJSONObject / Error）统一成 code + desc */
+export function parseSdkError(error: any | null): SdkError {
+  let desc = ''
+  if (error != null) {
+    if (typeof error == 'string') {
+      desc = error as string
+    } else if (error instanceof UTSJSONObject) {
+      const json = error as UTSJSONObject
+      desc = json.getString('message') ?? json.getString('errMsg') ?? ''
+      const failureCode = json.getNumber('code') ?? 0
+      if (failureCode != 0) return { code: failureCode, desc: desc } as SdkError
+      const failureErrCode = json.getNumber('errCode') ?? 0
+      if (failureErrCode != 0) return { code: failureErrCode, desc: desc } as SdkError
+    } else if (error instanceof Error) {
+      desc = (error as Error).message
+    }
+  }
+  const matchedCode = extractCodeFromDescription(desc)
+  return { code: matchedCode ?? FALLBACK_CODE, desc: desc } as SdkError
+}
+
+/** 按错误码提示；未登记的码回落到通用文案，silent 的码不提示 */
+export function showSdkErrorCode(code: number): void {
+  if (SILENT_CODES.has(code)) return
+  const messageKey = ERROR_MESSAGES.get(code)
+  showToast(t(messageKey != null ? messageKey : FALLBACK_MESSAGE_KEY, null))
+}
+
+/** 按 SDK 抛出的错误对象提示 */
+export function showSdkError(error: any | null): void {
+  showSdkErrorCode(parseSdkError(error).code)
+}

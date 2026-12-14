@@ -1,0 +1,233 @@
+<template>
+  <view class="room-info-popup">
+    <text class="room-info-popup__title">{{ titleText }}</text>
+    <view class="room-info-popup__divider"></view>
+
+    <view class="room-info-popup__body">
+      <view class="room-info-popup__row">
+        <text class="room-info-popup__label">{{ t('RoomInfo.Host', null) }}</text>
+        <text class="room-info-popup__value room-info-popup__value--gap-start">{{ hostName }}</text>
+      </view>
+
+      <view class="room-info-popup__row">
+        <text class="room-info-popup__label">{{ t('RoomInfo.MeetingId', null) }}</text>
+        <text class="room-info-popup__value room-info-popup__value--gap-both">{{ idValue }}</text>
+        <view
+          class="room-info-popup__copy"
+          :class="{ 'room-info-popup__copy--copied': isIdCopied }"
+          @tap="handleCopyIconTap('id')"
+        >
+          <RoomIcon class="room-info-popup__copy-icon" :src="isIdCopied ? COPIED_ICON_SRC : COPY_ICON_SRC" />
+        </view>
+      </view>
+
+      <view v-if="isPasswordRowVisible" class="room-info-popup__row">
+        <text class="room-info-popup__label">{{ t('RoomInfo.Password', null) }}</text>
+        <text class="room-info-popup__value room-info-popup__value--gap-both">{{ passwordValue }}</text>
+        <view
+          class="room-info-popup__copy"
+          :class="{ 'room-info-popup__copy--copied': isPasswordCopied }"
+          @tap="handleCopyIconTap('password')"
+        >
+          <RoomIcon class="room-info-popup__copy-icon" :src="isPasswordCopied ? COPIED_ICON_SRC : COPY_ICON_SRC" />
+        </view>
+      </view>
+    </view>
+
+    <view
+      class="room-info-popup__invite"
+      :class="{ 'room-info-popup__invite--copied': isInviteCopied }"
+      @tap="handleInviteTap"
+    >
+      <text class="room-info-popup__invite-text" :style="'color: ' + (isInviteCopied ? COPIED_TEXT_COLOR : INVITE_TEXT_COLOR) + ';'">{{ inviteLabel }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { computed, ref, onUnmounted } from 'vue'
+import { RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { COPIED_MILLIS, COPIED_TEXT_COLOR, INVITE_TEXT_COLOR } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import type { CopyTarget } from '@/uni_modules/roomkit-uvue/types/roomInfo'
+import type { Timer } from '@/uni_modules/roomkit-uvue/types/base'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+
+const COPY_ICON_SRC = '/uni_modules/roomkit-uvue/static/room_copy_accent.png'
+const COPIED_ICON_SRC = '/uni_modules/roomkit-uvue/static/room_check_success.png'
+
+const props = defineProps<{
+  roomInfo: RoomInfo | null
+}>()
+
+const isIdCopied = ref<boolean>(false)
+const isPasswordCopied = ref<boolean>(false)
+const isInviteCopied = ref<boolean>(false)
+const copyTimers = new Map<CopyTarget, Timer>()
+
+const roomInfoValue = computed<RoomInfo | null>((): RoomInfo | null => props.roomInfo as RoomInfo | null)
+
+const roomName = computed<string>((): string => roomInfoValue.value?.roomName ?? '')
+const titleText = computed<string>((): string => {
+  if (roomInfoValue.value == null) return ''
+  return roomName.value.length > 0 ? roomName.value : roomInfoValue.value.roomID
+})
+const idValue = computed<string>((): string => roomInfoValue.value?.roomID ?? '')
+const passwordValue = computed<string>((): string => roomInfoValue.value?.password ?? '')
+const hostName = computed<string>((): string => {
+  const owner = roomInfoValue.value?.roomOwner
+  const ownerName = owner?.userName ?? ''
+  return ownerName.length > 0 ? ownerName : (owner?.userID ?? '')
+})
+const invitationText = computed<string>((): string => {
+  if (roomInfoValue.value == null) return ''
+  const lines: string[] = [roomName.value, `${t('RoomInfo.MeetingId', null)}: ${idValue.value}`]
+  if (passwordValue.value.length > 0) lines.push(`${t('RoomInfo.Password', null)}: ${passwordValue.value}`)
+  return lines.join('\n')
+})
+
+const isPasswordRowVisible = computed<boolean>((): boolean => passwordValue.value.length > 0)
+const inviteLabel = computed<string>((): string => (isInviteCopied.value ? t('RoomCommon.Copied', null) : t('RoomInfo.Invitation', null)))
+
+function setCopied(target: CopyTarget, isCopied: boolean): void {
+  if (target == 'id') isIdCopied.value = isCopied
+  else if (target == 'password') isPasswordCopied.value = isCopied
+  else isInviteCopied.value = isCopied
+}
+
+function copyToClipboard(text: string): void {
+  if (text.length == 0) return
+  uni.setClipboardData({ data: text, showToast: false } as SetClipboardDataOptions)
+}
+
+function markCopied(target: CopyTarget): void {
+  const pending = copyTimers.get(target)
+  if (pending != null) clearTimeout(pending)
+  setCopied(target, true)
+  copyTimers.set(
+    target,
+    setTimeout((): void => {
+      setCopied(target, false)
+      copyTimers.delete(target)
+    }, COPIED_MILLIS)
+  )
+}
+
+const handleCopyIconTap = (target: CopyTarget): void => {
+  copyToClipboard(target == 'id' ? idValue.value : passwordValue.value)
+  markCopied(target)
+}
+
+function handleInviteTap(): void {
+  copyToClipboard(invitationText.value)
+  markCopied('invite')
+}
+
+onUnmounted(() => {
+  copyTimers.forEach((timer: Timer) => {
+    clearTimeout(timer!)
+  })
+  copyTimers.clear()
+})
+</script>
+
+<style>
+.room-info-popup {
+  flex-direction: column;
+}
+
+.room-info-popup__title {
+  margin-top: 16rpx;
+  padding-left: 40rpx;
+  padding-right: 40rpx;
+  color: #1C1B1C;
+  font-size: 34rpx;
+  font-weight: 500;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.room-info-popup__divider {
+  height: 2rpx;
+  margin-top: 32rpx;
+  margin-right: 40rpx;
+  margin-bottom: 16rpx;
+  margin-left: 40rpx;
+  background-color: rgba(28, 27, 28, 0.06);
+}
+
+.room-info-popup__body {
+  padding-left: 40rpx;
+  padding-right: 40rpx;
+  flex-direction: column;
+}
+
+.room-info-popup__row {
+  height: 84rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.room-info-popup__label {
+  color: #636263;
+  font-size: 32rpx;
+}
+
+.room-info-popup__value {
+  flex: 1;
+  color: #1C1B1C;
+  font-size: 32rpx;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.room-info-popup__value--gap-start {
+  margin-left: 32rpx;
+}
+
+.room-info-popup__value--gap-both {
+  margin-left: 32rpx;
+  margin-right: 32rpx;
+}
+
+.room-info-popup__copy {
+  width: 44rpx;
+  height: 44rpx;
+  border-radius: 16rpx;
+  align-items: center;
+  justify-content: center;
+}
+
+.room-info-popup__copy--copied {
+  background-color: rgba(52, 199, 89, 0.12);
+}
+
+.room-info-popup__copy-icon {
+  width: 32rpx;
+  height: 32rpx;
+}
+
+.room-info-popup__invite {
+  height: 88rpx;
+  margin-top: 32rpx;
+  margin-right: 40rpx;
+  margin-bottom: 28rpx;
+  margin-left: 40rpx;
+  border-radius: 16rpx;
+  background-color: #0071E3;
+  align-items: center;
+  justify-content: center;
+}
+
+.room-info-popup__invite--copied {
+  background-color: rgba(52, 199, 89, 0.12);
+}
+
+.room-info-popup__invite-text {
+  font-size: 32rpx;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+</style>

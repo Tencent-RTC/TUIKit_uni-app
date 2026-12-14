@@ -4,16 +4,20 @@ import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomS
 import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
 import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
 import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
-import { NetworkInfo, OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
-import { JoinRoomOptions, RoomEvent, RoomEventPayload, RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { DeviceStatus, NetworkInfo, OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { RoomEvent, RoomEventPayload, RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { JoinRoomParams } from '@/uni_modules/tuikit-atomicx-uvue/state/room/interface/room'
 import {
-  GetParticipantListOptions,
-  ParticipantListResult,
   RoomParticipant,
   RoomParticipantEvent,
   RoomParticipantEventPayload
 } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
-import { DeviceStatus, NetworkQuality, type EduParticipant, type EduRoomInfo, type EduLoginUser } from './types.uts'
+import {
+  GetParticipantListOptions,
+  GetParticipantListResult,
+} from '@/uni_modules/tuikit-atomicx-uvue/state/room/interface/roomParticipant'
+import { DeviceStatusValue, type EduParticipant, type EduRoomInfo, type EduLoginUser } from './types.uts'
+import { forEachJsonEntry } from '@/uni_modules/tuikit-atomicx-uvue/utils/roomParsers'
 import { getCurrentRoomID } from './identity.uts'
 import { type RoomSource } from './sourceTypes.uts'
 import { sendLeaveNotice, resetNotice } from './memberNotice.uts'
@@ -37,6 +41,15 @@ function waitMillis(duration: number): Promise<void> {
   })
 }
 
+// SDK 的 metaData 是 UTSJSONObject，EduParticipant 要 Map<string, string>
+function toMetaDataMap(source: UTSJSONObject): Map<string, string> {
+  const result = new Map<string, string>()
+  forEachJsonEntry(source, (key: string, value: any | null): void => {
+    if (value != null) result.set(key, `${value}`)
+  })
+  return result
+}
+
 function buildEduParticipant(item: RoomParticipant): EduParticipant {
   return {
     userID: item.userID,
@@ -46,7 +59,7 @@ function buildEduParticipant(item: RoomParticipant): EduParticipant {
     microphoneStatus: item.microphoneStatus,
     cameraStatus: item.cameraStatus,
     screenShareStatus: item.screenShareStatus,
-    metaData: item.metaData
+    metaData: toMetaDataMap(item.metaData)
   } as EduParticipant
 }
 
@@ -123,7 +136,7 @@ function buildRoomSource(): RoomSource {
   const fetchParticipantPages = async (): Promise<boolean> => {
     let next: string = ''
     do {
-      const result: ParticipantListResult = await participants.getParticipantList({ cursor: next } as GetParticipantListOptions)
+      const result: GetParticipantListResult = await participants.getParticipantList({ cursor: next } as GetParticipantListOptions)
       next = result.cursor
     } while (next.length > 0)
     return true
@@ -168,7 +181,7 @@ function buildRoomSource(): RoomSource {
 
   participants.subscribeEvent(RoomParticipantEvent.onKickedFromRoom, (payload: RoomParticipantEventPayload): void => {
     if (!selfLeaving) {
-      raiseExit(getExitReason(payload.reason))
+      raiseExit(getExitReason(payload.reason ?? -1))
     }
   })
 
@@ -202,8 +215,8 @@ function buildRoomSource(): RoomSource {
     return {
       roomID: info!.roomID,
       ownerUserID: info!.roomOwner.userID,
-      isAllMicrophoneDisabled: info!.isAllMicrophoneDisabled,
-      isAllCameraDisabled: info!.isAllCameraDisabled
+      isAllMicrophoneDisabled: info!.isAllMicrophoneDisabled ?? false,
+      isAllCameraDisabled: info!.isAllCameraDisabled ?? false
     } as EduRoomInfo
   })
 
@@ -229,8 +242,8 @@ function buildRoomSource(): RoomSource {
     return item != null ? buildEduParticipant(item!) : null
   })
 
-  const networkQualities: ComputedRef<Map<string, NetworkQuality>> = computed((): Map<string, NetworkQuality> => {
-    const result: Map<string, NetworkQuality> = new Map<string, NetworkQuality>()
+  const networkQualities: ComputedRef<Map<string, number>> = computed((): Map<string, number> => {
+    const result: Map<string, number> = new Map<string, number>()
     participants.networkQualities.value.forEach((info: NetworkInfo, key: string): void => {
       result.set(key, info.quality)
     })
@@ -241,15 +254,20 @@ function buildRoomSource(): RoomSource {
 
   const microphonePublishing: ComputedRef<boolean> = computed((): boolean => {
     const self: RoomParticipant | null = participants.localParticipant.value
-    return self != null && self!.microphoneStatus == DeviceStatus.ON
+    return self != null && self!.microphoneStatus == DeviceStatusValue.ON
   })
 
-  const microphoneStatus: ComputedRef<DeviceStatus> = computed((): DeviceStatus => device.microphoneStatus.value)
-  const cameraStatus: ComputedRef<DeviceStatus> = computed((): DeviceStatus => device.cameraStatus.value)
+  // DeviceState 暴露的是 DeviceStatus 枚举，对外统一成 number（本地类型别名）
+  const microphoneStatus: ComputedRef<number> = computed((): number => {
+    return device.microphoneStatus.value == DeviceStatus.ON ? 1 : 0
+  })
+  const cameraStatus: ComputedRef<number> = computed((): number => {
+    return device.cameraStatus.value == DeviceStatus.ON ? 1 : 0
+  })
 
   const roomStartedAt: ComputedRef<number> = computed((): number => {
     const info: RoomInfo | null = room.currentRoom.value
-    const created: number = info != null ? info!.createTime : 0
+    const created: number = info != null ? (info!.createTime ?? 0) : 0
     if (created > 0) {
       return created < 1000000000000 ? created * 1000 : created
     }
@@ -287,7 +305,7 @@ function buildRoomSource(): RoomSource {
     joinedAt.value = Date.now()
     resetNotice()
     try {
-      await room.joinRoom({ roomID: roomID } as JoinRoomOptions)
+      await room.joinRoom({ roomID: roomID } as JoinRoomParams)
     } catch (e) {
       console.error('[education] join room failed', e)
       raiseExit(getJoinFailReason(e))

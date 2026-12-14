@@ -1,0 +1,249 @@
+/**
+ * Room 域 JSON 解析工具。
+ *
+ * 源 TS 直接把 native 推送的 JSON 当 RoomInfo / RoomParticipant 等类型使用；UTS 里
+ * `JSON.parse<T>` 对缺失字段给出 null 的非空字段、枚举/number 互转都有运行时风险，
+ * 因此统一从 UTSJSONObject 手动构造，字段缺省值与 native 空值语义对齐。
+ */
+import { RoomUser, RecordingInfo, RoomInfo, RoomCall } from '../types/room/room'
+import { RoomParticipant, DeviceRequestInfo } from '../types/room/roomParticipant'
+import { NetworkInfo } from '../types/device'
+
+const DEVICE_STATUS_OFF = 0
+const PARTICIPANT_ROLE_GENERAL_USER = 2
+const PARTICIPANT_STATUS_IN_ROOM = 5
+const ROOM_TYPE_STANDARD = 1
+const DEVICE_TYPE_MICROPHONE = 0
+
+export function parseJsonObject(text: string): UTSJSONObject | null {
+  if (text.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(text)
+  } catch (e) {
+    return null
+  }
+}
+
+/** 把 Map<string, any> 里的任意嵌套值转回 UTSJSONObject，不依赖其运行时具体类型。 */
+function toJsonObjectOrNull(value: any | null): UTSJSONObject | null {
+  if (value == null) return null
+  const raw: any = value!
+  const text: string | null = JSON.stringify(raw)
+  if (text == null) return null
+  return parseJsonObject(text!)
+}
+
+function toValueMapOrNull(obj: UTSJSONObject): Map<string, any | null> | null {
+  try {
+    return JSON.parse<Map<string, any | null>>(JSON.stringify(obj) ?? '{}')
+  } catch (e) {
+    return null
+  }
+}
+
+/** 读取 `{ <key>: [...] }` 中的对象数组；字段缺失返回 null。 */
+export function getJsonObjectList(source: UTSJSONObject | null, key: string): UTSJSONObject[] | null {
+  if (source == null) return null
+  return source!.getArray<UTSJSONObject>(key)
+}
+
+export function parseRoomUser(o: UTSJSONObject): RoomUser {
+  return {
+    userID: o.getString('userID') ?? '',
+    userName: o.getString('userName') ?? '',
+    avatarURL: o.getString('avatarURL') ?? '',
+  } as RoomUser
+}
+
+export function parseRoomUserOrNull(o: UTSJSONObject | null): RoomUser | null {
+  if (o == null) return null
+  return parseRoomUser(o!)
+}
+
+export function parseRoomUserList(items: UTSJSONObject[] | null): RoomUser[] {
+  if (items == null) return [] as RoomUser[]
+  return items!.map<RoomUser>((item: UTSJSONObject): RoomUser => parseRoomUser(item))
+}
+
+function parseRecordingInfo(o: UTSJSONObject): RecordingInfo {
+  return {
+    status: o.getNumber('status') ?? 0,
+    operatorUser: parseRoomUser(o.getJSON('operatorUser') ?? new UTSJSONObject()),
+    startTime: o.getNumber('startTime') ?? 0,
+  } as RecordingInfo
+}
+
+export function parseRoomInfo(o: UTSJSONObject): RoomInfo {
+  const recordingObject = o.getJSON('recordingInfo')
+  const attendeeItems = o.getArray<UTSJSONObject>('scheduleAttendees')
+  return {
+    roomID: o.getString('roomID') ?? '',
+    roomType: o.getNumber('roomType') ?? ROOM_TYPE_STANDARD,
+    roomName: o.getString('roomName') ?? '',
+    roomOwner: parseRoomUser(o.getJSON('roomOwner') ?? new UTSJSONObject()),
+    participantCount: o.getNumber('participantCount'),
+    audienceCount: o.getNumber('audienceCount'),
+    createTime: o.getNumber('createTime'),
+    roomStatus: o.getNumber('roomStatus'),
+    scheduledStartTime: o.getNumber('scheduledStartTime'),
+    scheduledEndTime: o.getNumber('scheduledEndTime'),
+    startReminderInSeconds: o.getNumber('startReminderInSeconds'),
+    scheduleAttendees: attendeeItems != null ? parseRoomUserList(attendeeItems) : null,
+    password: o.getString('password'),
+    isAllMicrophoneDisabled: o.getBoolean('isAllMicrophoneDisabled'),
+    isAllCameraDisabled: o.getBoolean('isAllCameraDisabled'),
+    isAllScreenShareDisabled: o.getBoolean('isAllScreenShareDisabled'),
+    isAllMessageDisabled: o.getBoolean('isAllMessageDisabled'),
+    recordingInfo: recordingObject != null ? parseRecordingInfo(recordingObject!) : null,
+  } as RoomInfo
+}
+
+export function parseRoomInfoOrNull(o: UTSJSONObject | null): RoomInfo | null {
+  if (o == null) return null
+  return parseRoomInfo(o!)
+}
+
+export function parseRoomInfoList(items: UTSJSONObject[] | null): RoomInfo[] {
+  if (items == null) return [] as RoomInfo[]
+  return items!.map<RoomInfo>((item: UTSJSONObject): RoomInfo => parseRoomInfo(item))
+}
+
+/** 浅拷贝 RoomInfo（对象存入 ref 后不可原地修改，需基于副本改字段再整体赋值）。 */
+export function cloneRoomInfo(info: RoomInfo): RoomInfo {
+  return {
+    roomID: info.roomID,
+    roomType: info.roomType,
+    roomName: info.roomName,
+    roomOwner: info.roomOwner,
+    participantCount: info.participantCount,
+    audienceCount: info.audienceCount,
+    createTime: info.createTime,
+    roomStatus: info.roomStatus,
+    scheduledStartTime: info.scheduledStartTime,
+    scheduledEndTime: info.scheduledEndTime,
+    startReminderInSeconds: info.startReminderInSeconds,
+    scheduleAttendees: info.scheduleAttendees,
+    password: info.password,
+    isAllMicrophoneDisabled: info.isAllMicrophoneDisabled,
+    isAllCameraDisabled: info.isAllCameraDisabled,
+    isAllScreenShareDisabled: info.isAllScreenShareDisabled,
+    isAllMessageDisabled: info.isAllMessageDisabled,
+    recordingInfo: info.recordingInfo,
+  } as RoomInfo
+}
+
+export function parseRoomCall(o: UTSJSONObject): RoomCall {
+  return {
+    caller: parseRoomUser(o.getJSON('caller') ?? new UTSJSONObject()),
+    callee: parseRoomUser(o.getJSON('callee') ?? new UTSJSONObject()),
+    status: o.getNumber('status'),
+  } as RoomCall
+}
+
+export function parseRoomCallOrNull(o: UTSJSONObject | null): RoomCall | null {
+  if (o == null) return null
+  return parseRoomCall(o!)
+}
+
+export function parseRoomCallList(items: UTSJSONObject[] | null): RoomCall[] {
+  if (items == null) return [] as RoomCall[]
+  return items!.map<RoomCall>((item: UTSJSONObject): RoomCall => parseRoomCall(item))
+}
+
+export function parseRoomParticipant(o: UTSJSONObject): RoomParticipant {
+  return {
+    userID: o.getString('userID') ?? '',
+    userName: o.getString('userName') ?? '',
+    avatarURL: o.getString('avatarURL') ?? '',
+    nameCard: o.getString('nameCard') ?? '',
+    role: o.getNumber('role') ?? PARTICIPANT_ROLE_GENERAL_USER,
+    roomStatus: o.getNumber('roomStatus') ?? PARTICIPANT_STATUS_IN_ROOM,
+    microphoneStatus: o.getNumber('microphoneStatus') ?? DEVICE_STATUS_OFF,
+    cameraStatus: o.getNumber('cameraStatus') ?? DEVICE_STATUS_OFF,
+    screenShareStatus: o.getNumber('screenShareStatus') ?? DEVICE_STATUS_OFF,
+    isMessageDisabled: o.getBoolean('isMessageDisabled') ?? false,
+    metaData: o.getJSON('metaData') ?? new UTSJSONObject(),
+  } as RoomParticipant
+}
+
+export function parseRoomParticipantOrNull(o: UTSJSONObject | null): RoomParticipant | null {
+  if (o == null) return null
+  return parseRoomParticipant(o!)
+}
+
+export function parseRoomParticipantList(items: UTSJSONObject[] | null): RoomParticipant[] {
+  if (items == null) return [] as RoomParticipant[]
+  return items!.map<RoomParticipant>((item: UTSJSONObject): RoomParticipant => parseRoomParticipant(item))
+}
+
+/** RoomParticipant 在源 TS 中 extends RoomUser，UTS type 不支持继承，需要 RoomUser 时用它转换。 */
+export function participantToRoomUser(participant: RoomParticipant): RoomUser {
+  return {
+    userID: participant.userID,
+    userName: participant.userName,
+    avatarURL: participant.avatarURL,
+  } as RoomUser
+}
+
+export function parseDeviceRequestInfo(o: UTSJSONObject): DeviceRequestInfo {
+  return {
+    timestamp: o.getNumber('timestamp') ?? 0,
+    senderUserID: o.getString('senderUserID') ?? '',
+    senderUserName: o.getString('senderUserName') ?? '',
+    senderNameCard: o.getString('senderNameCard') ?? '',
+    senderAvatarURL: o.getString('senderAvatarURL') ?? '',
+    content: o.getString('content') ?? '',
+    device: o.getNumber('device') ?? DEVICE_TYPE_MICROPHONE,
+  } as DeviceRequestInfo
+}
+
+export function parseDeviceRequestInfoOrNull(o: UTSJSONObject | null): DeviceRequestInfo | null {
+  if (o == null) return null
+  return parseDeviceRequestInfo(o!)
+}
+
+export function parseDeviceRequestInfoList(items: UTSJSONObject[] | null): DeviceRequestInfo[] {
+  if (items == null) return [] as DeviceRequestInfo[]
+  return items!.map<DeviceRequestInfo>((item: UTSJSONObject): DeviceRequestInfo => parseDeviceRequestInfo(item))
+}
+
+function parseNetworkInfo(o: UTSJSONObject): NetworkInfo {
+  return {
+    userID: o.getString('userID'),
+    quality: o.getNumber('quality') ?? 0,
+    upLoss: o.getNumber('upLoss') ?? 0,
+    downLoss: o.getNumber('downLoss') ?? 0,
+    delay: o.getNumber('delay') ?? 0,
+  } as NetworkInfo
+}
+
+/** `{ <userID>: number }` → Map；非 number 的值按 0 处理（与源 `Number(x) || 0` 一致）。 */
+export function parseNumberMap(obj: UTSJSONObject | null): Map<string, number> {
+  const result = new Map<string, number>()
+  if (obj == null) return result
+  const raw = toValueMapOrNull(obj!)
+  if (raw == null) return result
+  raw!.forEach((value: any | null, key: string) => {
+    if (value != null && typeof value == 'number') {
+      result.set(key, value as number)
+    } else {
+      result.set(key, 0)
+    }
+  })
+  return result
+}
+
+/** `{ <userID>: { quality, upLoss, downLoss, delay } }` → Map。 */
+export function parseNetworkInfoMap(obj: UTSJSONObject | null): Map<string, NetworkInfo> {
+  const result = new Map<string, NetworkInfo>()
+  if (obj == null) return result
+  const raw = toValueMapOrNull(obj!)
+  if (raw == null) return result
+  raw!.forEach((value: any | null, key: string) => {
+    const item = toJsonObjectOrNull(value)
+    if (item != null) {
+      result.set(key, parseNetworkInfo(item!))
+    }
+  })
+  return result
+}

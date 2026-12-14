@@ -1,0 +1,118 @@
+<template>
+  <view ref="stageRef" class="room-view">
+    <RoomSwiper
+      :pageKeys="pageKeys"
+      :width="stageSize.width"
+      :height="stageSize.height"
+      :priorityPrefix="SCREEN_PAGE_KEY_PREFIX"
+      @pageChange="handlePageChange"
+    >
+      <template #page="{ pageKey }">
+        <RoomParticipantCell
+          v-for="cell in pageCells.get(`${pageKey}`) ?? []"
+          :key="cell.key"
+          :roomID="roomID"
+          :participant="cell.participant"
+          :streamType="cell.streamType"
+          :localParticipantID="localUserID"
+          :volume="getVolume(cell.participant.userID)"
+          :networkQuality="getNetworkQuality(cell.participant.userID)"
+          :isPlaying="cell.isPlaying"
+          :left="cell.left"
+          :top="cell.top"
+          :width="cell.width"
+          :height="cell.height"
+        />
+      </template>
+
+      <template #overlay>
+        <RoomParticipantFloatView
+          v-if="floatingCell != null"
+          :roomID="roomID"
+          :participant="floatingCell!.participant"
+          :localParticipantID="localUserID"
+          :volume="getVolume(floatingCell!.participant.userID)"
+          :networkQuality="getNetworkQuality(floatingCell!.participant.userID)"
+          :isPlaying="floatingCell!.isPlaying"
+          :position="floatingPosition"
+          :stageSize="stageSize"
+          @positionChange="handlePositionChange"
+        />
+      </template>
+    </RoomSwiper>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, watch, onMounted } from 'vue'
+import RoomSwiper from '@/uni_modules/roomkit-uvue/components/base/Swiper/index.uvue'
+import { fetchComponentRect, ComponentRect } from '@/uni_modules/roomkit-uvue/utils/componentRect'
+import RoomParticipantCell from '@/uni_modules/roomkit-uvue/components/inroom/features/roomview/RoomParticipantCell/index.uvue'
+import RoomParticipantFloatView from '@/uni_modules/roomkit-uvue/components/inroom/features/roomview/RoomParticipantFloatView/index.uvue'
+import { useRoomViewLayout } from '@/uni_modules/roomkit-uvue/hooks/useRoomViewLayout'
+import { DEFAULT_FLOATING_POSITION } from '@/uni_modules/roomkit-uvue/utils/roomViewUtils'
+import { MEASURE_RETRY_MAX } from '@/uni_modules/roomkit-uvue/constants/base'
+import { SCREEN_PAGE_KEY_PREFIX } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { LOCAL_VOLUME_KEY } from '@/uni_modules/roomkit-uvue/constants/common'
+import { NetworkQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { FloatingPosition, Size } from '@/uni_modules/roomkit-uvue/types/roomView'
+import { SwiperPageChangePayload } from '@/uni_modules/roomkit-uvue/types/base'
+
+defineProps<{
+  roomID?: string
+}>()
+
+const stageRef = ref<UniElement | null>(null)
+const stageSize = ref<Size>({ width: 0, height: 0 } as Size)
+const currentPageKey = ref<string>('')
+const floatingPosition = ref<FloatingPosition>(DEFAULT_FLOATING_POSITION)
+
+const { pageKeys, pageCells, floatingCell, localUserID, volumes, qualities } = useRoomViewLayout(stageSize, currentPageKey)
+
+const getVolume = (userID: string): number => {
+  const localVolume = volumes.value.get(LOCAL_VOLUME_KEY)
+  if (localVolume != null && userID == localUserID.value) return localVolume
+  return volumes.value.get(userID) ?? 0
+}
+
+const getNetworkQuality = (userID: string): number => qualities.value.get(userID)?.quality ?? NetworkQualityValue.Unknown
+
+function handlePageChange(page: SwiperPageChangePayload): void {
+  currentPageKey.value = page.key ?? ''
+}
+
+function handlePositionChange(position: FloatingPosition): void {
+  floatingPosition.value = position
+}
+
+watch(
+  (): string => (pageKeys.value.length > 0 ? pageKeys.value[0] : ''),
+  (screenPageKey: string | null) => {
+    if (screenPageKey != null && screenPageKey.startsWith(SCREEN_PAGE_KEY_PREFIX)) {
+      floatingPosition.value = DEFAULT_FLOATING_POSITION
+    }
+  }
+)
+
+function measureStage(): void {
+  fetchComponentRect(stageRef.value, MEASURE_RETRY_MAX).then((size: ComponentRect | null) => {
+    if (size == null) return
+    const rect: ComponentRect = size
+    if (rect.width != stageSize.value.width || rect.height != stageSize.value.height) {
+      stageSize.value = { width: rect.width, height: rect.height } as Size
+    }
+  })
+}
+
+onMounted(() => {
+  measureStage()
+})
+</script>
+
+<style>
+.room-view {
+  flex: 1;
+  position: relative;
+  background-color: #FFFFFF;
+}
+</style>

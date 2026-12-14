@@ -1,0 +1,36 @@
+import { computed, type ComputedRef } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+
+let latchedCallId: string = ''
+let latchedMultiCall: boolean = false
+
+// 本通曾达到多人就保持群通话形态：中途邀请的人拒绝 / 离会后 allParticipants 会退回 2 人，
+// 若按实时人数判定，被叫侧会把 layoutTemplate 与控制面板一起切回 Float（1V1）。
+// 粘滞范围按 callId 隔离，通话结束（callId 清空）或换通时复位；与源端 callMultiMode.ts 一致。
+function readMultiCall(): boolean {
+  const state = useCallState()
+  const call = state.activeCall.value
+  if (call == null || call!.callId.length == 0) {
+    latchedCallId = ''
+    latchedMultiCall = false
+    return false
+  }
+  if (call!.callId != latchedCallId) {
+    latchedCallId = call!.callId
+    latchedMultiCall = false
+  }
+  if (!latchedMultiCall) {
+    latchedMultiCall = call!.chatGroupId.length > 0
+      || call!.inviteeIds.length > 1
+      || state.allParticipants.value.length > 2
+  }
+  return latchedMultiCall
+}
+
+export function isMultiCall(): boolean {
+  return readMultiCall()
+}
+
+export function useIsMultiCall(): ComputedRef<boolean> {
+  return computed<boolean>((): boolean => readMultiCall())
+}

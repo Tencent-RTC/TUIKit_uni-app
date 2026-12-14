@@ -1,0 +1,132 @@
+<template>
+  <view class="callee-input">
+    <text class="callee-label">{{ tt('call.userId') }}</text>
+
+    <view :class="inputBoxClass">
+      <input
+        class="input-field"
+        type="text"
+        :value="draft"
+        :maxlength="maxInputLength"
+        :placeholder="placeholder"
+        placeholder-class="input-placeholder"
+        confirm-type="done"
+        @input="handleInput"
+        @focus="handleFocus"
+        @blur="handleBlur"
+        @confirm="handleAdd"
+      />
+      <view class="add-button" @click="handleAdd">
+        <text class="add-button-text">{{ tt('call.add') }}</text>
+      </view>
+    </view>
+
+    <view class="token-area">
+      <view v-for="(id, index) in modelValue" :key="index" class="token-capsule">
+        <text class="token-label">{{ id }}</text>
+        <view class="token-remove" @click="removeToken(index)">
+          <text class="token-remove-icon">×</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="callee-footer">
+      <text class="remain-label">{{ remainText }}</text>
+      <view class="pick-button" @click="pickFriends">
+        <text class="pick-button-text">{{ tt('call.pickFromFriends') }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref } from 'vue'
+import { t, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import {
+  MAX_CALLEE_IDS,
+  containsSeparator,
+  mergeIDs,
+  parseIDs
+} from '../../composables/callEntryState'
+
+const props = defineProps<{
+  modelValue: string[]
+  draft: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', ids: string[]): void
+  (e: 'update:draft', value: string): void
+  (e: 'pick'): void
+  (e: 'overflow'): void
+}>()
+
+const maxInputLength: number = 32
+const isFocused = ref<boolean>(false)
+
+const remainCount = computed<number>((): number => {
+  const remain = MAX_CALLEE_IDS - props.modelValue.length
+  return remain > 0 ? remain : 0
+})
+
+const remainText = computed<string>((): string => {
+  return t('call.remainPrefix') + remainCount.value.toString() + t('call.remainSuffix')
+})
+
+const placeholder = computed<string>((): string => {
+  return remainCount.value <= 0 ? t('call.userIdPlaceholderFull') : t('call.userIdPlaceholder')
+})
+
+const inputBoxClass = computed<string>((): string => {
+  return isFocused.value ? 'input-box input-box-focused' : 'input-box'
+})
+
+const commitDraft = (raw: string): void => {
+  const parsed = parseIDs(raw)
+  if (parsed.length == 0) {
+    emit('update:draft', '')
+    return
+  }
+  const merged = mergeIDs(props.modelValue, parsed)
+  if (merged.length > MAX_CALLEE_IDS) {
+    emit('overflow')
+    return
+  }
+  emit('update:draft', '')
+  emit('update:modelValue', merged)
+}
+
+function handleInput(event: UniInputEvent): void {
+  const value = event.detail.value
+  emit('update:draft', value)
+  if (containsSeparator(value)) commitDraft(value)
+}
+
+function handleFocus(): void {
+  isFocused.value = true
+}
+
+function handleBlur(): void {
+  isFocused.value = false
+}
+
+function handleAdd(): void {
+  commitDraft(props.draft)
+}
+
+function removeToken(index: number): void {
+  const next: string[] = []
+  for (let i = 0; i < props.modelValue.length; i++) {
+    if (i != index) next.push(props.modelValue[i])
+  }
+  emit('update:modelValue', next)
+}
+
+function pickFriends(): void {
+  emit('pick')
+}
+</script>
+
+<style lang="scss">
+@import './CalleeInput.scss';
+</style>

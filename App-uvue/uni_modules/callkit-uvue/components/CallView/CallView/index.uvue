@@ -1,0 +1,177 @@
+<template>
+  <view class="tuicallkit-call-view">
+    <IncomingCallView v-if="showIncoming" @pip="minimizeIncomingToFloatWindow" />
+    <ActiveCallView
+      v-if="showBars"
+      :connected="hasConnected"
+      :initial-immersive="floatImmersive"
+      @pip="minimizeToFloatWindow"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { CALL_AUTO_MINIMIZE_EVENT, useCallLauncher } from '../../CallLauncher.uts'
+import { CallParticipantStatus, type StartFloatWindowOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { FloatWindowCodeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/call/enumValues'
+import { t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useCallKitConfig } from '../../CallKitConfig'
+import { showToast } from '../../Common/CallToast/useCallToast'
+import { downloadAvatar } from '../../../utils/avatarCache'
+import { getCallWaitingAnimation, getNetworkQualityIcons, getVolumeLevelIcons } from '../../../utils/icons'
+import IncomingCallView from './IncomingCallView/index.uvue'
+import ActiveCallView from './ActiveCallView/index.uvue'
+
+const FLOAT_AVATAR_WAIT_MS: number = 500
+
+const callState = useCallState()
+const config = useCallKitConfig()
+const hasConnected = ref<boolean>(false)
+let pipThrottling: boolean = false
+let floatImmersive: boolean = false
+
+const selfID = computed<string>((): string => callState.selfInfo.value?.id ?? '')
+
+const callId = computed<string>((): string => {
+  const call = callState.activeCall.value
+  return call == null ? '' : call!.callId
+})
+
+const isIncomingRinging = computed<boolean>((): boolean => {
+  const self = callState.selfInfo.value
+  const call = callState.activeCall.value
+  const inviterId = call == null ? '' : call!.inviterId
+  return self != null
+    && self!.status == CallParticipantStatus.Waiting
+    && inviterId.length > 0
+    && inviterId != selfID.value
+})
+
+const showIncoming = computed<boolean>((): boolean => isIncomingRinging.value && !hasConnected.value)
+const showBars = computed<boolean>((): boolean => hasConnected.value || !isIncomingRinging.value)
+
+watch(callState.selfInfo, (): void => {
+  const self = callState.selfInfo.value
+  if (self != null && self!.status == CallParticipantStatus.Accept && !hasConnected.value) {
+    hasConnected.value = true
+  }
+}, { immediate: true })
+
+watch(callId, (id: string, prev: string): void => {
+  if (prev != null && prev.length > 0 && id.length == 0) {
+    hasConnected.value = false
+    floatImmersive = false
+  }
+}, { immediate: true })
+
+function buildAvatars(): Promise<UTSJSONObject> {
+  return new Promise<UTSJSONObject>((resolve) => {
+    const map: UTSJSONObject = {} as UTSJSONObject
+    const list = callState.allParticipants.value
+    let pending: number = 0
+    let resolved: number = 0
+    let settled: boolean = false
+    const finish = (): void => {
+      if (settled) return
+      settled = true
+      console.log('[CallFloat] buildAvatars finish pending=' + pending.toString() + ' resolved=' + resolved.toString())
+      resolve(map)
+    }
+    setTimeout((): void => {
+      finish()
+    }, FLOAT_AVATAR_WAIT_MS)
+    for (let i = 0; i < list.length; i++) {
+      const participant = list[i]
+      if (participant.id.length == 0 || participant.avatarURL.length == 0) continue
+      pending++
+      downloadAvatar(participant.avatarURL).then((local: string): void => {
+        if (local.length > 0) {
+          map[participant.id] = local
+          resolved++
+        }
+        pending--
+        if (pending == 0) finish()
+      })
+    }
+    if (pending == 0) finish()
+  })
+}
+
+function floatWindowFailureText(code: number): string {
+  if (code == FloatWindowCodeValue.DISABLED) return t('call.floatWindowDisabled')
+  if (code == FloatWindowCodeValue.UNSUPPORTED) return t('call.floatWindowUnsupported')
+  return t('call.floatWindowFailed')
+}
+
+function minimizeToFloatWindow(immersive: boolean): void {
+  const state = 'enable=' + (config.enableFloatWindow.value ? '1' : '0')
+    + ' throttling=' + (pipThrottling ? '1' : '0')
+    + ' callIdLength=' + callId.value.length.toString()
+  console.log('[CallFloat] CallView.minimizeToFloatWindow ' + state)
+  if (!config.enableFloatWindow.value || pipThrottling || callId.value.length == 0) return
+  floatImmersive = immersive
+  pipThrottling = true
+  setTimeout((): void => {
+    pipThrottling = false
+  }, 500)
+  console.log('[CallFloat] CallView.buildAvatars start')
+  buildAvatars().then((avatars: UTSJSONObject): void => {
+    if (callId.value.length == 0) {
+      console.log('[CallFloat] CallView.buildAvatars done but call ended')
+      return
+    }
+    const options = {
+      avatars,
+      waitingAnimation: getCallWaitingAnimation(),
+      waitingText: t('call.floatWaiting'),
+      volumeLevelIcons: getVolumeLevelIcons(),
+      networkQualityIcons: getNetworkQualityIcons(),
+    } as StartFloatWindowOptions
+    const startFloat = (): void => {
+      if (callId.value.length == 0) {
+        console.log('[CallFloat] CallView.startFloatWindow skipped, call ended')
+        return
+      }
+      console.log('[CallFloat] CallView.startFloatWindow invoke')
+      callState.startFloatWindow(options, (code: number, message: string): void => {
+        console.log('[CallFloat] CallView.startFloatWindow callback code=' + code.toString() + ' message=' + message)
+        if (code != FloatWindowCodeValue.SUCCESS) {
+          console.warn('[CallView] startFloatWindow failed: ' + code.toString() + ' ' + message)
+          useCallLauncher().markFloatWindowRestorePending()
+          showToast(floatWindowFailureText(code))
+          return
+        }
+        const launcher = useCallLauncher()
+        launcher.handOverCameraPreview()
+        launcher.restartPictureInPicture()
+        console.log('[CallFloat] CallView.floatWindow ready')
+      })
+    }
+    console.log('[CallFloat] CallView.leaveCallPageForFloatWindow')
+    useCallLauncher().leaveCallPageForFloatWindow(startFloat)
+  })
+}
+
+function minimizeIncomingToFloatWindow(): void {
+  minimizeToFloatWindow(false)
+}
+
+function handleAutoMinimize(): void {
+  console.log('[CallFloat] CallView.autoMinimize')
+  minimizeToFloatWindow(false)
+}
+
+onMounted((): void => {
+  uni.$on(CALL_AUTO_MINIMIZE_EVENT, handleAutoMinimize)
+})
+
+onUnmounted((): void => {
+  uni.$off(CALL_AUTO_MINIMIZE_EVENT, handleAutoMinimize)
+})
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

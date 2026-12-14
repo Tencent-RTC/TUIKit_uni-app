@@ -1,0 +1,104 @@
+<template>
+  <view class="room-mic-level" :style="'width: ' + width.toString() + 'px; height: ' + height.toString() + 'px;'">
+    <view v-if="isFillVisible" class="room-mic-level__cavity" :style="cavityStyle">
+      <view class="room-mic-level__fill" :style="fillStyle"></view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch, onUnmounted } from 'vue'
+import {
+  MAX_VOLUME,
+  ANIM_DURATION,
+  ANIM_FRAME_INTERVAL_MS,
+  CAVITY_X,
+  CAVITY_Y,
+  CAVITY_WIDTH,
+  CAVITY_HEIGHT,
+} from '@/uni_modules/roomkit-uvue/constants/device'
+
+const props = withDefaults(
+  defineProps<{
+    volume?: number
+    width: number
+    height: number
+  }>(),
+  {
+    volume: 0,
+  }
+)
+
+const currentVolume = ref<number>(0)
+
+let hasReceivedFirstVolume = false
+let animationTimer: number | null = null
+
+const isFillVisible = computed<boolean>(
+  (): boolean => props.width > 0 && props.height > 0 && currentVolume.value > 0
+)
+
+const cavityStyle = computed<string>((): string => {
+  const width = props.width * CAVITY_WIDTH
+  const height = props.height * CAVITY_HEIGHT
+  return `left: ${props.width * CAVITY_X}px; top: ${props.height * CAVITY_Y}px; width: ${width}px; height: ${height}px; border-radius: ${width / 2}px;`
+})
+
+const fillStyle = computed<string>((): string => {
+  const width = props.width * CAVITY_WIDTH
+  const fillHeight = (props.height * CAVITY_HEIGHT * Math.min(currentVolume.value, MAX_VOLUME)) / MAX_VOLUME
+  return `width: ${width}px; height: ${fillHeight}px;`
+})
+
+function stopAnimator(): void {
+  const timer = animationTimer
+  if (timer == null) return
+  clearInterval(timer)
+  animationTimer = null
+}
+
+watch(
+  (): number => props.volume,
+  (value: number) => {
+    const clamped = Math.min(Math.max(value, 0), MAX_VOLUME)
+    if (clamped == currentVolume.value && hasReceivedFirstVolume) return
+    const from = currentVolume.value
+    const shouldAnimate = hasReceivedFirstVolume && props.height > 0
+    currentVolume.value = clamped
+    hasReceivedFirstVolume = true
+    stopAnimator()
+    if (shouldAnimate && from != clamped) {
+      const startedAtMs = Date.now()
+      currentVolume.value = from
+      animationTimer = setInterval((): void => {
+        const fraction = Math.min((Date.now() - startedAtMs) / ANIM_DURATION, 1)
+        currentVolume.value = Math.round(from + (clamped - from) * fraction)
+        if (fraction >= 1) stopAnimator()
+      }, ANIM_FRAME_INTERVAL_MS)
+    }
+  },
+  { immediate: true }
+)
+
+onUnmounted(() => {
+  stopAnimator()
+})
+</script>
+
+<style>
+.room-mic-level {
+  position: relative;
+}
+
+.room-mic-level__cavity {
+  position: absolute;
+  overflow: hidden;
+}
+
+.room-mic-level__fill {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  background-color: #34C759;
+}
+</style>

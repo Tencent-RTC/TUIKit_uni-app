@@ -1,0 +1,379 @@
+<template>
+  <RoomPopup :visible="visible" contentHeight="AUTO" @dismiss="handleDismiss">
+    <view class="base-time-picker__header">
+      <view class="base-time-picker__button" @tap="handleCancelTap">
+        <image class="base-time-picker__icon" src="/uni_modules/roomkit-uvue/static/room_collapse.png" mode="aspectFit" />
+      </view>
+      <text class="base-time-picker__title">{{ t('timePicker.title', null) }}</text>
+      <view class="base-time-picker__button" @tap="handleConfirmTap">
+        <image class="base-time-picker__icon" src="/uni_modules/roomkit-uvue/static/room_schedule_selected.png" mode="aspectFit" />
+      </view>
+    </view>
+
+    <view class="base-time-picker__area">
+      <view class="base-time-picker__highlight"></view>
+      <scroll-view
+        v-for="(wheel, col) in wheels"
+        :key="wheel.key"
+        class="base-time-picker__wheel"
+        :scroll-y="true"
+        :scroll-into-view="wheel.scrollId"
+        :show-scrollbar="false"
+        @scroll="handleWheelScroll(col, $event as UniScrollEvent)"
+      >
+        <view
+          v-for="(label, idx) in wheel.labels"
+          :key="idx"
+          :id="buildCellId(col, idx)"
+          class="base-time-picker__cell"
+        >
+          <text
+            :class="[wheel.size == 'sm' ? 'base-time-picker__text--sm' : 'base-time-picker__text--md', getToneClass(wheel, idx)]"
+          >{{ label }}</text>
+          <text
+            v-if="wheel.unit.length > 0"
+            class="base-time-picker__text--md base-time-picker__unit"
+            :class="getToneClass(wheel, idx)"
+          >{{ wheel.unit }}</text>
+        </view>
+      </scroll-view>
+    </view>
+
+    <view class="base-time-picker__safe"></view>
+  </RoomPopup>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { watch, ref, nextTick, onUnmounted } from 'vue'
+import RoomPopup from '@/uni_modules/roomkit-uvue/components/base/Popup/index.uvue'
+import type { DismissReason } from '@/uni_modules/roomkit-uvue/constants/base'
+import type { Timer } from '@/uni_modules/roomkit-uvue/types/base'
+import { zhCN, en } from '@/pages/room/locales/index'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { CELL_HEIGHT_RPX, CENTER_OFFSET, SAFE_ROUNDS, LOCK_MS, RESET_DELAY_MS, DAY_MS, DATE_RANGE_DAYS, HOUR_ROUNDS, HOUR_MID_ROUND, MINUTE_ROUNDS, MINUTE_MID_ROUND, MINUTE_STEP, HOUR_LABEL_LIST, MINUTE_LABEL_LIST } from '@/pages/room/constants/preRoom'
+
+
+type Wheel = {
+  key: string
+  labels: string[]
+  size: 'sm' | 'md'
+  unit: string
+  loopLength: number
+  loopRounds: number
+  loopMidRound: number
+  activeIdx: number
+  scrollId: string
+}
+
+const props = withDefaults(
+  defineProps<{
+    visible?: boolean
+    timestamp?: number
+  }>(),
+  {
+    visible: false,
+    timestamp: 0,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'cancel'): void
+  (e: 'confirm', timestamp: number): void
+}>()
+
+// uvue 的 script setup 内无法声明模块级计数器，用时间戳 + 随机数保证同页多实例 id 唯一
+const idPrefix: string = 'time-wheel-' + Date.now().toString() + '-' + Math.floor(Math.random() * 1000000).toString()
+const cellHeightPx: number = rpxToPx(CELL_HEIGHT_RPX)
+let todayStartMs: number = 0
+
+const wheels = ref<Wheel[]>([] as Wheel[])
+let lockedList: boolean[] = []
+let resetTimerList: Timer[] = []
+let pickedList: number[] = []
+
+const buildCellId = (col: number, idx: number): string => {
+  return idPrefix + '-' + col.toString() + '-' + idx.toString()
+}
+
+function createWheel(
+  key: string,
+  items: string[],
+  initialIndex: number,
+  size: 'sm' | 'md',
+  unit: string,
+  loopRounds: number,
+  loopMidRound: number
+): Wheel {
+  const loopLength: number = loopRounds > 0 ? items.length : 0
+  const labels: string[] = loopLength > 0 ? [] : ['', '']
+  if (loopLength > 0) {
+    for (let round = 0; round < loopRounds; round++) {
+      items.forEach((item: string) => {
+        labels.push(item)
+      })
+    }
+  } else {
+    items.forEach((item: string) => {
+      labels.push(item)
+    })
+  }
+  const activeIdx: number = loopLength > 0 ? loopMidRound * loopLength + initialIndex : initialIndex + CENTER_OFFSET
+  const wheel: Wheel = {
+    key: key,
+    labels: labels,
+    size: size,
+    unit: unit,
+    loopLength: loopLength,
+    loopRounds: loopRounds,
+    loopMidRound: loopMidRound,
+    activeIdx: activeIdx,
+    scrollId: '',
+  }
+  return wheel
+}
+
+function getBaseValue(wheel: Wheel, idx: number): number {
+  if (wheel.loopLength > 0) return idx % wheel.loopLength
+  return Math.max(0, idx - CENTER_OFFSET)
+}
+
+function clearResetTimer(col: number): void {
+  if (col >= resetTimerList.length) return
+  const timer: Timer = resetTimerList[col]
+  if (timer == null) return
+  clearTimeout(timer!)
+  resetTimerList[col] = null
+}
+
+function clearAllResetTimers(): void {
+  for (let col = 0; col < resetTimerList.length; col++) {
+    clearResetTimer(col)
+  }
+}
+
+function scrollToActive(col: number): void {
+  const wheel = wheels.value[col]
+  lockedList[col] = true
+  const targetIdx = Math.max(0, wheel.activeIdx - CENTER_OFFSET)
+  wheel.scrollId = ''
+  nextTick(() => {
+    wheel.scrollId = buildCellId(col, targetIdx)
+    setTimeout(() => {
+      lockedList[col] = false
+    }, LOCK_MS)
+  })
+}
+
+function scheduleLoopReset(col: number): void {
+  clearResetTimer(col)
+  resetTimerList[col] = setTimeout(() => {
+    const wheel = wheels.value[col]
+    const round = Math.floor(wheel.activeIdx / wheel.loopLength)
+    if (round >= SAFE_ROUNDS && round < wheel.loopRounds - SAFE_ROUNDS) return
+    wheel.activeIdx = wheel.loopMidRound * wheel.loopLength + getBaseValue(wheel, wheel.activeIdx)
+    scrollToActive(col)
+  }, RESET_DELAY_MS)
+}
+
+const handleWheelScroll = (col: number, event: UniScrollEvent): void => {
+  if (lockedList[col]) return
+  const wheel = wheels.value[col]
+  const top = event.detail.scrollTop
+  const idx = Math.round(top / cellHeightPx) + CENTER_OFFSET
+  wheel.activeIdx = Math.max(0, Math.min(wheel.labels.length - 1, idx))
+  pickedList[col] = getBaseValue(wheel, wheel.activeIdx)
+  if (wheel.loopLength > 0) scheduleLoopReset(col)
+}
+
+const getToneClass = (wheel: Wheel, idx: number): string => {
+  const distance = Math.abs(idx - wheel.activeIdx)
+  if (distance == 0) return 'base-time-picker__text--active'
+  if (distance == 1) return 'base-time-picker__text--near'
+  return 'base-time-picker__text--far'
+}
+
+function applyWheels(nextWheels: Wheel[], nextPicked: number[]): void {
+  clearAllResetTimers()
+  const nextLockedList: boolean[] = []
+  const nextTimerList: Timer[] = []
+  for (let col = 0; col < nextWheels.length; col++) {
+    nextLockedList.push(false)
+    nextTimerList.push(null)
+  }
+  lockedList = nextLockedList
+  resetTimerList = nextTimerList
+  wheels.value = nextWheels
+  pickedList = nextPicked
+  for (let col = 0; col < nextWheels.length; col++) {
+    scrollToActive(col)
+  }
+}
+
+function padTwo(value: number): string {
+  return value < 10 ? `0${value}` : `${value}`
+}
+
+// uvue 的 Date.setHours 只接收小时，故用年月日构造函数取当天零点
+function getDayStartMs(source: Date): number {
+  return new Date(source.getFullYear(), source.getMonth(), source.getDate()).getTime()
+}
+
+function buildDayLabelList(baseMs: number): string[] {
+  const labelList: string[] = []
+  for (let i = 0; i < DATE_RANGE_DAYS; i++) {
+    const day = new Date(baseMs + i * DAY_MS)
+    const dateText = t('timePicker.dateFormat', { month: padTwo(day.getMonth() + 1), day: padTwo(day.getDate()) })
+    if (i == 0) labelList.push(`${t('timePicker.today', null)} ${dateText}`)
+    else if (i == 1) labelList.push(`${t('timePicker.tomorrow', null)} ${dateText}`)
+    else {
+      const weekdayText = t('timePicker.weekday' + day.getDay().toString(), null)
+      labelList.push(`${dateText} ${weekdayText}`)
+    }
+  }
+  return labelList
+}
+
+function resetPicked(): void {
+  const baseMs = getDayStartMs(new Date())
+  const target = new Date(props.timestamp > 0 ? props.timestamp : Date.now())
+  const rawDay = Math.round((getDayStartMs(target) - baseMs) / DAY_MS)
+  const minuteCount = MINUTE_LABEL_LIST.length
+  const rawMinuteIdx = Math.round(target.getMinutes() / MINUTE_STEP)
+
+  const initialDay = Math.max(0, Math.min(DATE_RANGE_DAYS - 1, rawDay))
+  const initialHour = target.getHours()
+  const initialMinuteIdx = Math.min(rawMinuteIdx, minuteCount - 1)
+
+  todayStartMs = baseMs
+  applyWheels(
+    [
+      createWheel('day', buildDayLabelList(baseMs), initialDay, 'sm', '', 0, 0),
+      createWheel('hour', HOUR_LABEL_LIST, initialHour, 'md', '', HOUR_ROUNDS, HOUR_MID_ROUND),
+      createWheel('minute', MINUTE_LABEL_LIST, initialMinuteIdx, 'md', '', MINUTE_ROUNDS, MINUTE_MID_ROUND),
+    ],
+    [initialDay, initialHour, initialMinuteIdx]
+  )
+}
+
+resetPicked()
+
+watch(
+  (): boolean => props.visible,
+  (isVisible: boolean) => {
+    if (isVisible) resetPicked()
+  }
+)
+
+onUnmounted(() => {
+  clearAllResetTimers()
+})
+
+function handleDismiss(_reason: DismissReason): void {
+  emit('cancel')
+}
+
+function handleCancelTap(): void {
+  emit('cancel')
+}
+
+function handleConfirmTap(): void {
+  const picked = new Date(todayStartMs + pickedList[0] * DAY_MS)
+  picked.setHours(pickedList[1])
+  picked.setMinutes(pickedList[2] * MINUTE_STEP)
+  picked.setSeconds(0)
+  picked.setMilliseconds(0)
+  emit('confirm', picked.getTime())
+}
+</script>
+
+<style>
+.base-time-picker__header {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  height: 96rpx;
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+}
+
+.base-time-picker__button {
+  width: 88rpx;
+  height: 88rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.base-time-picker__icon {
+  width: 48rpx;
+  height: 48rpx;
+}
+
+.base-time-picker__title {
+  font-size: 36rpx;
+  font-weight: 500;
+  color: #4B5468;
+}
+
+.base-time-picker__area {
+  flex-direction: row;
+  height: 440rpx;
+  background-color: #FFFFFF;
+  position: relative;
+}
+
+.base-time-picker__highlight {
+  position: absolute;
+  top: 176rpx;
+  left: 0;
+  right: 0;
+  height: 88rpx;
+  border-top-width: 1rpx;
+  border-bottom-width: 1rpx;
+  border-top-style: solid;
+  border-bottom-style: solid;
+  border-top-color: #E5E7EB;
+  border-bottom-color: #E5E7EB;
+}
+
+.base-time-picker__safe {
+  height: 40rpx;
+}
+
+.base-time-picker__wheel {
+  flex: 1;
+}
+
+.base-time-picker__cell {
+  height: 88rpx;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.base-time-picker__text--sm {
+  font-size: 30rpx;
+}
+
+.base-time-picker__text--md {
+  font-size: 34rpx;
+}
+
+.base-time-picker__unit {
+  margin-left: 4rpx;
+}
+
+.base-time-picker__text--active {
+  color: #22262E;
+  font-weight: 500;
+}
+
+.base-time-picker__text--near {
+  color: #6B7385;
+}
+
+.base-time-picker__text--far {
+  color: #C2C7D0;
+}
+</style>

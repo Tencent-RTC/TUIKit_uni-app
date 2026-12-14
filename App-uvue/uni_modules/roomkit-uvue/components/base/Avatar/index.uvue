@@ -1,0 +1,131 @@
+<template>
+  <view class="room-avatar" :style="boxStyle">
+    <view v-if="!hasImage" class="room-avatar__initial" :style="boxStyle">
+      <text class="room-avatar__text" :style="textStyle">{{ initialText }}</text>
+    </view>
+    <image
+      v-if="hasImage"
+      class="room-avatar__image"
+      :style="boxStyle"
+      :src="imageUrl"
+      mode="aspectFill"
+      @error="handleImageError"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, nextTick } from 'vue'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import {
+  AVATAR_DEFAULT_SIZE_RPX,
+  AVATAR_FONT_RATIO,
+  AVATAR_MIN_FONT_SIZE_RPX,
+  CJK_UNIFIED_FIRST_CODE,
+  CJK_UNIFIED_LAST_CODE,
+} from '@/uni_modules/roomkit-uvue/constants/base'
+
+type AvatarUnit = 'rpx' | 'px'
+
+const props = withDefaults(
+  defineProps<{
+    text?: string
+    url?: string
+    size?: number
+    unit?: AvatarUnit
+  }>(),
+  {
+    text: '',
+    url: '',
+    size: -1,
+    unit: 'rpx',
+  }
+)
+
+const HIGH_SURROGATE_FIRST_CODE = 0xd800
+const HIGH_SURROGATE_LAST_CODE = 0xdbff
+const SURROGATE_PAIR_LENGTH = 2
+const STYLE_PRECISION = 100
+
+const isLoadFailed = ref<boolean>(false)
+const isMountReady = ref<boolean>(false)
+
+const imageUrl = computed<string>((): string => isMountReady.value ? props.url : '')
+
+onMounted(() => {
+  nextTick(() => {
+    isMountReady.value = true
+  })
+})
+
+const hasImage = computed<boolean>((): boolean => props.url.length > 0 && !isLoadFailed.value)
+
+const sizePx = computed<number>((): number => {
+  if (props.size < 0) return rpxToPx(AVATAR_DEFAULT_SIZE_RPX)
+  return props.unit == 'px' ? props.size : rpxToPx(props.size)
+})
+
+function toPxString(pxValue: number): string {
+  const rounded = Math.round(pxValue * STYLE_PRECISION) / STYLE_PRECISION
+  return rounded.toString() + 'px'
+}
+
+function handleImageError(): void {
+  if (imageUrl.value.length == 0) return
+  isLoadFailed.value = true
+}
+
+const boxStyle = computed<string>((): string => {
+  const sidePx = sizePx.value
+  return 'width: ' + toPxString(sidePx) + ';'
+    + ' height: ' + toPxString(sidePx) + ';'
+    + ' border-radius: ' + toPxString(sidePx / 2) + ';'
+})
+
+const textStyle = computed<string>((): string => {
+  const fontSizePx = Math.max(sizePx.value * AVATAR_FONT_RATIO, rpxToPx(AVATAR_MIN_FONT_SIZE_RPX))
+  return 'font-size: ' + toPxString(fontSizePx) + ';'
+})
+
+const initialText = computed<string>((): string => {
+  const source = props.text.trim()
+  if (source.length == 0) return ''
+  const firstCode = source.charCodeAt(0) ?? 0
+  const isHighSurrogate = firstCode >= HIGH_SURROGATE_FIRST_CODE && firstCode <= HIGH_SURROGATE_LAST_CODE
+  let first = source.substring(0, 1)
+  if (isHighSurrogate && source.length > SURROGATE_PAIR_LENGTH - 1) {
+    first = source.substring(0, SURROGATE_PAIR_LENGTH)
+  }
+  const code = first.charCodeAt(0) ?? 0
+  if (code >= CJK_UNIFIED_FIRST_CODE && code <= CJK_UNIFIED_LAST_CODE) return first
+  return first.toUpperCase()
+})
+
+watch((): string => props.url, () => {
+  isLoadFailed.value = false
+})
+</script>
+
+<style>
+.room-avatar {
+  position: relative;
+}
+
+.room-avatar__initial {
+  background-color: #0071E3;
+  justify-content: center;
+  align-items: center;
+}
+
+.room-avatar__text {
+  font-weight: bold;
+  text-align: center;
+  color: #FFFFFF;
+}
+
+.room-avatar__image {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+</style>

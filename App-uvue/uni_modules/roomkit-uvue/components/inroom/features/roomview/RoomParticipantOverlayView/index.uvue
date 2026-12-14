@@ -1,0 +1,311 @@
+<template>
+  <view class="overlay" :style="overlayStyle">
+    <view v-if="isFlipButtonVisible" class="flip-camera" @click="handleFlipCameraClick">
+      <RoomIcon class="flip-camera__icon" src="/uni_modules/roomkit-uvue/static/room_view_flip_camera.png" />
+    </view>
+
+    <view v-if="isAvatarVisible" class="tile-avatar" :style="avatarStyle">
+      <RoomAvatar :url="avatarUrl" :text="displayName" :size="AVATAR_SIZE_PX" unit="px" />
+    </view>
+
+    <view v-if="isScreenShareStream" class="share-who" :style="footerStyle">
+      <RoomIcon class="share-who__icon" src="/uni_modules/roomkit-uvue/static/room_view_screen_share.png" />
+      <text class="share-who__text">{{ sharingLabel }}</text>
+    </view>
+
+    <view v-else class="tile-footer" :style="footerStyle">
+      <view class="tile-footer__microphone">
+        <RoomIcon class="tile-footer__microphone-icon" :src="microphoneIcon" />
+        <RoomMicLevelView
+          v-if="isMicrophoneOn"
+          class="tile-footer__mic-level"
+          :volume="volume"
+          :width="MIC_LEVEL_SIZE_PX"
+          :height="MIC_LEVEL_SIZE_PX"
+        />
+      </view>
+      <RoomIcon v-if="isRoleBadgeVisible" class="tile-footer__role-badge" :src="roleBadgeIcon" />
+      <text class="tile-footer__name" :style="nameStyle">{{ displayName }}</text>
+      <view v-if="isSelfBadgeVisible" class="tile-footer__local-badge">
+        <text class="tile-footer__local-badge-text">{{ t('roomView.me', null) }}</text>
+      </view>
+    </view>
+
+    <view v-if="isSpeakingBorderVisible" class="speaking-border"></view>
+
+    <view v-if="isNetMarkVisible" class="net-mark">
+      <view
+        v-for="(netBarStyle, index) in NET_BAR_STYLES"
+        :key="index"
+        class="net-mark__bar"
+        :style="netBarStyle"
+      ></view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { computed } from 'vue'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { SwitchCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { RoomParticipant, ParticipantRoleValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { DeviceStatusValue, NetworkQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import RoomAvatar from '@/uni_modules/roomkit-uvue/components/base/Avatar/index.uvue'
+import { getParticipantDisplayName } from '@/uni_modules/roomkit-uvue/utils/displayName'
+import RoomMicLevelView from '@/uni_modules/roomkit-uvue/components/inroom/features/device/micbutton/RoomMicLevelView/index.uvue'
+import {
+  MIC_ON_ICON,
+  MIC_OFF_ICON,
+  ROLE_OWNER_ICON,
+  ROLE_ADMIN_ICON,
+  NET_BAR_HEIGHTS_RPX,
+  NET_BAR_WIDTH_RPX,
+  NET_BAR_GAP_RPX,
+  NET_BAR_CORNER_RADIUS_RPX,
+  NET_BAR_DIM_ALPHA,
+  LOCAL_BADGE_WIDTH_RPX,
+  VideoStreamType,
+} from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+
+const props = withDefaults(
+  defineProps<{
+    participant: RoomParticipant
+    streamType?: number
+    isLocal?: boolean
+    volume?: number
+    hasVideoStream?: boolean
+    networkQuality?: number
+    width?: number
+    height?: number
+  }>(),
+  {
+    streamType: VideoStreamType.CAMERA,
+    isLocal: false,
+    volume: 0,
+    hasVideoStream: false,
+    networkQuality: NetworkQualityValue.Unknown,
+    width: 0,
+    height: 0,
+  }
+)
+
+const { switchCamera, isFrontCamera } = useDeviceState()
+
+const AVATAR_SIZE_PX = rpxToPx(112)
+const MIC_LEVEL_SIZE_PX = rpxToPx(28)
+const NET_BAR_STYLES: string[] = NET_BAR_HEIGHTS_RPX.map((height: number, index: number): string => {
+  const marginLeftPx = index > 0 ? rpxToPx(NET_BAR_GAP_RPX) : 0
+  const alpha = index == 0 ? 1 : NET_BAR_DIM_ALPHA
+  return `width: ${rpxToPx(NET_BAR_WIDTH_RPX)}px; height: ${rpxToPx(height)}px; margin-left: ${marginLeftPx}px; border-radius: ${rpxToPx(NET_BAR_CORNER_RADIUS_RPX)}px; opacity: ${alpha};`
+})
+
+const currentParticipant = computed<RoomParticipant>((): RoomParticipant => props.participant as RoomParticipant)
+const displayName = computed<string>((): string => getParticipantDisplayName(currentParticipant.value))
+const avatarUrl = computed<string>((): string => currentParticipant.value.avatarURL)
+const isScreenShareStream = computed<boolean>((): boolean => props.streamType == VideoStreamType.SCREEN)
+const isMicrophoneOn = computed<boolean>((): boolean => currentParticipant.value.microphoneStatus == DeviceStatusValue.ON)
+
+const isAvatarVisible = computed<boolean>((): boolean => !isScreenShareStream.value && !props.hasVideoStream)
+// 共享屏幕格子不放翻转按钮：overlay 要整体让开触摸给原生缩放
+const isFlipButtonVisible = computed<boolean>((): boolean => props.isLocal && !isScreenShareStream.value && currentParticipant.value.cameraStatus == DeviceStatusValue.ON)
+
+const overlayStyle = computed<string>((): string => (isScreenShareStream.value ? 'pointer-events: none;' : ''))
+const isSpeakingBorderVisible = computed<boolean>((): boolean => isMicrophoneOn.value && props.volume > 0)
+const isNetMarkVisible = computed<boolean>((): boolean => {
+  const quality = props.networkQuality
+  return quality == NetworkQualityValue.Bad || quality == NetworkQualityValue.VeryBad || quality == NetworkQualityValue.Down
+})
+const isRoleBadgeVisible = computed<boolean>((): boolean => currentParticipant.value.role != ParticipantRoleValue.GeneralUser)
+const isSelfBadgeVisible = computed<boolean>((): boolean => props.isLocal && props.width >= rpxToPx(192))
+
+const microphoneIcon = computed<string>((): string => (isMicrophoneOn.value ? MIC_ON_ICON : MIC_OFF_ICON))
+const roleBadgeIcon = computed<string>((): string => {
+  return currentParticipant.value.role == ParticipantRoleValue.Owner ? ROLE_OWNER_ICON : ROLE_ADMIN_ICON
+})
+const sharingLabel = computed<string>((): string => {
+  if (displayName.value.length == 0) return t('roomView.sharingScreen', null)
+  return t('roomView.sharingBy', { name: displayName.value } as UTSJSONObject)
+})
+
+const avatarStyle = computed<string>((): string => {
+  const left = Math.max((props.width - AVATAR_SIZE_PX) / 2, 0)
+  const top = Math.max((props.height - AVATAR_SIZE_PX) / 2, 0)
+  return `left: ${left}px; top: ${top}px; width: ${AVATAR_SIZE_PX}px; height: ${AVATAR_SIZE_PX}px;`
+})
+
+const footerStyle = computed<string>((): string => {
+  if (props.width <= 0) return ''
+  return `max-width: ${Math.max(props.width - rpxToPx(24), 0)}px;`
+})
+
+const nameStyle = computed<string>((): string => {
+  if (props.width <= 0) return ''
+  let used = rpxToPx(44) + rpxToPx(28)
+  let visibleCount = 2
+  if (isRoleBadgeVisible.value) {
+    used += rpxToPx(32)
+    visibleCount++
+  }
+  if (isSelfBadgeVisible.value) {
+    used += rpxToPx(LOCAL_BADGE_WIDTH_RPX)
+    visibleCount++
+  }
+  used += rpxToPx(8) * (visibleCount - 1)
+  return `max-width: ${Math.max(props.width - used, 0)}px;`
+})
+
+function handleFlipCameraClick(): void {
+  switchCamera({ isFront: !isFrontCamera.value } as SwitchCameraOptions)
+}
+</script>
+
+<style>
+.overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+}
+
+.flip-camera {
+  position: absolute;
+  left: 16rpx;
+  top: 16rpx;
+  width: 56rpx;
+  height: 56rpx;
+}
+
+.flip-camera__icon {
+  width: 56rpx;
+  height: 56rpx;
+}
+
+.tile-avatar {
+  position: absolute;
+}
+
+.share-who {
+  position: absolute;
+  left: 12rpx;
+  bottom: 12rpx;
+  padding-top: 4rpx;
+  padding-bottom: 4rpx;
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+  border-radius: 998rpx;
+  flex-direction: row;
+  align-items: center;
+  background-color: rgba(0, 0, 0, 0.45);
+}
+
+.share-who__icon {
+  width: 24rpx;
+  height: 24rpx;
+  opacity: 0.78;
+}
+
+.share-who__text {
+  margin-left: 12rpx;
+  font-size: 22rpx;
+  line-height: 24rpx;
+  font-weight: bold;
+  color: rgba(255, 255, 255, 0.78);
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.tile-footer {
+  position: absolute;
+  left: 12rpx;
+  bottom: 12rpx;
+  padding-left: 8rpx;
+  padding-right: 12rpx;
+  padding-top: 4rpx;
+  padding-bottom: 4rpx;
+  border-radius: 998rpx;
+  flex-direction: row;
+  align-items: center;
+  background-color: rgba(0, 0, 0, 0.45);
+}
+
+.tile-footer__microphone {
+  width: 28rpx;
+  height: 28rpx;
+}
+
+.tile-footer__microphone-icon {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 28rpx;
+  height: 28rpx;
+}
+
+.tile-footer__mic-level {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.tile-footer__role-badge {
+  width: 28rpx;
+  height: 28rpx;
+  margin-left: 8rpx;
+}
+
+.tile-footer__name {
+  margin-left: 8rpx;
+  font-size: 24rpx;
+  color: #FFFFFF;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.tile-footer__local-badge {
+  height: 28rpx;
+  min-width: 28rpx;
+  margin-left: 8rpx;
+  padding-left: 6rpx;
+  padding-right: 6rpx;
+  border-radius: 16rpx;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(255, 255, 255, 0.24);
+}
+
+.tile-footer__local-badge-text {
+  font-size: 22rpx;
+  font-weight: 500;
+  color: #FFFFFF;
+}
+
+.speaking-border {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: 24rpx;
+  border-width: 4rpx;
+  border-style: solid;
+  border-color: rgba(52, 199, 89, 0.651);
+}
+
+.net-mark {
+  position: absolute;
+  right: 16rpx;
+  top: 16rpx;
+  height: 24rpx;
+  flex-direction: row;
+  align-items: flex-end;
+}
+
+.net-mark__bar {
+  background-color: #FF453A;
+}
+</style>
