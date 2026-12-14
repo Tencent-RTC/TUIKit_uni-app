@@ -1,0 +1,92 @@
+<template>
+  <view v-if="rendered" class="tuicallkit-bottom-sheet" @click="closeOnMaskTap">
+    <view class="tuicallkit-bottom-sheet-mask" :style="maskStyle"></view>
+    <view class="tuicallkit-bottom-sheet-content" :style="contentStyle" @click.stop="blockTap">
+      <slot></slot>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, watch, computed, nextTick, onUnmounted } from 'vue'
+
+const ANIM_DURATION: number = 300
+const ANIM_TIMING: string = 'cubic-bezier(0.32, 0.72, 0, 1)'
+const OPEN_GUARD_MS: number = 320
+
+const props = withDefaults(defineProps<{
+  visible?: boolean
+  height?: number
+  maskOpacity?: number
+}>(), {
+  visible: false,
+  height: 0,
+  maskOpacity: 0.4
+})
+
+const emit = defineEmits<{
+  (e: 'update:visible', value: boolean): void
+  (e: 'close'): void
+}>()
+
+const rendered = ref<boolean>(false)
+const shown = ref<boolean>(false)
+const isOpen = ref<boolean>(false)
+
+let closeTimer: number = -1
+let openedAt: number = 0
+
+const maskStyle = computed<string>((): string => {
+  const opacity = isOpen.value ? props.maskOpacity : 0
+  return 'background-color: rgba(0, 0, 0, ' + opacity.toString() + ');'
+    + ' transition: background-color ' + ANIM_DURATION.toString() + 'ms ease;'
+})
+
+const contentStyle = computed<string>((): string => {
+  const transform = isOpen.value ? 'translateY(0)' : 'translateY(100%)'
+  let style = 'transform: ' + transform + ';'
+    + ' transition: transform ' + ANIM_DURATION.toString() + 'ms ' + ANIM_TIMING + ';'
+  if (props.height > 0) {
+    style += ' height: ' + props.height.toString() + 'rpx;'
+  }
+  return style
+})
+
+watch((): boolean => {
+  return props.visible
+}, (open: boolean) => {
+  clearTimeout(closeTimer)
+  if (open) {
+    shown.value = true
+    rendered.value = true
+    isOpen.value = false
+    openedAt = Date.now()
+    nextTick(() => {
+      isOpen.value = true
+    })
+  } else if (shown.value) {
+    shown.value = false
+    isOpen.value = false
+    closeTimer = setTimeout(() => {
+      rendered.value = false
+    }, ANIM_DURATION)
+  }
+}, { immediate: true })
+
+onUnmounted(() => {
+  clearTimeout(closeTimer)
+})
+
+function closeOnMaskTap(): void {
+  if (Date.now() - openedAt < OPEN_GUARD_MS) return
+  emit('update:visible', false)
+  emit('close')
+}
+
+function blockTap(): void {
+}
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

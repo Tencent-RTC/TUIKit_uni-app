@@ -1,7 +1,11 @@
 import common from '@ohos.app.ability.common'
+import window from '@ohos.window'
+import display from '@ohos.display'
+import fs from '@ohos.file.fs'
 import abilityAccessCtrl, { Permissions } from '@ohos.abilityAccessCtrl'
 import { BuilderNode } from '@kit.ArkUI'
-import { HybridBridge, EngineBridge, SubscriptionToken, RoomStore } from '@tencentcloud/atomicxcore'
+import { startContinuousTask, stopContinuousTask } from './arkts/common/ContinuousTask.ets'
+import { HybridBridge, EngineBridge, SubscriptionToken, RoomStore, DataReport } from '@tencentcloud/atomicxcore'
 import {
   AtomicLiveView,
   AtomicLiveViewHolder,
@@ -15,6 +19,11 @@ import {
   buildEduParticipant,
 } from './arkts/education/EduParticipantRender.ets'
 import {
+  RoomParticipantRender,
+  RoomParticipantHolder,
+  buildRoomParticipant,
+} from './arkts/room/RoomParticipantRender.ets'
+import {
   CameraTestRender,
   CameraTestHolder,
   buildCameraTest,
@@ -25,6 +34,24 @@ import {
   EduLoadingHolder,
   buildEduLoading,
 } from './arkts/education/EduLoadingRender.ets'
+import {
+  SvgaAnimationRender,
+  SvgaViewParams,
+  buildSvgaAnimation,
+} from './arkts/live/SvgaAnimationRender.ets'
+import {
+  CallRenderImpl,
+  CallRenderHolder,
+  buildCallRender,
+} from './arkts/call/CallRenderView.ets'
+import {
+  CallControlImpl,
+  CallControlHolder,
+  buildCallControl,
+} from './arkts/call/CallControlView.ets'
+import { FloatBannerManager } from './arkts/call/FloatBanner.ets'
+import { CallDeviceFeature } from './arkts/call/CallDeviceFeature.ets'
+import { CallStateStore } from './arkts/call/callview/CallStateStore.ets'
 
 import {
   CallExperimentalAPIOptions,
@@ -45,6 +72,16 @@ const TAG = '[UTS-Harmony-Bridge]'
  * 退出重进正常）。所以在模块加载时就把它建出来，保证 join 之前订阅已经就位。
  */
 const ROOM_STORE_WARMUP = RoomStore.shared()
+
+// framework=11 是 uni-app 家族的框架号（native=1 / uni-app=11 / flutter=7 / RN=22），
+// 与 setUIPlatform 的 52/56 不是同一枚举；component 由业务侧传入。
+const FRAMEWORK_UNI_APP = 11
+const API_CALL_EXPERIMENTAL_API = 'CallModule.callExperimentalAPI'
+const API_LOGIN_SET_FRAMEWORK = 'LoginModule.setFramework'
+
+// 与 Android app-android/index.uts:25 对齐，供 SDK 内部 reportComponent 使用。
+// uniappx 业务侧只在登录时显式 reportUIPlatform(56)，这里不补默认 52。
+DataReport.setFramework(FRAMEWORK_UNI_APP)
 
 function provideContext(): common.Context | undefined {
   try {
@@ -103,20 +140,36 @@ export function switchPlaybackQuality(quality: number, autoSwitch: boolean) {
   console.warn(`${TAG} switchPlaybackQuality not implemented yet, quality=`, quality, 'autoSwitch=', autoSwitch)
 }
 
+// 鸿蒙用长时任务保活，不区分 video/audio service：一次申请同时覆盖采集与播放模式
+function startBackgroundTask(): void {
+  const ctx = provideContext()
+  if (ctx == null) {
+    console.error(`${TAG} startForegroundService: context is null`)
+    return
+  }
+  startContinuousTask(ctx as common.Context)
+}
+
+function stopBackgroundTask(): void {
+  const ctx = provideContext()
+  if (ctx == null) return
+  stopContinuousTask(ctx as common.Context)
+}
+
 export function startForegroundService() {
-  console.warn(`${TAG} startForegroundService not implemented yet`)
+  startBackgroundTask()
 }
 
 export function stopForegroundService() {
-  console.warn(`${TAG} stopForegroundService not implemented yet`)
+  stopBackgroundTask()
 }
 
 export function startAudioForegroundService() {
-  console.warn(`${TAG} startAudioForegroundService not implemented yet`)
+  startBackgroundTask()
 }
 
 export function stopAudioForegroundService() {
-  console.warn(`${TAG} stopAudioForegroundService not implemented yet`)
+  stopBackgroundTask()
 }
 
 type ListenerMap = Map<string, HybridEventListener>
@@ -202,7 +255,8 @@ export function callAPI(options: string, callback: (result: string) => void) {
 }
 
 export function reportUIPlatform(platform: number = 52) {
-  console.warn(`${TAG} reportUIPlatform not implemented yet, platform=`, platform)
+  DataReport.reportUIPlatform(platform)
+  console.log(`${TAG} reportUIPlatform platform=${platform}`)
 }
 
 export function reportScene(scene: string) {
@@ -213,44 +267,217 @@ export function reportMetrics(type: string) {
   console.warn(`${TAG} reportMetrics not implemented yet, type=`, type)
 }
 
-export function setCallFramework(component: number = 17) {
-  console.warn(`${TAG} setCallFramework not implemented yet, component=`, component)
+/**
+ * TRTC 进房时 TRTCAdapterWrapperCPP::ReportFrameworkInfo 只从
+ * ConfigController::GetTUIKitFrameworkInfo() 取 framework；为空则回退上报
+ * framework=1(kNative)、component=kEngineCall(17)、language=0。
+ * LoginModule.setFramework → SetTUIKitFrameworkInfo(kManualConfig) 是唯一的写入口，
+ * 必须在 EnterRoom 之前完成，否则日志里始终是 framework:1。
+ */
+function reportLoginFramework(component: number) {
+  const params = JSON.stringify({ framework: FRAMEWORK_UNI_APP, component: component })
+  invokeAtomicApi(API_LOGIN_SET_FRAMEWORK, params, '',
+    (code: number, message: string, _data: string) => {
+      if (code != 0) {
+        console.error(`${TAG} LoginModule.setFramework failed: code=${code} message=${message}`)
+      }
+    })
 }
 
-export function setFramework(component: number = 21) {
-  console.warn(`${TAG} setFramework not implemented yet, component=`, component)
+/**
+ * Call 模块的 framework 上报：必须走 call 底层的 CallModule.callExperimentalAPI，
+ * 载荷 {"api":"setFramework","params":{"framework":11,"component":...}}，
+ * 对应 call_module.cc:1337-1338 的 setFramework 分支；不能用 LoginModule/RoomStore 的
+ * setFramework 替代，也不能用 ArkTS DataReport.reportComponent（当前是空实现）。
+ * 另外补齐 TUIKitFrameworkInfo，让 TRTC 进房上报也带上 11（通话路径不会走 RoomState.joinRoom）。
+ */
+export function setCallFramework(component: number = 17) {
+  const jsonStr = JSON.stringify({
+    api: 'setFramework',
+    params: { framework: FRAMEWORK_UNI_APP, component: component }
+  })
+  console.log(`${TAG} setCallFramework component=${component}`)
+  invokeAtomicApi(API_CALL_EXPERIMENTAL_API, JSON.stringify({ jsonStr: jsonStr }), '',
+    (code: number, message: string, _data: string) => {
+      if (code != 0) {
+        console.error(`${TAG} setCallFramework failed: code=${code} message=${message}`)
+      }
+    })
+  reportLoginFramework(component)
 }
+
+/** Room 侧的 framework 上报走 LoginModule.setFramework → SetTUIKitFrameworkInfo。 */
+export function setFramework(component: number = 21) {
+  console.log(`${TAG} setFramework component=${component}`)
+  reportLoginFramework(component)
+}
+
+let cachedBottomInset: number = -1
+
+function readBottomInset(callback: (inset: number) => void): void {
+  const ctx = provideContext()
+  if (ctx == null) {
+    callback(0)
+    return
+  }
+  window.getLastWindow(ctx).then((win: window.Window): void => {
+    try {
+      const area = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR)
+      const screen = display.getDefaultDisplaySync()
+      const density = screen.densityPixels
+      const logical = density > 0 ? area.bottomRect.height / density : 0
+      cachedBottomInset = logical > 0 ? logical : 0
+      callback(cachedBottomInset)
+    } catch (e) {
+      console.error(`${TAG} readBottomInset failed:`, e)
+      callback(0)
+    }
+  }).catch((err: object | null): void => {
+    console.error(`${TAG} getLastWindow failed:`, JSON.stringify(err))
+    callback(0)
+  })
+}
+
+export function warmUpCallDevice() {
+  RoomStore.shared()
+  // 与 iOS CallStateStore.ensureStarted() / Android CallDeviceWarmUp.warmUp() 一致：
+  // 在首通 calls() 推送前装好通话与设备状态订阅，否则 native 侧拿不到 selfInfo / cameraStatus。
+  CallStateStore.shared()
+  console.log(`${TAG} warmUpCallDevice store ready`)
+}
+
+export function getNavigationBarInset(): number {
+  return cachedBottomInset
+}
+
+export function showNativeToast(message: string) {
+  uni.showToast({ icon: 'none', title: message })
+}
+
+export function showFloatBanner(options: string) {
+  FloatBannerManager.shared().show(options, provideContext())
+}
+
+export function hideFloatBanner() {
+  FloatBannerManager.shared().hide()
+}
+
+export function addFloatBannerClickListener(click: () => void) {
+  FloatBannerManager.shared().setClickListener(click)
+}
+
+export function addFloatBannerActionListener(action: (action: string) => void) {
+  FloatBannerManager.shared().setActionListener(action)
+}
+
+export function removeFloatBannerListeners() {
+  FloatBannerManager.shared().clearListeners()
+}
+
+let floatViewClickListener: (() => void) | null = null
+let activeCallRender: CallRenderImpl | null = null
 
 export function startFloatView(options: string, listener: (code: number, message: string) => void) {
-  console.warn(`${TAG} startFloatView not implemented yet, options=`, options)
-  listener(-1, 'harmony stub not implemented')
+  console.log(`${TAG} startFloatView unsupported on harmony, optionsLength=`, options.length)
+  listener(-3, 'harmony float window unsupported')
 }
 
-export function stopFloatView() {
-  console.warn(`${TAG} stopFloatView not implemented yet`)
+export function stopFloatView(complete: () => void) {
+  floatViewClickListener = null
+  complete()
+}
+
+export function handOverCameraPreview(): boolean {
+  return false
 }
 
 export function addFloatViewListener(click: () => void) {
-  console.warn(`${TAG} addFloatViewListener not implemented yet`)
+  floatViewClickListener = click
 }
 
 export function removeFloatViewListener() {
-  console.warn(`${TAG} removeFloatViewListener not implemented yet`)
+  floatViewClickListener = null
 }
 
+const APP_RES_SUBDIR: string = '/uni-app-x/apps'
+let cachedAppResRoot: string = ''
+
+/**
+ * uni-app x 把工程 static 与 uni_modules 静态资源打进
+ * `<resourceDir>/uni-app-x/apps/<appid>/www`，与运行时 helper/io.ets 的
+ * getResourceStr 同一规则。appid 不暴露给插件，按 resfile 下唯一的 app 目录取。
+ */
+function readAppResRoot(): string {
+  if (cachedAppResRoot.length > 0) {
+    return cachedAppResRoot
+  }
+  const ctx = provideContext()
+  if (ctx == null) {
+    return ''
+  }
+  const base = ctx.resourceDir
+  if (base == null || base.length == 0) {
+    return ''
+  }
+  try {
+    const dirs = fs.listFileSync(`${base}${APP_RES_SUBDIR}`)
+    if (dirs.length > 0) {
+      cachedAppResRoot = `${base}${APP_RES_SUBDIR}/${dirs[0]}/www`
+    }
+  } catch (e) {
+    console.error(`${TAG} readAppResRoot failed:`, e)
+  }
+  return cachedAppResRoot
+}
+
+/**
+ * 将 uni 静态资源路径（/uni_modules/xxx.png）转换为 ArkUI Image 可加载的
+ * `file://` 绝对路径。调用方拿到的路径已经可用，normalizeImageSource 不再改写。
+ */
 export function getStaticResourcePath(path: string): string {
-  return path
+  if (path.length == 0 || !path.startsWith('/')) {
+    return path
+  }
+  const root = readAppResRoot()
+  if (root.length == 0) {
+    console.error(`${TAG} getStaticResourcePath unresolved:`, path)
+    return path
+  }
+  return `file://${root}${path}`
 }
 
-export function playCallRingtone(path: string, loop: boolean) {}
-export function stopCallRingtone() {}
-export function startVibrating() {}
-export function stopVibrating() {}
+export function playCallRingtone(path: string, loop: boolean, fallbackPath: string = "") {
+  CallDeviceFeature.shared().playRingtone(path, loop)
+}
 
-export function initCallEngine(sdkAppID: number, userID: string, userSig: string) {}
+export function stopCallRingtone() {
+  CallDeviceFeature.shared().stopRingtone()
+}
+
+export function startVibrating() {
+  CallDeviceFeature.shared().startVibrating()
+}
+
+export function stopVibrating() {
+  CallDeviceFeature.shared().stopVibrating()
+}
+
+export function initCallEngine(sdkAppID: number, userID: string, userSig: string) {
+  console.log(`${TAG} initCallEngine delegated sdkAppID=${sdkAppID} userID=${userID} sigReady=${userSig.length > 0}`)
+}
 
 export function setVirtualBackground(enable: boolean) {
-  console.warn(`${TAG} setVirtualBackground not implemented yet, enable=`, enable)
+  const level = enable ? 3 : 0
+  const jsonStr = JSON.stringify({ api: 'setBlurBackground', params: { level: level } })
+  console.log(`${TAG} setVirtualBackground enable=${enable} level=${level}`)
+  invokeAtomicApi('CallModule.callExperimentalAPI', JSON.stringify({ jsonStr: jsonStr }), '',
+    (code: number, message: string, data: string) => {
+      if (code != 0) {
+        console.error(`${TAG} setVirtualBackground failed: code=${code} message=${message}`)
+      } else {
+        console.log(`${TAG} setVirtualBackground done: data=${data}`)
+      }
+    })
 }
 
 export function enableMultiDeviceAbility(enable: boolean) {
@@ -280,10 +507,29 @@ export function shareLog(row: number) {
   console.warn(`${TAG} shareLog not implemented yet, row=`, row)
 }
 
+// ================= KeepScreenOn: acquireKeepScreenOn / releaseKeepScreenOn ====================
+
+/**
+ * Harmony 屏幕常亮由 uni.setKeepScreenOn 稳定生效，与页面栈无关，
+ * 此处仅作跨端契约空实现，避免上层按平台写条件编译。
+ */
+export function acquireKeepScreenOn(_tag: string) {
+}
+
+/**
+ * 与 [acquireKeepScreenOn] 配对；Harmony 由上层 uni.setKeepScreenOn(false) 释放。
+ */
+export function releaseKeepScreenOn(_tag: string) {
+}
+
 const atomicUnsubscribers: Map<string, SubscriptionToken> = new Map<string, SubscriptionToken>()
 let atomicSubscriptionSeq: number = 0
 
 const API_START_CAMERA_TEST = 'DeviceModule.startCameraTest'
+const API_JOIN_ROOM = 'RoomModule.joinRoom'
+const API_CREATE_AND_JOIN_ROOM = 'RoomModule.createAndJoinRoom'
+const API_LEAVE_ROOM = 'RoomModule.leaveRoom'
+const API_END_ROOM = 'RoomModule.endRoom'
 const PARAM_KEY_VIEW = 'view'
 const ERR_CAMERA_TEST_VIEW_NOT_READY = -1
 
@@ -303,6 +549,21 @@ function isCameraTestViewMounted(paramsJson: string): boolean {
   }
 }
 
+// 进房即申请长时任务：后台要继续播放远端声音，与本地采集权限无关；退房时释放。
+// 与 RoomModuleGuard 在 Android 的 invokeAtomicApi 拦截同一组 api。
+function applyContinuousTask(api: string, succeeded: boolean): void {
+  const ctx = provideContext()
+  if (ctx == null) return
+  const isLeaving = api == API_LEAVE_ROOM || api == API_END_ROOM
+  if (isLeaving) {
+    stopContinuousTask(ctx as common.Context)
+    return
+  }
+  if (succeeded && (api == API_JOIN_ROOM || api == API_CREATE_AND_JOIN_ROOM)) {
+    startContinuousTask(ctx as common.Context)
+  }
+}
+
 export function invokeAtomicApi(
   api: string,
   paramsJson: string,
@@ -315,6 +576,7 @@ export function invokeAtomicApi(
   }
   EngineBridge.call(api, paramsJson, id)
     .then((data: string) => {
+      applyContinuousTask(api, true)
       callback(0, '', data ?? '')
     })
     .catch((err: object | null) => {
@@ -329,6 +591,7 @@ export function invokeAtomicApi(
       } catch (e) {
         console.error(`${TAG} parse error info failed:`, e)
       }
+      applyContinuousTask(api, false)
       callback(code, message, '')
     })
 }
@@ -489,6 +752,71 @@ export class EduParticipantView {
   }
 }
 
+type RoomCoreViewParams = {
+  holder: RoomParticipantHolder
+}
+
+/**
+ * RoomCoreView —— 鸿蒙端房间成员视频流渲染的 UTS ↔ ArkUI 桥接壳
+ *
+ * 对应 Android: kotlin/room/RoomParticipantView.kt、iOS: swift/room/RoomParticipantView.swift。
+ * 只持有 UniNativeViewElement 并挂载 ArkUI Builder，控制器的创建、重试与参数更新都在
+ * arkts/room/RoomParticipantRender.ets。缩放与单击手势由 SDK 的 RoomParticipantView 提供。
+ */
+export class RoomCoreView {
+  private $element: UniNativeViewElement
+  private render: RoomParticipantRender = new RoomParticipantRender()
+  private builder: BuilderNode<[RoomCoreViewParams]> | null = null
+  private params: RoomCoreViewParams
+
+  constructor(element: UniNativeViewElement) {
+    this.$element = element
+    this.params = { holder: this.render.getHolder() }
+    this.$element.bindHarmonyController(this)
+  }
+
+  mount() {
+    if (this.render.isDisposed() || this.builder != null) return
+    try {
+      this.builder = this.$element.bindHarmonyWrappedBuilder(
+        wrapBuilder<[RoomCoreViewParams]>(buildRoomParticipant),
+        this.params
+      )
+      console.log(`${TAG} RoomCoreView builder bound`)
+    } catch (e) {
+      this.builder = null
+      const err = e as Error
+      console.error(`${TAG} RoomCoreView mount error:`, err.message, err.stack)
+    }
+  }
+
+  setOnTap(cb: () => void) {
+    this.render.setOnTap(cb)
+  }
+
+  update(
+    roomID: string,
+    userID: string,
+    streamType: number,
+    fillMode: number,
+    active: boolean,
+    cornerRadius: number
+  ) {
+    if (this.render.isDisposed()) return
+    try {
+      this.render.update(roomID, userID, streamType, fillMode, active, cornerRadius)
+    } catch (e) {
+      const err = e as Error
+      console.error(`${TAG} RoomCoreView update error:`, err.message, err.stack)
+    }
+  }
+
+  destroy() {
+    this.render.destroy()
+    this.builder = null
+  }
+}
+
 type CameraTestViewParams = {
   holder: CameraTestHolder
 }
@@ -569,6 +897,190 @@ export class EduLoadingView {
   update(visible: boolean, text: string, dark: boolean) {
     if (this.render.isDisposed()) return
     this.render.update(visible, text, dark)
+  }
+
+  destroy() {
+    this.render.destroy()
+    this.builder = null
+  }
+}
+
+type SvgaCoreViewParams = SvgaViewParams
+
+/**
+ * SvgaCoreView —— 鸿蒙端 SVGA 礼物动画的 UTS ↔ ArkUI 桥接壳
+ *
+ * 对应：
+ *   Android: kotlin/live/SVGAAnimationView.kt 封装 + svgaplayer.vue 的 NVLoad 模式
+ *   iOS:    swift/live/SVGAAnimationView.swift
+ *
+ * 桥壳只负责：
+ *   1. 持有 UniNativeViewElement，首次 mount() 时 bindHarmonyWrappedBuilder 挂 ArkUI Builder
+ *   2. startAnimation / stopAnimation / setOnFinished / destroy 转发到 SvgaAnimationRender
+ *
+ * 业务（TCGiftPlayer 播放控制、事件转发）全部在
+ * arkts/live/SvgaAnimationRender.ets 中。
+ */
+export class SvgaCoreView {
+  private $element: UniNativeViewElement
+  private render: SvgaAnimationRender = new SvgaAnimationRender()
+  private builder: BuilderNode<[SvgaCoreViewParams]> | null = null
+  private params: SvgaCoreViewParams
+
+  constructor(element: UniNativeViewElement) {
+    this.$element = element
+    this.params = new SvgaViewParams(this.render.getPlayer())
+    this.$element.bindHarmonyController(this)
+  }
+
+  mount() {
+    if (this.render.isDisposed() || this.builder != null) return
+    try {
+      this.builder = this.$element.bindHarmonyWrappedBuilder(
+        wrapBuilder<[SvgaCoreViewParams]>(buildSvgaAnimation),
+        this.params
+      )
+    } catch (e) {
+      this.builder = null
+      const err = e as Error
+      console.error(`${TAG} SvgaCoreView mount error:`, err.message, err.stack)
+    }
+  }
+
+  setOnFinished(cb: () => void) {
+    this.render.setOnFinished(cb)
+  }
+
+  startAnimation(url: string) {
+    this.render.startAnimation(url)
+  }
+
+  stopAnimation() {
+    this.render.stopAnimation()
+  }
+
+  destroy() {
+    this.render.destroy()
+    this.builder = null
+  }
+}
+
+type CallRenderViewParams = {
+  holder: CallRenderHolder
+}
+
+export class CallCoreView {
+  private $element: UniNativeViewElement
+  private render: CallRenderImpl = new CallRenderImpl()
+  private builder: BuilderNode<[CallRenderViewParams]> | null = null
+  private params: CallRenderViewParams
+
+  constructor(element: UniNativeViewElement) {
+    this.$element = element
+    this.params = { holder: this.render.getHolder() }
+    activeCallRender = this.render
+    this.$element.bindHarmonyController(this)
+  }
+
+  setCallbacks(onViewTap: () => void, onCaptionTopChanged: (top: number) => void) {
+    this.render.setCallbacks(onViewTap, onCaptionTopChanged)
+  }
+
+  mount() {
+    if (this.render.isDisposed() || this.builder != null) return
+    try {
+      this.builder = this.$element.bindHarmonyWrappedBuilder(
+        wrapBuilder<[CallRenderViewParams]>(buildCallRender),
+        this.params
+      )
+      console.log(`${TAG} CallCoreView builder bound`)
+    } catch (e) {
+      this.builder = null
+      const err = e as Error
+      console.error(`${TAG} CallCoreView mount error:`, err.message, err.stack)
+    }
+  }
+
+  setLayoutTemplate(layoutTemplate: string) {
+    if (this.render.isDisposed()) return
+    this.render.setLayoutTemplate(layoutTemplate)
+  }
+
+  setWaitingAnimation(waitingAnimation: string) {
+    if (this.render.isDisposed()) return
+    this.render.setWaitingAnimation(waitingAnimation)
+  }
+
+  setVolumeLevelIcons(volumeLevelIcons: string) {
+    if (this.render.isDisposed()) return
+    this.render.setVolumeLevelIcons(volumeLevelIcons)
+  }
+
+  setNetworkQualityIcons(networkQualityIcons: string) {
+    if (this.render.isDisposed()) return
+    this.render.setNetworkQualityIcons(networkQualityIcons)
+  }
+
+  setParticipantAvatars(participantAvatars: string) {
+    if (this.render.isDisposed()) return
+    this.render.setParticipantAvatars(participantAvatars)
+  }
+
+  dispatchTapAt(x: number, y: number) {
+    this.render.dispatchTapAt(x, y)
+  }
+
+  destroy() {
+    if (activeCallRender === this.render) {
+      activeCallRender = null
+    }
+    this.render.destroy()
+    this.builder = null
+  }
+}
+
+type CallControlViewParams = {
+  holder: CallControlHolder
+}
+
+export class CallControlNativeView {
+  private $element: UniNativeViewElement
+  private render: CallControlImpl = new CallControlImpl()
+  private builder: BuilderNode<[CallControlViewParams]> | null = null
+  private params: CallControlViewParams
+
+  constructor(element: UniNativeViewElement) {
+    this.$element = element
+    this.params = { holder: this.render.getHolder() }
+    this.$element.bindHarmonyController(this)
+  }
+
+  setCallbacks(onButtonTap: (key: string) => void, onSurfaceTap: () => void,
+    onBottomInset: (bottom: number) => void) {
+    this.render.setCallbacks(onButtonTap, onSurfaceTap, onBottomInset)
+  }
+
+  mount() {
+    if (this.render.isDisposed() || this.builder != null) return
+    try {
+      this.builder = this.$element.bindHarmonyWrappedBuilder(
+        wrapBuilder<[CallControlViewParams]>(buildCallControl),
+        this.params
+      )
+      console.log(`${TAG} CallControlNativeView builder bound`)
+    } catch (e) {
+      this.builder = null
+      const err = e as Error
+      console.error(`${TAG} CallControlNativeView mount error:`, err.message, err.stack)
+    }
+    this.render.setInsetReader((callback: (inset: number) => void): void => {
+      readBottomInset(callback)
+    })
+  }
+
+  update(panelData: string) {
+    if (this.render.isDisposed()) return
+    this.render.update(panelData)
   }
 
   destroy() {

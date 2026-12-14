@@ -1,0 +1,173 @@
+<template>
+  <view
+    class="float"
+    :style="floatStyle"
+    @touchstart="handleTouchStart"
+    @touchmove="handleTouchMove"
+    @touchend="handleTouchEnd"
+    @touchcancel="handleTouchEnd"
+  >
+      <room-core-view
+        v-if="canShowVideo"
+        class="float__video"
+        :roomID="roomID"
+        :userID="currentParticipant.userID"
+        :streamType="STREAM_TYPE"
+        :fillMode="FILL_MODE"
+        :active="isPlaying"
+        :cornerRadius="cornerRadiusPx"
+      ></room-core-view>
+      <RoomParticipantOverlayView
+        :participant="currentParticipant"
+        :streamType="STREAM_TYPE"
+        :isLocal="isLocal"
+        :volume="displayVolume"
+        :hasVideoStream="hasVideo"
+        :networkQuality="networkQuality"
+        :width="floatRect.width"
+        :height="floatRect.height"
+      />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { RoomParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { DeviceStatusValue, NetworkQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import RoomParticipantOverlayView from '@/uni_modules/roomkit-uvue/components/inroom/features/roomview/RoomParticipantOverlayView/index.uvue'
+import {
+  calcFloatingRect,
+  dragFloatingRect,
+  settleFloatingPosition,
+} from '@/uni_modules/roomkit-uvue/utils/roomViewUtils'
+import { CORNER_RADIUS_RPX, VideoStreamType, FillMode } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { FloatingPosition, Rect, Size } from '@/uni_modules/roomkit-uvue/types/roomView'
+
+type FloatTouchPoint = {
+  x: number
+  y: number
+}
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+    participant: RoomParticipant
+    localParticipantID?: string
+    volume?: number
+    networkQuality?: number
+    isPlaying?: boolean
+    position: FloatingPosition
+    stageSize: Size
+  }>(),
+  {
+    roomID: '',
+    localParticipantID: '',
+    volume: 0,
+    networkQuality: NetworkQualityValue.Unknown,
+    isPlaying: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'positionChange', position: FloatingPosition): void
+}>()
+
+const cornerRadiusPx = rpxToPx(CORNER_RADIUS_RPX)
+const STREAM_TYPE: number = VideoStreamType.CAMERA
+const FILL_MODE: number = FillMode.FILL
+
+const currentParticipant = computed<RoomParticipant>((): RoomParticipant => props.participant as RoomParticipant)
+const floatRect = computed<Rect>((): Rect => calcFloatingRect((props.stageSize as Size), (props.position as FloatingPosition)))
+const viewX = ref<number>(floatRect.value.left)
+const viewY = ref<number>(floatRect.value.top)
+const isDragging = ref<boolean>(false)
+const isSettleAnimation = ref<boolean>(false)
+const floatStyle = computed<string>((): string => {
+  const duration = isSettleAnimation.value ? 200 : 0
+  return `width: ${floatRect.value.width}px; height: ${floatRect.value.height}px; transform: translate(${viewX.value}px, ${viewY.value}px); transition: transform ${duration}ms ease-out;`
+})
+
+const isLocal = computed<boolean>((): boolean => currentParticipant.value.userID == props.localParticipantID)
+const displayVolume = computed<number>((): number => {
+  return currentParticipant.value.microphoneStatus == DeviceStatusValue.ON ? props.volume : 0
+})
+const hasVideo = computed<boolean>((): boolean => currentParticipant.value.cameraStatus == DeviceStatusValue.ON)
+const canShowVideo = computed<boolean>((): boolean => floatRect.value.width > 0 && floatRect.value.height > 0 && hasVideo.value)
+
+let dragStart: Rect = floatRect.value
+let downRawX: number = 0
+let downRawY: number = 0
+
+function getTouchPoint(event: UniTouchEvent): FloatTouchPoint | null {
+  let touchList = event.changedTouches
+  if (touchList.length == 0) touchList = event.touches
+  if (touchList.length == 0) return null
+  const touch = touchList[0]
+  const x = touch.screenX
+  const y = touch.screenY
+  if (isNaN(x) || isNaN(y)) return null
+  return { x: x, y: y } as FloatTouchPoint
+}
+
+function handleTouchStart(event: UniTouchEvent): void {
+  const point = getTouchPoint(event)
+  if (point == null) return
+  isDragging.value = true
+  downRawX = point.x
+  downRawY = point.y
+  dragStart = floatRect.value
+}
+
+function handleTouchMove(event: UniTouchEvent): void {
+  if (!isDragging.value) return
+  const point = getTouchPoint(event)
+  if (point == null) return
+  const dragged = dragFloatingRect(dragStart, props.stageSize as Size, point.x - downRawX, point.y - downRawY)
+  viewX.value = dragged.left
+  viewY.value = dragged.top
+}
+
+function handleTouchEnd(event: UniTouchEvent): void {
+  if (!isDragging.value) return
+  isDragging.value = false
+  const point = getTouchPoint(event)
+  const dx = point == null ? 0 : point.x - downRawX
+  const dy = point == null ? 0 : point.y - downRawY
+  const stage = props.stageSize as Size
+  const settled = settleFloatingPosition(dragStart, stage, dx, dy)
+  emit('positionChange', settled)
+  const target = calcFloatingRect(stage, settled)
+  isSettleAnimation.value = true
+  viewX.value = target.left
+  viewY.value = target.top
+  setTimeout(() => {
+    isSettleAnimation.value = false
+  }, 200)
+}
+
+watch(floatRect, (next: Rect) => {
+  if (isDragging.value || next.width <= 0 || next.height <= 0) return
+  viewX.value = next.left
+  viewY.value = next.top
+})
+</script>
+
+<style>
+.float {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 24rpx;
+  overflow: hidden;
+  background-color: #F5F4F5;
+}
+
+.float__video {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+}
+</style>

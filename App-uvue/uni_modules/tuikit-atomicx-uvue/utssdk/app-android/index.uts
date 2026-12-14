@@ -1,3 +1,4 @@
+import Activity from "android.app.Activity";
 import Context from "android.content.Context";
 import Intent from "android.content.Intent";
 import {
@@ -7,7 +8,7 @@ import {
   AtomicApiResultCallback,
   AtomicEventCallback,
 } from "../interface";
-import { ExperimentalApiInvoker, FloatViewManager, Logger, VibratorFeature, SystemImagePicker, AtomicCoreBridge, AlbumPickerManager, LogFileProvider } from 'uts.sdk.modules.atomicx.kotlin';
+import { ExperimentalApiInvoker, FloatViewManager, FloatBannerManager, Logger, VibratorFeature, SystemImagePicker, AtomicCoreBridge, AlbumPickerManager, LogFileProvider, ToastManager, CallDeviceWarmUp, SystemInsetsHelper, RoomModuleGuard } from 'uts.sdk.modules.atomicx.kotlin';
 
 // atomicx-core 本地 aar（libs/atomicengine-release.aar）中的 EngineBridge，直接调用
 import { EngineBridge } from 'io.trtc.tuikit.atomicxcore.engine';
@@ -228,6 +229,7 @@ export function setCallFramework(component: number = 17) {
   UTSAndroid.getDispatcher("main").async(function (_) {
     const data = { "api": "setFramework", "params": { "framework": 11, "component": component } }
     ExperimentalApiInvoker.callCallExperimentalAPI(JSON.stringify(data) ?? "")
+    ExperimentalApiInvoker.setFrameworkInfo(component.toInt())
   }, null)
 }
 
@@ -235,7 +237,54 @@ export function setFramework(component: number = 21) {
   UTSAndroid.getDispatcher("main").async(function (_) {
     const data = { "api": "setFramework", "params": { "framework": 11, "component": component } }
     ExperimentalApiInvoker.callExperimentalAPI(JSON.stringify(data) ?? "", null)
+    ExperimentalApiInvoker.setFrameworkInfo(component.toInt())
   }, null)
+}
+
+export function warmUpCallDevice() {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    CallDeviceWarmUp.warmUp()
+  }, null)
+}
+
+export function getNavigationBarInset(): number {
+  return SystemInsetsHelper.navigationBarBottomLogical(UTSAndroid.getUniActivity())
+}
+
+export function showNativeToast(message: string) {
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const activity = UTSAndroid.getUniActivity()
+    if (activity != null) {
+      ToastManager.show(activity!, message)
+    }
+  }, null)
+}
+
+export function showFloatBanner(options: string) {
+  FloatBannerManager.show(options)
+}
+
+export function hideFloatBanner() {
+  FloatBannerManager.hide()
+}
+
+@UTSJS.keepAlive
+export function addFloatBannerClickListener(click: () => void) {
+  FloatBannerManager.setClickListener(function () {
+    click()
+  })
+}
+
+@UTSJS.keepAlive
+export function addFloatBannerActionListener(action: (action: string) => void) {
+  FloatBannerManager.setActionListener(function (name: string) {
+    action(name)
+  })
+}
+
+@UTSJS.keepAlive
+export function removeFloatBannerListeners() {
+  FloatBannerManager.removeListeners()
 }
 
 //打开 callkit 的悬浮窗
@@ -248,11 +297,20 @@ export function startFloatView(options: string, listener: (code: number, message
   }, null)
 }
 
+export function handOverCameraPreview(): boolean {
+  return false
+}
+
 //关闭 callkit 的悬浮窗
-export function stopFloatView() {
+export function stopFloatView(complete: () => void) {
   UTSAndroid.getDispatcher("main").async(function (_) {
     console.log("UTS_CallKit: stopFloatView")
-    FloatViewManager.stopFloatView(context)
+    FloatViewManager.stopFloatView(context, function () {
+      UTSAndroid.getDispatcher("main").async(function (_) {
+        console.log("UTS_CallKit: stopFloatView complete")
+        complete()
+      }, null)
+    })
   }, null)
 }
 
@@ -280,7 +338,7 @@ export function getStaticResourcePath(path: string): string {
 /**
  * 播放通话铃声（Android 无需原生实现，由 JS 层 InnerAudioContext 播放）
  */
-export function playCallRingtone(path: string, loop: boolean) {
+export function playCallRingtone(path: string, loop: boolean, fallbackPath: string = "") {
 }
 
 /**
@@ -396,6 +454,103 @@ export function shareLog(row: number) {
   }, null)
 }
 
+// ================= KeepScreenOn: acquireKeepScreenOn / releaseKeepScreenOn ====================
+
+// WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON = 0x80；Android SDK 稳定不变，
+// 直接以 Int 字面量传给 addFlags/clearFlags，规避 UTS 对嵌套静态字段访问的不确定性。
+const KEEP_SCREEN_ON_FLAG: Int = 128
+
+// 页面进入后重新解析栈顶 Activity 的时机（毫秒）。UTSAndroid.getUniActivity() 取的是
+// UniActivityManager.topActivity，由 Activity onResume 更新；而组件的 onMounted 早于它，
+// 此刻取到的是上一个页面的 Activity（推流页是 navigateTo 打开的独立 Activity，
+// 标志会落到列表页窗口上，推流页自己照常息屏）。页面 onShow 的时机又依赖它是否先于
+// 子组件 onMounted，不能作为唯一纠正点，所以在申请后按这几个时间点主动重试。
+const KEEP_SCREEN_ON_RETRY_DELAYS: Int[] = [0, 120, 400, 800]
+
+// 申请中的 tag。与 keepScreenOnTagActivity 分开，表示「意图」而非「已落地的窗口」：
+// 释放后立即从 requested 移除，延时重试看到它不在就放弃。
+const keepScreenOnRequested: Set<string> = new Set<string>()
+
+// tag -> 标志实际加在哪个 Activity 窗口上。释放时只清这个窗口，
+// 避免退出页面后栈顶已换成别的页面、clearFlags 打到无关窗口上。
+const keepScreenOnTagActivity: Map<string, Activity> = new Map<string, Activity>()
+
+function countKeepScreenOnHolders(activity: Activity): Int {
+  let count: Int = 0
+  keepScreenOnTagActivity.forEach(function (held: Activity, _tag: string) {
+    if (held == activity) count++
+  })
+  return count
+}
+
+// 解析当前栈顶 Activity 并落标志；解析到的窗口与已记录的相同时幂等返回，
+// 不同时把标志从旧窗口迁到新窗口（推流页就是靠这一步从列表页窗口纠正过来的）。
+function resolveKeepScreenOn(tag: string) {
+  if (!keepScreenOnRequested.has(tag)) return
+  const activity = UTSAndroid.getUniActivity()
+  if (activity == null) {
+    console.warn(`[KeepScreenOn] activity is null, skipped, tag=${tag}`)
+    return
+  }
+  const window = activity!.getWindow()
+  if (window == null) {
+    console.warn(`[KeepScreenOn] window is null, skipped, tag=${tag}`)
+    return
+  }
+  const previous = keepScreenOnTagActivity.get(tag)
+  if (previous != null) {
+    if (previous == activity) return
+    keepScreenOnTagActivity.delete(tag)
+    if (countKeepScreenOnHolders(previous!) == 0) {
+      if (!previous!.isFinishing() && !previous!.isDestroyed()) {
+        const oldWindow = previous!.getWindow()
+        if (oldWindow != null) oldWindow!.clearFlags(KEEP_SCREEN_ON_FLAG)
+      }
+    }
+  }
+  keepScreenOnTagActivity.set(tag, activity!)
+  window!.addFlags(KEEP_SCREEN_ON_FLAG)
+  console.log(`[KeepScreenOn] window flag added, tag=${tag}`)
+}
+
+/**
+ * 申请屏幕常亮，与 [releaseKeepScreenOn] 用同一个 tag 严格配对，可重复调用。
+ *
+ * 加标志投递到主线程队列，并在页面就绪的几个时间点重新解析栈顶 Activity，
+ * 保证标志最终落在真正显示的页面窗口上，而不是上一个页面。
+ */
+export function acquireKeepScreenOn(tag: string) {
+  keepScreenOnRequested.add(tag)
+  KEEP_SCREEN_ON_RETRY_DELAYS.forEach(function (delay: Int) {
+    setTimeout(function () {
+      UTSAndroid.getDispatcher("main").async(function (_) {
+        resolveKeepScreenOn(tag)
+      }, null)
+    }, delay)
+  })
+}
+
+/**
+ * 释放屏幕常亮，必须与 [acquireKeepScreenOn] 使用同一个 tag 一一配对。
+ *
+ * 只清该 tag 当初加标志的那个 Activity 窗口；同一窗口上还有别的 tag 持有时不清。
+ * Activity 已结束或已销毁时不再操作窗口（标志随窗口消失），避免误清其他页面的请求。
+ */
+export function releaseKeepScreenOn(tag: string) {
+  keepScreenOnRequested.delete(tag)
+  UTSAndroid.getDispatcher("main").async(function (_) {
+    const activity = keepScreenOnTagActivity.get(tag)
+    if (activity == null) return
+    keepScreenOnTagActivity.delete(tag)
+    if (countKeepScreenOnHolders(activity!) > 0) return
+    if (activity!.isFinishing() || activity!.isDestroyed()) return
+    const window = activity!.getWindow()
+    if (window == null) return
+    window!.clearFlags(KEEP_SCREEN_ON_FLAG)
+    console.log(`[KeepScreenOn] window flag cleared, tag=${tag}`)
+  }, null)
+}
+
 // ================= Atomic Engine Bridge（atomicx-core 5.x invoke / subscribe / unsubscribe） =================
 // 直接调用 atomicx-core 本地 aar 中的 EngineBridge（io.trtc.tuikit.atomicxcore.engine.EngineBridge）。
 // uniapp 入参、出参、事件数据均为 JSON string；仅入参需经 AtomicCoreBridge.parseParamsMap 转成 EngineBridge 要求的 Map。
@@ -419,11 +574,17 @@ export function invokeAtomicApi(
   callback: AtomicApiResultCallback
 ) {
   UTSAndroid.getDispatcher("main").async(function (_) {
+    if (api == "RoomModule.joinRoom" || api == "RoomModule.createAndJoinRoom") {
+      RoomModuleGuard.markJoining(id)
+    }
     EngineBridge.invoke(
       api,
       AtomicCoreBridge.parseParamsMap(api, paramsJson),
       id,
       (code: number, message: string | null, data: string | null): void => {
+        if (code == 0 && (api == "RoomModule.leaveRoom" || api == "RoomModule.endRoom")) {
+          RoomModuleGuard.markLeft(id)
+        }
         callback(code, message ?? "", data ?? "");
       }
     );

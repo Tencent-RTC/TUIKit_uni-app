@@ -1,0 +1,134 @@
+<template>
+  <view class="room-recording-button">
+    <view
+      class="room-recording-button__hit"
+      :style="isPressed ? 'transform: scale(' + PRESSED_SCALE.toString() + '); transition-duration: ' + PRESSED_DURATION.toString() + 'ms;' : ''"
+      @tap="showRecordingDialog"
+      @touchstart="handlePressStart"
+      @touchend="handlePressEnd"
+      @touchcancel="handlePressEnd"
+    >
+      <view class="room-recording-button__icon-box">
+        <RoomIcon class="room-recording-button__icon" :src="iconSrc" />
+      </view>
+      <text v-if="showsTitle" class="room-recording-button__label">{{ labelText }}</text>
+    </view>
+
+    <RoomDialog
+      :modelValue="dialog.isVisible"
+      :title="dialog.title"
+      :message="dialog.message"
+      :primaryButtonText="dialog.primaryButtonText"
+      :primaryButtonVariant="dialog.primaryButtonVariant"
+      :secondaryButtonText="dialog.secondaryButtonText"
+      @update:modelValue="syncDialogVisible"
+      @primaryClick="dialog.onPrimary"
+      @secondaryClick="dialog.onSecondary"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { computed, ref, watch } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { RecordingStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import RoomDialog from '@/uni_modules/roomkit-uvue/components/base/Dialog/index.uvue'
+import { useRecordingConfirm } from '@/uni_modules/roomkit-uvue/hooks/useRecordingConfirm'
+import { PRESSED_SCALE, PRESSED_DURATION } from '@/uni_modules/roomkit-uvue/constants/device'
+import { acceptTap } from '@/uni_modules/roomkit-uvue/utils/tapThrottle'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+
+const ICON_RECORD = '/uni_modules/roomkit-uvue/static/room_recording.png'
+const ICON_RECORDING = '/uni_modules/roomkit-uvue/static/room_recording_on.png'
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+    showsTitle?: boolean
+  }>(),
+  {
+    roomID: '',
+    showsTitle: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'requestDismiss'): void
+}>()
+
+const { currentRoom } = useRoomState()
+const { dialog, hideDialog, showStartConfirm, showStopConfirm } = useRecordingConfirm()
+
+const isPressed = ref<boolean>(false)
+const isRecording = computed<boolean>(
+  (): boolean => props.roomID.length > 0 && currentRoom.value?.recordingInfo?.status == RecordingStatusValue.Recording
+)
+const iconSrc = computed<string>((): string => (isRecording.value ? ICON_RECORDING : ICON_RECORD))
+const labelText = computed<string>((): string => (isRecording.value ? t('meeting.recordStopConfirm', null) : t('recording.record', null)))
+
+function showRecordingDialog(): void {
+  if (!acceptTap('recording')) return
+  isPressed.value = false
+  if (isRecording.value) {
+    showStopConfirm()
+  } else {
+    showStartConfirm()
+  }
+}
+
+function syncDialogVisible(visible: boolean): void {
+  if (!visible) hideDialog()
+}
+
+function handlePressStart(): void {
+  isPressed.value = true
+}
+
+function handlePressEnd(): void {
+  isPressed.value = false
+}
+
+watch(
+  (): boolean => dialog.value.isVisible,
+  (isVisible: boolean) => {
+    if (!isVisible) emit('requestDismiss')
+  }
+)
+</script>
+
+<style>
+.room-recording-button {
+  align-items: center;
+  justify-content: center;
+}
+
+.room-recording-button__hit {
+  align-items: center;
+  transition-property: transform;
+}
+
+.room-recording-button__icon-box {
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 44rpx;
+  background-color: rgba(28, 27, 28, 0.06);
+  align-items: center;
+  justify-content: center;
+}
+
+.room-recording-button__icon {
+  width: 40rpx;
+  height: 40rpx;
+}
+
+.room-recording-button__label {
+  margin-top: 14rpx;
+  color: #636263;
+  font-size: 24rpx;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+</style>

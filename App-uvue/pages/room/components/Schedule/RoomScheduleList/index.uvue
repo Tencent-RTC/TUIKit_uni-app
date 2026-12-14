@@ -1,0 +1,407 @@
+<template>
+  <view class="card" :style="cardStyle">
+    <view class="title-row">
+      <view class="title-bar"></view>
+      <text class="title-text">{{ tt('scheduleList.title') }}</text>
+    </view>
+    <view v-if="isEmpty" class="empty">
+      <image class="empty-icon" src="/uni_modules/roomkit-uvue/static/room_schedule_empty.png" mode="aspectFit" />
+      <text class="empty-text">{{ emptyText }}</text>
+    </view>
+
+    <scroll-view
+      v-else
+      class="list-scroll"
+      direction="vertical"
+      :show-scrollbar="false"
+      @scrolltolower="handleLoadMore"
+    >
+      <view v-for="(group, groupIndex) in groups" :key="groupIndex" class="group">
+        <view v-if="groupIndex > 0" class="group-divider"></view>
+        <text class="group-title">{{ group.title }}</text>
+        <view
+          v-for="(room, roomIndex) in group.rooms"
+          :key="roomIndex"
+          class="item"
+          @tap="handleRoomTap(room)"
+        >
+          <view class="item-time">
+            <text class="item-time-text" :class="{ 'item-time-text--live': isRoomRunning(room) }">{{ formatRoomStartTime(room) }}</text>
+            <text class="item-status" :class="{ 'item-status--live': isRoomRunning(room) }">{{ formatRoomStatusText(room) }}</text>
+          </view>
+          <view class="item-main">
+            <text class="item-name">{{ getRoomDisplayName(room) }}</text>
+            <view class="item-meta">
+              <view v-if="isRoomOwner(room)" class="item-badge">
+                <text class="item-badge-text">{{ tt('scheduleList.host') }}</text>
+              </view>
+              <view v-if="isRoomOwner(room)" class="item-dot"></view>
+              <text class="item-meta-text">{{ formatRoomTimeRange(room) }}</text>
+              <view class="item-dot"></view>
+              <text class="item-meta-text">{{ room.roomID }}</text>
+            </view>
+          </view>
+          <view
+            class="enter-btn"
+            :class="{ 'enter-btn--live': isRoomRunning(room) }"
+            @tap.stop="handleEnterRoom(room)"
+          >
+            <text class="enter-btn-text" :class="{ 'enter-btn-text--live': isRoomRunning(room) }">{{ tt('scheduleList.enter') }}</text>
+          </view>
+        </view>
+      </view>
+
+      <view v-if="isLoadingMore" class="loading-more">
+        <text class="loading-more-text">{{ tt('common.loadingMore') }}</text>
+      </view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, onMounted } from 'vue'
+import { applyBottomWindowInsets } from '@/uni_modules/roomkit-uvue/utils/windowInsets'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { RoomStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import type { RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { formatTimeSec, groupRoomsByDate } from '@/pages/room/utils/roomScheduleUtils'
+import type { RoomScheduleGroup } from '@/pages/room/utils/roomScheduleUtils'
+import { CARD_BOTTOM_MARGIN_RPX } from '@/pages/room/constants/preRoom'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { tt, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from '@/pages/room/locales/index'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+
+registerLocale(zhCN, en)
+
+const emit = defineEmits<{
+  (e: 'detail', roomID: string): void
+  (e: 'enter', params: UTSJSONObject): void
+}>()
+
+const roomState = useRoomState()
+const { loginUserInfo } = useLoginState()
+const scheduledRoomList = roomState.scheduledRoomList
+const scheduledRoomListCursor = roomState.scheduledRoomListCursor
+
+const cardBottomMarginPx: number = applyBottomWindowInsets(rpxToPx(CARD_BOTTOM_MARGIN_RPX))
+const cardStyle: string = 'margin-bottom: ' + cardBottomMarginPx.toString() + 'px;'
+
+const isLoadingMore = ref<boolean>(false)
+
+const hasMore = computed<boolean>((): boolean => scheduledRoomListCursor.value.length > 0)
+
+const groups = computed<RoomScheduleGroup[]>((): RoomScheduleGroup[] => groupRoomsByDate(scheduledRoomList.value))
+
+const isEmpty = computed<boolean>((): boolean => scheduledRoomList.value.length == 0)
+const emptyText = computed<string>((): string => tt('scheduleList.empty'))
+
+let refreshing: Promise<void> | null = null
+let isRefreshInFlight: boolean = false
+
+async function runRefresh(): Promise<void> {
+  try {
+    await roomState.getScheduledRoomList({ cursor: '' })
+  } catch (e: any) {
+    showSdkError(e)
+  }
+  isRefreshInFlight = false
+  refreshing = null
+}
+
+function refresh(): Promise<void> {
+  const pending = refreshing
+  if (isRefreshInFlight && pending != null) return pending!
+  isRefreshInFlight = true
+  const created = runRefresh()
+  refreshing = created
+  return created
+}
+
+onMounted((): void => {
+  refresh()
+})
+
+defineExpose({ refresh })
+
+async function loadMoreRooms(): Promise<void> {
+  try {
+    await roomState.getScheduledRoomList({ cursor: scheduledRoomListCursor.value })
+  } catch (e: any) {
+    showSdkError(e)
+  }
+  isLoadingMore.value = false
+}
+
+const handleLoadMore = (): void => {
+  if (isLoadingMore.value || !hasMore.value) return
+  isLoadingMore.value = true
+  loadMoreRooms()
+}
+
+const formatRoomStartTime = (room: RoomInfo): string => {
+  return formatTimeSec(room.scheduledStartTime)
+}
+
+const formatRoomTimeRange = (room: RoomInfo): string => {
+  const startTimeText = formatTimeSec(room.scheduledStartTime)
+  const endTimeText = formatTimeSec(room.scheduledEndTime)
+  if (startTimeText.length == 0) return ''
+  if (endTimeText.length == 0) return startTimeText
+  return `${startTimeText}-${endTimeText}`
+}
+
+const getRoomDisplayName = (room: RoomInfo): string => {
+  return room.roomName.length > 0 ? room.roomName : room.roomID
+}
+
+const isRoomOwner = (room: RoomInfo): boolean => {
+  const ownerUserID: string = room.roomOwner.userID
+  const loginInfo = loginUserInfo.value
+  const localUserID: string = loginInfo == null ? '' : (loginInfo!.userID ?? '')
+  return ownerUserID.length > 0 && ownerUserID == localUserID
+}
+
+const isRoomRunning = (room: RoomInfo): boolean => {
+  return room.roomStatus == RoomStatusValue.Running
+}
+
+const formatRoomStatusText = (room: RoomInfo): string => {
+  return isRoomRunning(room) ? tt('scheduleList.running') : tt('scheduleList.notStarted')
+}
+
+const handleRoomTap = (room: RoomInfo): void => {
+  const targetRoomID = room.roomID
+  if (targetRoomID.length == 0) return
+  emit('detail', targetRoomID)
+}
+
+const handleEnterRoom = (room: RoomInfo): void => {
+  const targetRoomID = room.roomID
+  if (targetRoomID.length == 0) return
+  const params: UTSJSONObject = {
+    mode: 'join',
+    roomID: targetRoomID,
+    autoEnableCamera: 0,
+    autoEnableMicrophone: 1,
+    autoEnableSpeaker: 1,
+  }
+  emit('enter', params)
+}
+</script>
+
+<style>
+.card {
+  flex: 1;
+  margin-top: 32rpx;
+  margin-left: 24rpx;
+  margin-right: 24rpx;
+  background-color: #FFFFFF;
+  border-radius: 24rpx;
+  overflow: hidden;
+  flex-direction: column;
+}
+
+.title-row {
+  padding-top: 28rpx;
+  padding-bottom: 16rpx;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.title-bar {
+  width: 6rpx;
+  height: 24rpx;
+  margin-right: 16rpx;
+  border-radius: 3rpx;
+  background-color: #0071E3;
+}
+
+.title-text {
+  font-size: 30rpx;
+  font-weight: 600;
+  color: #1C1B1C;
+}
+
+.list-scroll {
+  flex: 1;
+  padding-bottom: 16rpx;
+}
+
+.group {
+  flex-direction: column;
+}
+
+.group-divider {
+  height: 2rpx;
+  margin-top: 16rpx;
+  margin-left: 0rpx;
+  margin-right: 0rpx;
+  background-color: rgba(28, 27, 28, 0.09);
+}
+
+.group-title {
+  padding-top: 20rpx;
+  padding-bottom: 4rpx;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  font-size: 26rpx;
+  font-weight: 500;
+  color: #8E8D8E;
+}
+
+.item {
+  height: 128rpx;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.item-time {
+  width: 96rpx;
+  flex-direction: column;
+  align-items: center;
+}
+
+.item-time-text {
+  font-size: 30rpx;
+  font-weight: 600;
+  line-height: 36rpx;
+  color: #1C1B1C;
+}
+
+.item-time-text--live {
+  color: #0071E3;
+}
+
+.item-status {
+  margin-top: 4rpx;
+  font-size: 22rpx;
+  font-weight: 600;
+  line-height: 26rpx;
+  color: #8E8D8E;
+}
+
+.item-status--live {
+  font-weight: 700;
+  color: #0071E3;
+}
+
+.item-main {
+  flex: 1;
+  margin-left: 20rpx;
+  margin-right: 20rpx;
+  flex-direction: column;
+}
+
+.item-name {
+  font-size: 30rpx;
+  font-weight: 600;
+  line-height: 39rpx;
+  color: #1C1B1C;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.item-meta {
+  margin-top: 8rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.item-badge {
+  height: 32rpx;
+  padding-left: 10rpx;
+  padding-right: 10rpx;
+  border-radius: 16rpx;
+  background-color: rgba(0, 113, 227, 0.14);
+  justify-content: center;
+}
+
+.item-badge-text {
+  font-size: 20rpx;
+  font-weight: 600;
+  color: #0071E3;
+}
+
+.item-dot {
+  width: 4rpx;
+  height: 4rpx;
+  margin-left: 12rpx;
+  margin-right: 12rpx;
+  border-radius: 2rpx;
+  background-color: #8E8D8E;
+  opacity: 0.55;
+}
+
+.item-meta-text {
+  flex-shrink: 1;
+  font-size: 22rpx;
+  line-height: 26rpx;
+  color: #8E8D8E;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.enter-btn {
+  width: 112rpx;
+  height: 60rpx;
+  padding-left: 28rpx;
+  padding-right: 28rpx;
+  border-radius: 999rpx;
+  background-color: #EFEEEF;
+  justify-content: center;
+  align-items: center;
+}
+
+.enter-btn--live {
+  background-color: rgba(0, 113, 227, 0.14);
+}
+
+.enter-btn-text {
+  font-size: 26rpx;
+  font-weight: 500;
+  color: #636263;
+}
+
+.enter-btn-text--live {
+  font-weight: 600;
+  color: #0071E3;
+}
+
+.loading-more {
+  padding-top: 23rpx;
+  padding-bottom: 23rpx;
+  align-items: center;
+}
+
+.loading-more-text {
+  font-size: 24rpx;
+  color: #8E8D8E;
+}
+
+.empty {
+  flex: 1;
+  padding-bottom: 123rpx;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+}
+
+.empty-icon {
+  width: 231rpx;
+  height: 185rpx;
+  margin-bottom: 19rpx;
+}
+
+.empty-text {
+  font-size: 28rpx;
+  line-height: 44rpx;
+  font-weight: 400;
+  color: #636263;
+}
+</style>

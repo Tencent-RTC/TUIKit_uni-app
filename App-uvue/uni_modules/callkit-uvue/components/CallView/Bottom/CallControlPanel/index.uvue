@@ -1,0 +1,408 @@
+<template>
+  <call-control-view
+    class="tuicallkit-native-control"
+    :style="panelStyle"
+    :panelData="panelData"
+    @buttontap="runButtonAction"
+    @surfacetap="emitSurfaceTap"
+    @insetchange="updateBottomInsetByEvent"
+  ></call-control-view>
+</template>
+
+<script setup lang="uts">
+import { computed, onMounted, ref, watch, type Ref } from 'vue'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { DeviceStatus, type OpenLocalCameraOptions, type SwitchCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { CallMediaType } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { registerLocale, t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from './locales/index'
+import {
+  CONTROL_KEY_BLUR,
+  CONTROL_KEY_CAMERA,
+  CONTROL_KEY_CAPTIONS,
+  CONTROL_KEY_EXPAND,
+  CONTROL_KEY_FLIP,
+  CONTROL_KEY_HANGUP,
+  CONTROL_KEY_MIC,
+  CONTROL_KEY_SPACER,
+  CONTROL_KEY_SPEAKER,
+  CONTROL_PANEL_MODE_COLLAPSED,
+  CONTROL_PANEL_MODE_EXPANDED,
+  CONTROL_ROW_MINI,
+  CONTROL_ROW_PRIMARY,
+  CONTROL_ROW_SECONDARY,
+  CONTROL_STATE_HANGUP,
+  CONTROL_STATE_OFF,
+  CONTROL_STATE_ON,
+  CONTROL_STATE_SPACER
+} from '../../../../constants/controlPanel'
+import { useCallLauncher } from '../../../CallLauncher'
+import { useCallKitConfig } from '../../../CallKitConfig'
+import { getCallIconPath } from '../../../../utils/icons'
+import { setDefaultCallBeauty } from '../../../../utils/callBeauty'
+import { ROUTE_KIND_EARPIECE, ROUTE_KIND_SPEAKER, useAudioRoutes } from '../../../../utils/audioRoute'
+import { useLastValueWhileLeaving } from '../../../../utils/callLeaving'
+import { useIsMultiCall } from '../../../../utils/callMultiMode'
+import {
+  calcControlPanelHeight,
+  getControlPanelMode,
+  retryReadBottomInset,
+  updateBottomInset
+} from '../../../../utils/controlPanelMetrics'
+
+registerLocale(zhCN, en)
+
+type ControlButton = {
+  key: string
+  icon: string
+  on: boolean
+  hangup: boolean
+  label: string
+}
+
+const props = withDefaults(defineProps<{
+  immersive?: boolean
+  background?: boolean
+}>(), {
+  immersive: false,
+  background: false
+})
+
+const emit = defineEmits<{
+  (e: 'speaker'): void
+  (e: 'toggle-captions'): void
+  (e: 'toggle-immersive'): void
+  (e: 'surface'): void
+  (e: 'height', value: number): void
+}>()
+
+const deviceState = useDeviceState()
+const callState = useCallState()
+const config = useCallKitConfig()
+const { currentKind } = useAudioRoutes()
+const isMulti = useIsMultiCall()
+
+const blurOn = ref<boolean>(false)
+const captionsOn = computed<boolean>((): boolean => config.enableAITranscriber.value)
+const micOverride = ref<number>(-1)
+const cameraOverride = ref<number>(-1)
+
+const realMicOn = computed<boolean>((): boolean => deviceState.microphoneStatus.value == DeviceStatus.ON)
+const realCameraOn = computed<boolean>((): boolean => deviceState.cameraStatus.value == DeviceStatus.ON)
+const isMicOn = computed<boolean>((): boolean => micOverride.value < 0 ? realMicOn.value : micOverride.value == 1)
+const isCameraOn = computed<boolean>((): boolean => cameraOverride.value < 0 ? realCameraOn.value : cameraOverride.value == 1)
+const isVideo = computed<boolean>((): boolean => {
+  const call = callState.activeCall.value
+  return call != null && call!.mediaType == CallMediaType.Video
+})
+const isTwoRow = computed<boolean>((): boolean => isVideo.value || isMulti.value)
+const mode = computed<string>((): string => getControlPanelMode(props.immersive, isMulti.value))
+
+watch(callState.activeCall, (): void => {
+  const call = callState.activeCall.value
+  if ((call == null || call!.callId.length == 0) && blurOn.value) {
+    blurOn.value = false
+    callState.enableVirtualBackground(false)
+  }
+})
+
+watch(realMicOn, (value: boolean): void => {
+  if (micOverride.value >= 0 && (micOverride.value == 1) == value) micOverride.value = -1
+})
+
+watch(realCameraOn, (value: boolean): void => {
+  if (cameraOverride.value >= 0 && (cameraOverride.value == 1) == value) cameraOverride.value = -1
+})
+
+const audioRouteLabel = computed<string>((): string => {
+  if (currentKind.value == ROUTE_KIND_SPEAKER) return t('call.speakerOn')
+  if (currentKind.value == ROUTE_KIND_EARPIECE) return t('call.earpieceOn')
+  return t('call.bluetoothOn')
+})
+
+const micButton = computed<ControlButton>((): ControlButton => ({
+  key: CONTROL_KEY_MIC,
+  icon: isMicOn.value ? getCallIconPath('mic', true) : getCallIconPath('micoff', false),
+  on: isMicOn.value,
+  hangup: false,
+  label: isMicOn.value ? t('call.micOn') : t('call.micOff')
+} as ControlButton))
+
+const speakerButton = computed<ControlButton>((): ControlButton => ({
+  key: CONTROL_KEY_SPEAKER,
+  icon: getCallIconPath('device', true),
+  on: true,
+  hangup: false,
+  label: audioRouteLabel.value
+} as ControlButton))
+
+const cameraButton = computed<ControlButton>((): ControlButton => ({
+  key: CONTROL_KEY_CAMERA,
+  icon: isCameraOn.value ? getCallIconPath('cam', true) : getCallIconPath('camoff', false),
+  on: isCameraOn.value,
+  hangup: false,
+  label: isCameraOn.value ? t('call.cameraOn') : t('call.cameraOff')
+} as ControlButton))
+
+const captionsButton = computed<ControlButton>((): ControlButton => ({
+  key: CONTROL_KEY_CAPTIONS,
+  icon: getCallIconPath('cc', captionsOn.value),
+  on: captionsOn.value,
+  hangup: false,
+  label: t('call.captions')
+} as ControlButton))
+
+const hangupButton = computed<ControlButton>((): ControlButton => ({
+  key: CONTROL_KEY_HANGUP,
+  icon: getCallIconPath('reject', false),
+  on: false,
+  hangup: true,
+  label: t('call.hangup')
+} as ControlButton))
+
+const blurButton = computed<ControlButton>((): ControlButton => ({
+  key: CONTROL_KEY_BLUR,
+  icon: getCallIconPath('blur', blurOn.value),
+  on: blurOn.value,
+  hangup: false,
+  label: ''
+} as ControlButton))
+
+const flipButton = computed<ControlButton>((): ControlButton => ({
+  key: CONTROL_KEY_FLIP,
+  icon: getCallIconPath('flip', false),
+  on: false,
+  hangup: false,
+  label: ''
+} as ControlButton))
+
+const spacerButton = computed<ControlButton>((): ControlButton => ({
+  key: CONTROL_KEY_SPACER,
+  icon: '',
+  on: false,
+  hangup: false,
+  label: ''
+} as ControlButton))
+
+const collapseButtons = computed<ControlButton[]>((): ControlButton[] => [
+  micButton.value,
+  speakerButton.value,
+  cameraButton.value,
+  captionsButton.value,
+  hangupButton.value
+] as ControlButton[])
+
+const firstRowButtons = computed<ControlButton[]>((): ControlButton[] => {
+  const list: ControlButton[] = [micButton.value, speakerButton.value] as ControlButton[]
+  if (isTwoRow.value) list.push(cameraButton.value)
+  list.push(captionsButton.value)
+  if (!isTwoRow.value) list.push(hangupButton.value)
+  return list
+})
+
+const secondRowButtons = computed<ControlButton[]>((): ControlButton[] => {
+  if (config.enableVirtualBackground.value) {
+    return [blurButton.value, hangupButton.value, flipButton.value] as ControlButton[]
+  }
+  return [flipButton.value, hangupButton.value, spacerButton.value] as ControlButton[]
+})
+
+function buildControlItem(button: ControlButton, showLabel: boolean): UTSJSONObject {
+  const item: UTSJSONObject = {} as UTSJSONObject
+  item['key'] = button.key
+  item['icon'] = button.icon
+  item['label'] = button.label
+  item['state'] = button.key == CONTROL_KEY_SPACER
+    ? CONTROL_STATE_SPACER
+    : (button.hangup ? CONTROL_STATE_HANGUP : (button.on ? CONTROL_STATE_ON : CONTROL_STATE_OFF))
+  item['showLabel'] = showLabel
+  item['arrow'] = false
+  return item
+}
+
+function buildRow(kind: string, items: UTSJSONObject[]): UTSJSONObject {
+  const row: UTSJSONObject = {} as UTSJSONObject
+  row['kind'] = kind
+  row['items'] = items
+  return row
+}
+
+const panelHeightRpx = useLastValueWhileLeaving<number>((): number => calcControlPanelHeight(mode.value, isTwoRow.value))
+const panelStyle = computed<string>((): string => 'width: 750rpx; height: ' + panelHeightRpx.value.toString() + 'rpx;')
+
+watch(panelHeightRpx, (height: number): void => {
+  emit('height', height)
+}, { immediate: true })
+
+const panelData = useLastValueWhileLeaving<string>((): string => {
+  const rows: UTSJSONObject[] = [] as UTSJSONObject[]
+  if (mode.value == CONTROL_PANEL_MODE_COLLAPSED) {
+    const expand: UTSJSONObject = {} as UTSJSONObject
+    expand['key'] = CONTROL_KEY_EXPAND
+    expand['icon'] = ''
+    expand['label'] = ''
+    expand['state'] = CONTROL_STATE_OFF
+    expand['showLabel'] = false
+    expand['arrow'] = true
+    const items: UTSJSONObject[] = [expand] as UTSJSONObject[]
+    collapseButtons.value.forEach((button: ControlButton): void => {
+      items.push(buildControlItem(button, false))
+    })
+    rows.push(buildRow(CONTROL_ROW_MINI, items))
+  } else if (mode.value == CONTROL_PANEL_MODE_EXPANDED) {
+    const primary: UTSJSONObject[] = [] as UTSJSONObject[]
+    firstRowButtons.value.forEach((button: ControlButton): void => {
+      primary.push(buildControlItem(button, true))
+    })
+    rows.push(buildRow(CONTROL_ROW_PRIMARY, primary))
+    if (isTwoRow.value) {
+      const secondary: UTSJSONObject[] = [] as UTSJSONObject[]
+      secondRowButtons.value.forEach((button: ControlButton): void => {
+        secondary.push(buildControlItem(button, false))
+      })
+      rows.push(buildRow(CONTROL_ROW_SECONDARY, secondary))
+    }
+  }
+  const data: UTSJSONObject = {} as UTSJSONObject
+  data['mode'] = mode.value
+  data['background'] = props.background
+  data['rows'] = rows
+  return JSON.stringify(data)
+})
+
+onMounted((): void => {
+  retryReadBottomInset()
+})
+
+function readEventField(event: any | null, field: string): any | null {
+  if (event == null) return null
+  if (typeof event == 'string' || typeof event == 'number') return event
+  try {
+    const root = event as UTSJSONObject
+    const direct = root[field]
+    if (direct != null) return direct
+    const detail = root['detail']
+    if (detail != null) {
+      if (typeof detail == 'string' || typeof detail == 'number') return detail
+      const inner = detail as UTSJSONObject
+      const nested = inner[field]
+      if (nested != null) return nested
+      try {
+        return inner.get(field)
+      } catch (e) {
+      }
+    }
+  } catch (e) {
+  }
+  try {
+    const root = event as UTSJSONObject
+    const direct = root.get(field)
+    if (direct != null) return direct
+    const detail = root.get('detail')
+    if (detail == null) return null
+    if (typeof detail == 'string' || typeof detail == 'number') return detail
+    return (detail as UTSJSONObject).get(field)
+  } catch (e) {
+  }
+  try {
+    const text = JSON.stringify(event) ?? ''
+    if (text.length == 0 || text == '{}') return null
+    const root = JSON.parse<Map<string, any | null>>(text)
+    const detail = root?.get('detail')
+    if (detail == null) return root?.get(field)
+    if (typeof detail == 'string' || typeof detail == 'number') return detail
+    const inner = JSON.parse<Map<string, any | null>>(JSON.stringify(detail) ?? '{}')
+    return inner?.get(field)
+  } catch (e) {
+    return null
+  }
+}
+
+function getButtonKey(event: any | null): string {
+  const value = readEventField(event, 'key')
+  return typeof value == 'string' ? value as string : ''
+}
+
+function getBottomInset(event: any | null): number {
+  if (typeof event == 'number') return event as number
+  const value = readEventField(event, 'bottom')
+  return typeof value == 'number' ? value as number : -1
+}
+
+function updateBottomInsetByEvent(event: any | null): void {
+  const inset = getBottomInset(event)
+  if (inset >= 0) updateBottomInset(inset)
+}
+
+function emitSurfaceTap(): void {
+  emit('surface')
+}
+
+function resetSwitchAfterDelay(overrideRef: Ref<number>, delay: number): void {
+  const target = overrideRef.value
+  setTimeout((): void => {
+    if (overrideRef.value == target) overrideRef.value = -1
+  }, delay)
+}
+
+function toggleMic(): void {
+  const target = !isMicOn.value
+  micOverride.value = target ? 1 : 0
+  setTimeout((): void => {
+    if (target) {
+      deviceState.openLocalMicrophone(null).catch((): void => {
+        micOverride.value = -1
+      })
+    } else {
+      deviceState.closeLocalMicrophone()
+    }
+  }, 16)
+  resetSwitchAfterDelay(micOverride, 1500)
+}
+
+function toggleCamera(): void {
+  const target = !isCameraOn.value
+  cameraOverride.value = target ? 1 : 0
+  setTimeout((): void => {
+    if (target) {
+      const options = { isFront: deviceState.isFrontCamera.value } as OpenLocalCameraOptions
+      deviceState.openLocalCamera(options).then((): void => {
+        if (isVideo.value) setDefaultCallBeauty()
+      }).catch((): void => {
+        cameraOverride.value = -1
+      })
+    } else {
+      deviceState.closeLocalCamera()
+    }
+  }, 16)
+  resetSwitchAfterDelay(cameraOverride, 8000)
+}
+
+function flipCamera(): void {
+  const options = { isFront: !deviceState.isFrontCamera.value } as SwitchCameraOptions
+  deviceState.switchCamera(options)
+}
+
+function toggleBlur(): void {
+  const target = !blurOn.value
+  blurOn.value = target
+  callState.enableVirtualBackground(target)
+}
+
+function runButtonAction(event: any | null): void {
+  const key = getButtonKey(event)
+  if (key == CONTROL_KEY_MIC) toggleMic()
+  else if (key == CONTROL_KEY_SPEAKER) emit('speaker')
+  else if (key == CONTROL_KEY_CAMERA) toggleCamera()
+  else if (key == CONTROL_KEY_CAPTIONS) emit('toggle-captions')
+  else if (key == CONTROL_KEY_HANGUP) useCallLauncher().hangup()
+  else if (key == CONTROL_KEY_BLUR) toggleBlur()
+  else if (key == CONTROL_KEY_FLIP) flipCamera()
+  else if (key == CONTROL_KEY_EXPAND) emit('toggle-immersive')
+}
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

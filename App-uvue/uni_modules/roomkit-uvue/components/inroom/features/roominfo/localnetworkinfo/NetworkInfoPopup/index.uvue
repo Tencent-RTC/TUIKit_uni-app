@@ -1,0 +1,207 @@
+<template>
+  <RoomPopup :visible="isVisible" contentHeight="AUTO" @dismiss="hide">
+    <view class="network-info-popup">
+      <text class="network-info-popup__title">{{ statusTitle }}</text>
+
+      <view class="network-info-popup__metrics">
+        <view class="network-info-popup__metric network-info-popup__metric--first">
+          <text class="network-info-popup__metric-label">{{ t('RoomNetwork.Latency', null) }}</text>
+          <view class="network-info-popup__metric-line">
+            <text class="network-info-popup__metric-value" :class="metricClass(latencyValue.level)">{{ latencyValue.text }}</text>
+            <text class="network-info-popup__metric-unit">{{ t('RoomNetwork.UnitMs', null) }}</text>
+          </view>
+        </view>
+
+        <view class="network-info-popup__metric network-info-popup__metric--middle">
+          <view class="network-info-popup__metric-head">
+            <RoomIcon class="network-info-popup__metric-arrow" src="/uni_modules/roomkit-uvue/static/room_dir_up_tertiary.png" />
+            <text class="network-info-popup__metric-label network-info-popup__metric-label--spaced">{{ t('RoomNetwork.PacketLoss', null) }}</text>
+          </view>
+          <view class="network-info-popup__metric-line">
+            <text class="network-info-popup__metric-value" :class="metricClass(upLossValue.level)">{{ upLossValue.text }}</text>
+            <text class="network-info-popup__metric-unit">{{ t('RoomNetwork.UnitPercent', null) }}</text>
+          </view>
+        </view>
+
+        <view class="network-info-popup__metric network-info-popup__metric--last">
+          <view class="network-info-popup__metric-head">
+            <RoomIcon class="network-info-popup__metric-arrow" src="/uni_modules/roomkit-uvue/static/room_dir_down_tertiary.png" />
+            <text class="network-info-popup__metric-label network-info-popup__metric-label--spaced">{{ t('RoomNetwork.PacketLoss', null) }}</text>
+          </view>
+          <view class="network-info-popup__metric-line">
+            <text class="network-info-popup__metric-value" :class="metricClass(downLossValue.level)">{{ downLossValue.text }}</text>
+            <text class="network-info-popup__metric-unit">{{ t('RoomNetwork.UnitPercent', null) }}</text>
+          </view>
+        </view>
+      </view>
+    </view>
+  </RoomPopup>
+</template>
+
+<script setup lang="uts">
+import { ref, watch } from 'vue'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { NetworkQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+
+import RoomPopup from '@/uni_modules/roomkit-uvue/components/base/Popup/index.uvue'
+import {
+  LEVEL_OK,
+  LEVEL_WARN,
+  LEVEL_BAD,
+  DELAY_WARN_MAX,
+  DELAY_BAD_MAX,
+  LOSS_WARN_MAX,
+  LOSS_BAD_MAX,
+} from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import type { MetricView } from '@/uni_modules/roomkit-uvue/types/roomInfo'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+const { networkInfo } = useDeviceState()
+
+const isVisible = ref<boolean>(false)
+const statusTitle = ref<string>('')
+const latencyValue = ref<MetricView>({ text: '', level: LEVEL_OK } as MetricView)
+const upLossValue = ref<MetricView>({ text: '', level: LEVEL_OK } as MetricView)
+const downLossValue = ref<MetricView>({ text: '', level: LEVEL_OK } as MetricView)
+
+function show(): void {
+  isVisible.value = true
+}
+
+function hide(): void {
+  if (!isVisible.value) return
+  isVisible.value = false
+}
+
+
+function buildMetric(value: number, level: number): MetricView {
+  return { text: `${value}`, level: level } as MetricView
+}
+
+const metricClass = (level: number): string => {
+  if (level == LEVEL_WARN) return 'network-info-popup__metric-value--warn'
+  if (level == LEVEL_BAD) return 'network-info-popup__metric-value--bad'
+  return ''
+}
+
+function getLossLevel(loss: number): number {
+  if (loss >= LOSS_BAD_MAX) return LEVEL_BAD
+  if (loss >= LOSS_WARN_MAX) return LEVEL_WARN
+  return LEVEL_OK
+}
+
+watch(
+  (): UTSJSONObject | null => (isVisible.value ? networkInfo.value : null),
+  (info: UTSJSONObject | null) => {
+    if (info == null) return
+    const quality = info.getNumber('quality') ?? NetworkQualityValue.Unknown
+    const delay = info.getNumber('delay') ?? 0
+    const upLoss = info.getNumber('upLoss') ?? 0
+    const downLoss = info.getNumber('downLoss') ?? 0
+    if (quality == NetworkQualityValue.Excellent || quality == NetworkQualityValue.Good) statusTitle.value = t('RoomNetwork.Good', null)
+    else if (quality == NetworkQualityValue.Poor) statusTitle.value = t('RoomNetwork.Fair', null)
+    else if (quality == NetworkQualityValue.Bad || quality == NetworkQualityValue.VeryBad) statusTitle.value = t('RoomNetwork.Weak', null)
+    else statusTitle.value = t('RoomNetwork.Disconnected', null)
+    const delayLevel: number = delay >= DELAY_BAD_MAX ? LEVEL_BAD : (delay >= DELAY_WARN_MAX ? LEVEL_WARN : LEVEL_OK)
+    latencyValue.value = buildMetric(delay, delayLevel)
+    upLossValue.value = buildMetric(upLoss, getLossLevel(upLoss))
+    downLossValue.value = buildMetric(downLoss, getLossLevel(downLoss))
+  },
+  { immediate: true }
+)
+
+defineExpose({ show })
+</script>
+
+<style>
+.network-info-popup {
+  padding-top: 8rpx;
+  padding-right: 32rpx;
+  padding-bottom: 40rpx;
+  padding-left: 32rpx;
+  flex-direction: column;
+}
+
+.network-info-popup__title {
+  color: #1C1B1C;
+  font-size: 32rpx;
+  font-weight: 500;
+}
+
+.network-info-popup__metrics {
+  margin-top: 20rpx;
+  flex-direction: row;
+}
+
+.network-info-popup__metric {
+  flex: 1;
+  padding-top: 20rpx;
+  padding-right: 16rpx;
+  padding-bottom: 20rpx;
+  padding-left: 16rpx;
+  border-radius: 16rpx;
+  background-color: rgba(28, 27, 28, 0.06);
+  flex-direction: column;
+}
+
+.network-info-popup__metric--first {
+  margin-right: 8rpx;
+}
+
+.network-info-popup__metric--middle {
+  margin-left: 8rpx;
+  margin-right: 8rpx;
+}
+
+.network-info-popup__metric--last {
+  margin-left: 8rpx;
+}
+
+.network-info-popup__metric-head {
+  flex-direction: row;
+  align-items: center;
+}
+
+.network-info-popup__metric-arrow {
+  width: 16rpx;
+  height: 16rpx;
+  opacity: 0.72;
+}
+
+.network-info-popup__metric-label {
+  color: #8E8D8E;
+  font-size: 22rpx;
+}
+
+.network-info-popup__metric-label--spaced {
+  margin-left: 4rpx;
+}
+
+.network-info-popup__metric-line {
+  margin-top: 2rpx;
+  flex-direction: row;
+  align-items: flex-end;
+}
+
+.network-info-popup__metric-value {
+  color: #1C1B1C;
+  font-size: 28rpx;
+  font-weight: 500;
+}
+
+.network-info-popup__metric-value--warn {
+  color: #FF9F0A;
+}
+
+.network-info-popup__metric-value--bad {
+  color: #FF453A;
+}
+
+.network-info-popup__metric-unit {
+  margin-left: 4rpx;
+  color: #636263;
+  font-size: 22rpx;
+  font-weight: 500;
+}
+</style>

@@ -1,0 +1,177 @@
+import { RoomTypeValue, RoomStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import type { RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { ROOM_NAME_KEEP_TAIL, ROOM_NAME_ELLIPSIS, ROOM_PASSWORD_DIGITS } from '@/pages/room/constants/preRoom'
+
+export type RoomTypeOption = {
+  value: number
+  label: string
+}
+
+export type RoomStatusDisplay = {
+  text: string
+  isRunning: boolean
+}
+
+export type RoomScheduleGroup = {
+  title: string
+  rooms: RoomInfo[]
+}
+
+export const ROOM_TYPE_OPTIONS: RoomTypeOption[] = [
+  { value: RoomTypeValue.Standard, label: '会议' } as RoomTypeOption,
+  { value: RoomTypeValue.Webinar, label: '网络研讨会' } as RoomTypeOption,
+]
+
+const CHAR_CODE_ZERO: number = 48
+const CHAR_CODE_NINE: number = 57
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : `${n}`
+}
+
+function extractDigits(text: string): string {
+  let result = ''
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i) ?? 0
+    if (code >= CHAR_CODE_ZERO && code <= CHAR_CODE_NINE) {
+      result += text.charAt(i)
+    }
+  }
+  return result
+}
+
+export function formatRoomType(roomType: number | null = null): string {
+  const hit = ROOM_TYPE_OPTIONS.find((o: RoomTypeOption): boolean => o.value == roomType)
+  return hit != null ? hit.label : ROOM_TYPE_OPTIONS[0].label
+}
+
+export function formatDuration(minutes: number): string {
+  if (minutes <= 0) return '30分钟'
+  const h = Math.floor(minutes / 60)
+  const m = minutes % 60
+  if (h == 0) return `${m}分钟`
+  if (m == 0) return `${h}小时`
+  return `${h}小时${m}分钟`
+}
+
+export function formatFullDateTime(timestamp: number | null = null): string {
+  if (timestamp == null || timestamp <= 0) return ''
+  const d = new Date(timestamp!)
+  return `${d.getFullYear()}年${pad2(d.getMonth() + 1)}月${pad2(d.getDate())}日 ${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+export function formatFullDateTimeSec(seconds: number | null = null): string {
+  if (seconds == null || seconds <= 0) return ''
+  return formatFullDateTime(seconds! * 1000)
+}
+
+export function formatTime(timestamp: number | null = null): string {
+  if (timestamp == null || timestamp <= 0) return ''
+  const d = new Date(timestamp!)
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
+}
+
+export function formatTimeSec(seconds: number | null = null): string {
+  if (seconds == null || seconds <= 0) return ''
+  return formatTime(seconds! * 1000)
+}
+
+function isSameDay(a: Date, b: Date): boolean {
+  return a.getFullYear() == b.getFullYear() && a.getMonth() == b.getMonth() && a.getDate() == b.getDate()
+}
+
+export function formatDateGroupTitle(timestamp: number | null = null): string {
+  if (timestamp == null || timestamp <= 0) return ''
+  const d = new Date(timestamp!)
+  const today = new Date()
+
+  const tomorrow = new Date(today.getTime() + 24 * 60 * 60 * 1000)
+  const weekNames: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六']
+  const dateText = `${pad2(d.getMonth() + 1)}月${pad2(d.getDate())}日`
+
+  if (isSameDay(d, today)) return `今天 ${dateText}`
+  if (isSameDay(d, tomorrow)) return `明天 ${dateText}`
+  return `${dateText} ${weekNames[d.getDay()]}`
+}
+
+export function formatDateGroupTitleSec(seconds: number | null = null): string {
+  if (seconds == null || seconds <= 0) return ''
+  return formatDateGroupTitle(seconds! * 1000)
+}
+
+export function formatRoomIDDisplay(roomID: string): string {
+  const raw = extractDigits(roomID)
+  if (raw.length == 0) return roomID
+  const groups: string[] = []
+  for (let i = 0; i < raw.length; i += 3) {
+    groups.push(raw.substring(i, Math.min(i + 3, raw.length)))
+  }
+  return groups.join(' ')
+}
+
+export function truncateRoomNameDisplay(
+  name: string | null,
+  keepHead: number = 9
+): string {
+  const s: string = name == null ? '' : name!
+  const head = Math.max(0, Math.floor(keepHead))
+  const maxLen = head + ROOM_NAME_ELLIPSIS.length + ROOM_NAME_KEEP_TAIL
+  if (s.length <= maxLen) return s
+  return s.substring(0, head) + ROOM_NAME_ELLIPSIS + s.substring(s.length - ROOM_NAME_KEEP_TAIL)
+}
+
+export function formatRoomStatus(room: RoomInfo): RoomStatusDisplay {
+  const status = room.roomStatus
+  if (status != null && status == RoomStatusValue.Running) {
+    return { text: '进行中', isRunning: true } as RoomStatusDisplay
+  }
+  return { text: '未开始', isRunning: false } as RoomStatusDisplay
+}
+
+function generateNumericID(digits: number): string {
+  const min = Math.pow(10, digits - 1)
+  const max = Math.pow(10, digits) - 1
+  const raw = Math.floor(Math.random() * (max - min + 1)) + min
+  const safe = Math.abs(Math.trunc(raw))
+  const onlyDigits = extractDigits(`${safe}`)
+
+  if (onlyDigits.length == digits) return onlyDigits
+  if (onlyDigits.length > digits) {
+    const cut = onlyDigits.substring(0, digits)
+    return cut.charAt(0) == '0' ? `1${cut.substring(1)}` : cut
+  }
+  return onlyDigits.padEnd(digits, '0')
+}
+
+export function generateRoomPassword(): string {
+  return generateNumericID(ROOM_PASSWORD_DIGITS)
+}
+
+export function getDefaultStartTime(): number {
+  const now = new Date()
+  now.setSeconds(0)
+  now.setMilliseconds(0)
+  const minutes = now.getMinutes()
+  const delta = minutes < 30 ? 30 - minutes : 60 - minutes
+  return now.getTime() + delta * 60 * 1000
+}
+
+export function groupRoomsByDate(rooms: RoomInfo[]): RoomScheduleGroup[] {
+  const sorted = rooms.slice().sort(
+    (a: RoomInfo, b: RoomInfo): number => (a.scheduledStartTime ?? 0) - (b.scheduledStartTime ?? 0)
+  )
+  const groups: RoomScheduleGroup[] = []
+  const indexMap = new Map<string, number>()
+
+  for (const room of sorted) {
+    const title = formatDateGroupTitleSec(room.scheduledStartTime)
+    const existing = indexMap.get(title)
+    if (existing == null) {
+      indexMap.set(title, groups.length)
+      groups.push({ title: title, rooms: [room] } as RoomScheduleGroup)
+    } else {
+      groups[existing!].rooms.push(room)
+    }
+  }
+  return groups
+}

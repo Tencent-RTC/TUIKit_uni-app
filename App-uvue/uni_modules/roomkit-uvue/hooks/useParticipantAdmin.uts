@@ -1,0 +1,360 @@
+import { computed, ref, type ComputedRef, type Ref } from 'vue'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import {
+  ParticipantUserOptions,
+  UpdateParticipantNameCardOptions,
+  ParticipantDeviceOptions,
+  DisableUserMessageOptions,
+  InviteToOpenDeviceOptions,
+  DisableAllDevicesOptions,
+} from '@/uni_modules/tuikit-atomicx-uvue/state/room/interface/roomParticipant'
+import { RoomParticipant, ParticipantRoleValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { RoomUser } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { DeviceStatusValue, DeviceTypeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { showToast } from '@/uni_modules/tuikit-atomicx-uvue/utils/toast'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+import { getParticipantDisplayName } from '@/uni_modules/roomkit-uvue/utils/displayName'
+import { canManageRole, isManagerRole } from '@/uni_modules/roomkit-uvue/utils/permission'
+import { enableMicrophone, enableCamera } from '@/uni_modules/roomkit-uvue/hooks/useLocalDevice'
+import { promptOpenSettings } from '@/uni_modules/tuikit-atomicx-uvue/utils/localDeviceControl'
+import { isPermissionPermanentlyDenied } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import {
+  INVITE_TIMEOUT,
+  MICROPHONE_ON_ICON,
+  MICROPHONE_OFF_ICON,
+  CAMERA_ON_ICON,
+  CAMERA_OFF_ICON,
+  RENAME_ICON,
+  TRANSFER_OWNER_ICON,
+  SET_ADMIN_ICON,
+  REVOKE_ADMIN_ICON,
+  KICK_DANGER_ICON,
+  CHAT_ICON,
+  CHAT_OFF_ICON,
+} from '@/uni_modules/roomkit-uvue/constants/participants'
+import type { ActionItem, ConfirmDialogOptions } from '@/uni_modules/roomkit-uvue/types/participants'
+
+export type ParticipantAdminCallbacks = {
+  requestConfirm: (options: ConfirmDialogOptions) => void
+}
+
+export type UseParticipantAdminReturn = {
+  renameText: Ref<string>
+  actionItems: ComputedRef<ActionItem[]>
+  canManageTarget: () => boolean
+  isConfirmValid: () => boolean
+  showActions: (target: RoomParticipant) => boolean
+}
+
+export function useParticipantAdmin(callbacks: ParticipantAdminCallbacks): UseParticipantAdminReturn {
+  const participantStore = useRoomParticipantState()
+  const localParticipant = participantStore.localParticipant
+  const participantList = participantStore.participantList
+  const messageDisabledUserList = participantStore.messageDisabledUserList
+  const deviceStore = useDeviceState()
+  const { currentRoom } = useRoomState()
+
+  const targetUserID = ref<string>('')
+  const renameText = ref<string>('')
+
+  const targetParticipant = computed<RoomParticipant | null>((): RoomParticipant | null => {
+    return participantList.value.find((participant: RoomParticipant): boolean => participant.userID == targetUserID.value)
+  })
+
+  let confirmDialogIsValid: () => boolean = (): boolean => false
+
+  const canManageTarget = (): boolean => {
+    const local = localParticipant.value
+    const target = targetParticipant.value
+    if (local == null || target == null) return false
+    return target.userID == local.userID || canManageRole(local.role, target.role)
+  }
+
+  function requestConfirm(options: ConfirmDialogOptions): void {
+    const isValid = options.isValid
+    const fallback: () => boolean = canManageTarget
+    confirmDialogIsValid = isValid != null ? isValid : fallback
+    callbacks.requestConfirm(options)
+  }
+
+  async function toggleSelfMicrophone(microphoneOn: boolean): Promise<void> {
+    try {
+      if (microphoneOn) {
+        await participantStore.muteMicrophone()
+        return
+      }
+      const local = localParticipant.value
+      if (currentRoom.value?.isAllMicrophoneDisabled == true && local != null && !isManagerRole(local.role)) {
+        showToast(t('Device.AllMicDisabled', null))
+        return
+      }
+      if (!(await enableMicrophone()) && isPermissionPermanentlyDenied('microphone')) {
+        promptOpenSettings('microphone')
+      }
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  async function toggleSelfCamera(cameraOn: boolean): Promise<void> {
+    try {
+      if (cameraOn) {
+        deviceStore.closeLocalCamera()
+        return
+      }
+      const local = localParticipant.value
+      if (currentRoom.value?.isAllCameraDisabled == true && local != null && !isManagerRole(local.role)) {
+        showToast(t('Device.AllCamDisabled', null))
+        return
+      }
+      if (!(await enableCamera()) && isPermissionPermanentlyDenied('camera')) {
+        promptOpenSettings('camera')
+      }
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  async function toggleParticipantDevice(target: RoomParticipant, deviceType: number, on: boolean): Promise<void> {
+    try {
+      const isMicrophone = deviceType == DeviceTypeValue.Microphone
+      if (on) {
+        await participantStore.closeParticipantDevice({ userID: target.userID, device: deviceType } as ParticipantDeviceOptions)
+        showToast(t(isMicrophone ? 'Participants.MuteDone' : 'Participants.CamStopDone', { name: getParticipantDisplayName(target) }))
+      } else {
+        showToast(t(isMicrophone ? 'Participants.MicRequested' : 'Participants.CamRequested', { name: getParticipantDisplayName(target) }))
+        await participantStore.inviteToOpenDevice({
+          userID: target.userID,
+          device: deviceType,
+          timeout: INVITE_TIMEOUT,
+        } as InviteToOpenDeviceOptions)
+      }
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  async function toggleParticipantChat(target: RoomParticipant, chatMuted: boolean): Promise<void> {
+    try {
+      await participantStore.disableUserMessage({ userID: target.userID, disable: !chatMuted } as DisableUserMessageOptions)
+      showToast(t(chatMuted ? 'Participants.UnmuteChatDone' : 'Participants.MuteChatDone', { name: getParticipantDisplayName(target) }))
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  async function setParticipantAdmin(target: RoomParticipant): Promise<void> {
+    try {
+      await participantStore.setAdmin({ userID: target.userID } as ParticipantUserOptions)
+      showToast(t('Participants.SetAdminDone', { name: getParticipantDisplayName(target) }))
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  async function revokeParticipantAdmin(target: RoomParticipant): Promise<void> {
+    try {
+      await participantStore.revokeAdmin({ userID: target.userID } as ParticipantUserOptions)
+      showToast(t('Participants.RevokeAdminDone', { name: getParticipantDisplayName(target) }))
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  async function updateParticipantName(target: RoomParticipant): Promise<void> {
+    const name = renameText.value.trim()
+    if (name.length == 0) return
+    try {
+      await participantStore.updateParticipantNameCard({ userID: target.userID, nameCard: name } as UpdateParticipantNameCardOptions)
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  async function transferOwnerTo(target: RoomParticipant): Promise<void> {
+    try {
+      await participantStore.transferOwner({ userID: target.userID } as ParticipantUserOptions)
+      showToast(t('Participants.TransferOwnerDone', { name: getParticipantDisplayName(target) }))
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  async function kickParticipant(target: RoomParticipant): Promise<void> {
+    try {
+      await participantStore.kickUser({ userID: target.userID } as ParticipantUserOptions)
+      showToast(t('Participants.KickDone', { name: getParticipantDisplayName(target) }))
+    } catch (error: any) {
+      showSdkError(error)
+    }
+  }
+
+  function showRenameDialog(target: RoomParticipant): void {
+    renameText.value = getParticipantDisplayName(target)
+    requestConfirm({
+      title: t('Participants.Rename', null),
+      message: t('Participants.RenameDesc', null),
+      confirmText: t('Participants.Confirm', null),
+      hasContentView: true,
+      onConfirm: (): void => {
+        updateParticipantName(target)
+      },
+    } as ConfirmDialogOptions)
+  }
+
+  const dividerItem: ActionItem = { isDivider: true, iconSrc: '', label: '', isDanger: false, onClick: noop } as ActionItem
+
+  function createActionItem(iconSrc: string, label: string, onClick: () => void, isDanger: boolean = false): ActionItem {
+    return { isDivider: false, iconSrc: iconSrc, label: label, isDanger: isDanger, onClick: onClick } as ActionItem
+  }
+
+  function buildSelfActionItems(target: RoomParticipant): ActionItem[] {
+    const microphoneOn = target.microphoneStatus == DeviceStatusValue.ON
+    const cameraOn = target.cameraStatus == DeviceStatusValue.ON
+    return [
+      createActionItem(
+        microphoneOn ? MICROPHONE_ON_ICON : MICROPHONE_OFF_ICON,
+        t(microphoneOn ? 'Participants.MicClose' : 'Participants.MicOpen', null),
+        (): void => {
+          toggleSelfMicrophone(microphoneOn)
+        }
+      ),
+      createActionItem(
+        cameraOn ? CAMERA_ON_ICON : CAMERA_OFF_ICON,
+        t(cameraOn ? 'Participants.CamClose' : 'Participants.CamOpen', null),
+        (): void => {
+          toggleSelfCamera(cameraOn)
+        }
+      ),
+      createActionItem(RENAME_ICON, t('Participants.Rename', null), (): void => {
+        showRenameDialog(target)
+      }),
+    ] as ActionItem[]
+  }
+
+  function buildMediaActionItems(target: RoomParticipant): ActionItem[] {
+    const microphoneOn = target.microphoneStatus == DeviceStatusValue.ON
+    const cameraOn = target.cameraStatus == DeviceStatusValue.ON
+    const chatMuted = messageDisabledUserList.value.some((user: RoomUser): boolean => user.userID == target.userID)
+    return [
+      createActionItem(
+        microphoneOn ? MICROPHONE_ON_ICON : MICROPHONE_OFF_ICON,
+        t(microphoneOn ? 'Participants.AudioDisable' : 'Participants.AudioAllow', null),
+        (): void => {
+          toggleParticipantDevice(target, DeviceTypeValue.Microphone, microphoneOn)
+        }
+      ),
+      createActionItem(
+        cameraOn ? CAMERA_ON_ICON : CAMERA_OFF_ICON,
+        t(cameraOn ? 'Participants.VideoDisable' : 'Participants.VideoAllow', null),
+        (): void => {
+          toggleParticipantDevice(target, DeviceTypeValue.Camera, cameraOn)
+        }
+      ),
+      createActionItem(
+        chatMuted ? CHAT_ICON : CHAT_OFF_ICON,
+        t(chatMuted ? 'Participants.ChatUnmute' : 'Participants.ChatMute', null),
+        (): void => {
+          toggleParticipantChat(target, chatMuted)
+        }
+      ),
+    ] as ActionItem[]
+  }
+
+  function buildManageActionItems(target: RoomParticipant, local: RoomParticipant): ActionItem[] {
+    const items: ActionItem[] = [
+      createActionItem(RENAME_ICON, t('Participants.Rename', null), (): void => {
+        showRenameDialog(target)
+      }),
+    ]
+    if (local.role == ParticipantRoleValue.Owner) {
+      items.push(
+        createActionItem(TRANSFER_OWNER_ICON, t('Participants.TransferOwner', null), (): void => {
+          requestConfirm({
+            title: t('Participants.TransferOwner', null),
+            message: t('Participants.TransferOwnerMessage', { name: getParticipantDisplayName(target) }),
+            confirmText: t('Participants.TransferOwnerConfirm', null),
+            onConfirm: (): void => {
+              transferOwnerTo(target)
+            },
+            isValid: (): boolean => {
+              const currentLocal = localParticipant.value
+              return currentLocal != null && currentLocal.role == ParticipantRoleValue.Owner && canManageTarget()
+            },
+          } as ConfirmDialogOptions)
+        })
+      )
+      if (target.role == ParticipantRoleValue.GeneralUser) {
+        items.push(
+          createActionItem(SET_ADMIN_ICON, t('Participants.SetAdmin', null), (): void => {
+            setParticipantAdmin(target)
+          })
+        )
+      }
+      if (target.role == ParticipantRoleValue.Admin) {
+        items.push(
+          createActionItem(REVOKE_ADMIN_ICON, t('Participants.RevokeAdmin', null), (): void => {
+            revokeParticipantAdmin(target)
+          })
+        )
+      }
+      items.push(dividerItem)
+    }
+    buildMediaActionItems(target).forEach((item: ActionItem) => {
+      items.push(item)
+    })
+    items.push(dividerItem)
+    items.push(
+      createActionItem(
+        KICK_DANGER_ICON,
+        t('Participants.Kick', null),
+        (): void => {
+          requestConfirm({
+            title: t('Participants.Notification', null),
+            message: t('Participants.KickMessage', { name: getParticipantDisplayName(target) }),
+            confirmText: t('Participants.KickConfirm', null),
+            isDanger: true,
+            onConfirm: (): void => {
+              kickParticipant(target)
+            },
+          } as ConfirmDialogOptions)
+        },
+        true
+      )
+    )
+    return items
+  }
+
+  const actionItems = computed<ActionItem[]>((): ActionItem[] => {
+    const local = localParticipant.value
+    const target = targetParticipant.value
+    if (local == null || target == null) return [] as ActionItem[]
+    return target.userID == local.userID ? buildSelfActionItems(target) : buildManageActionItems(target, local)
+  })
+
+  const showActions = (target: RoomParticipant): boolean => {
+    targetUserID.value = target.userID
+    return canManageTarget()
+  }
+
+  return {
+    renameText: renameText,
+    actionItems: actionItems,
+    canManageTarget: canManageTarget,
+    isConfirmValid: (): boolean => confirmDialogIsValid(),
+    showActions: showActions,
+  } as UseParticipantAdminReturn
+}
+
+export async function setAllDevicesDisabled(device: number, disable: boolean, messageKey: string): Promise<void> {
+  try {
+    await useRoomParticipantState().disableAllDevices({ device: device, disable: disable } as DisableAllDevicesOptions)
+    showToast(t(messageKey, null))
+  } catch (error: any) {
+    showSdkError(error)
+  }
+}

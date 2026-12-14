@@ -1,0 +1,262 @@
+<template>
+  <view
+    v-if="isRendered"
+    class="room-popup"
+    :style="(isShown ? 'opacity: 1;' : '') + ' pointer-events: ' + (isShown ? 'auto' : 'none') + ';'"
+    @touchstart.stop="noop"
+    @touchmove.stop="noop"
+    @touchend.stop="handleMaskTouchEnd"
+    @touchcancel.stop="handleMaskTouchEnd"
+  >
+    <view
+      class="room-popup__panel"
+      :style="panelStyle"
+      @tap.stop="noop"
+      @touchstart.stop="handlePanelTouchStart"
+      @touchmove.stop="handlePanelTouchMove"
+      @touchend.stop="handlePanelTouchEnd"
+      @touchcancel.stop="handlePanelTouchEnd"
+    >
+      <view v-if="showsHandleBar" class="room-popup__handle-area" :style="handleAreaStyle">
+        <view class="room-popup__handle"></view>
+      </view>
+      <view class="room-popup__content" :style="contentStyle">
+        <slot></slot>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, nextTick, onUnmounted } from 'vue'
+import {
+  DEFAULT_HEIGHT_FRACTION,
+  MAX_HEIGHT_FRACTION,
+  DRAG_DISMISS_DISTANCE_PX,
+  DRAG_DISMISS_VELOCITY_PX_PER_S,
+  DRAG_SETTLE_DURATION_MS,
+  POPUP_ANIM_DURATION_MS,
+  HANDLE_AREA_HEIGHT_RPX,
+  DEFAULT_PANEL_BORDER_WIDTH_RPX,
+} from '@/uni_modules/roomkit-uvue/constants/base'
+import type { ContentHeight, DismissReason } from '@/uni_modules/roomkit-uvue/constants/base'
+import type { Timer } from '@/uni_modules/roomkit-uvue/types/base'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import { applyBottomWindowInsets } from '@/uni_modules/roomkit-uvue/utils/windowInsets'
+
+const props = withDefaults(
+  defineProps<{
+    visible?: boolean
+    contentHeight?: ContentHeight
+    heightFraction?: number
+    showsHandleBar?: boolean
+    panelBackgroundColor?: string
+    panelBorderWidth?: number
+    panelBorderColor?: string
+  }>(),
+  {
+    visible: false,
+    contentHeight: 'FILL',
+    heightFraction: DEFAULT_HEIGHT_FRACTION,
+    showsHandleBar: true,
+    panelBackgroundColor: '',
+    panelBorderWidth: DEFAULT_PANEL_BORDER_WIDTH_RPX,
+    panelBorderColor: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'dismiss', reason: DismissReason): void
+}>()
+
+const STYLE_PRECISION = 100
+const DRAG_SLOP_PX = 10
+
+const isRendered = ref<boolean>(false)
+const isShown = ref<boolean>(false)
+const panelOffsetPx = ref<number>(uni.getSystemInfoSync().windowHeight)
+const panelTransitionMs = ref<number>(0)
+
+let dragStartX = 0
+let dragStartY = 0
+let isDragging = false
+let dragOffsetPx = 0
+let dragVelocityPxPerS = 0
+let lastMoveY = 0
+let lastMoveAtMs = 0
+let hideTimer: Timer = null
+
+function toPxString(pxValue: number): string {
+  const rounded = Math.round(pxValue * STYLE_PRECISION) / STYLE_PRECISION
+  return rounded.toString() + 'px'
+}
+
+function hideKeyboard(): void {
+  uni.hideKeyboard()
+}
+
+function clearHideTimer(): void {
+  if (hideTimer == null) return
+  clearTimeout(hideTimer!)
+  hideTimer = null
+}
+
+function applyPanelOffset(offsetPx: number, durationMs: number): void {
+  panelTransitionMs.value = durationMs
+  panelOffsetPx.value = offsetPx
+}
+
+// 遮罩上的任何手势（点击、滑动）结束都关闭；面板上的触摸已在面板节点拦住，不会走到这里
+function handleMaskTouchEnd(): void {
+  if (props.visible) emit('dismiss', 'MASK')
+}
+
+function handlePanelTouchStart(event: TouchEvent): void {
+  hideKeyboard()
+  if (event.touches.length == 0) return
+  dragStartX = event.touches[0].screenX
+  dragStartY = event.touches[0].screenY
+  dragOffsetPx = 0
+  dragVelocityPxPerS = 0
+  lastMoveY = dragStartY
+  lastMoveAtMs = Date.now()
+  isDragging = false
+}
+
+// 只有向下且以竖向为主的滑动才算拖拽，横向滑动和点击不受影响
+function handlePanelTouchMove(event: TouchEvent): void {
+  if (event.touches.length == 0) return
+  const touch = event.touches[0]
+  if (!isDragging) {
+    const dy = touch.screenY - dragStartY
+    const dx = touch.screenX - dragStartX
+    if (dy <= DRAG_SLOP_PX || dy <= Math.abs(dx)) return
+    isDragging = true
+    dragStartY = touch.screenY
+    lastMoveY = touch.screenY
+    lastMoveAtMs = Date.now()
+  }
+  const nowMs = Date.now()
+  if (nowMs > lastMoveAtMs) {
+    dragVelocityPxPerS = ((touch.screenY - lastMoveY) / (nowMs - lastMoveAtMs)) * 1000
+    lastMoveY = touch.screenY
+    lastMoveAtMs = nowMs
+  }
+  const offsetPx = Math.max(0, touch.screenY - dragStartY)
+  if (offsetPx == dragOffsetPx) return
+  dragOffsetPx = offsetPx
+  applyPanelOffset(offsetPx, 0)
+}
+
+function handlePanelTouchEnd(): void {
+  if (!isDragging) return
+  isDragging = false
+  const shouldDismiss = dragOffsetPx > DRAG_DISMISS_DISTANCE_PX || dragVelocityPxPerS > DRAG_DISMISS_VELOCITY_PX_PER_S
+  dragOffsetPx = 0
+  if (shouldDismiss) {
+    emit('dismiss', 'DRAG')
+    return
+  }
+  applyPanelOffset(0, DRAG_SETTLE_DURATION_MS)
+}
+
+const panelStyle = computed<string>((): string => {
+  let style = 'padding-bottom: ' + toPxString(applyBottomWindowInsets()) + ';'
+    + ' border-width: ' + toPxString(rpxToPx(props.panelBorderWidth)) + ';'
+    + ' transform: translateY(' + toPxString(panelOffsetPx.value) + ');'
+    + ' transition-duration: ' + panelTransitionMs.value.toString() + 'ms;'
+  if (props.panelBackgroundColor.length > 0) style = style + ' background-color: ' + props.panelBackgroundColor + ';'
+  if (props.panelBorderColor.length > 0) style = style + ' border-color: ' + props.panelBorderColor + ';'
+  return style
+})
+
+const handleAreaStyle = computed<string>((): string => {
+  return 'height: ' + toPxString(rpxToPx(HANDLE_AREA_HEIGHT_RPX)) + ';'
+})
+
+const contentStyle = computed<string>((): string => {
+  const displayHeightPx = uni.getSystemInfoSync().windowHeight
+  const maxHeightPx = displayHeightPx * MAX_HEIGHT_FRACTION
+  if (props.contentHeight == 'AUTO') return 'max-height: ' + toPxString(maxHeightPx) + ';'
+  return 'height: ' + toPxString(Math.min(displayHeightPx * props.heightFraction, maxHeightPx)) + ';'
+})
+
+watch(
+  (): boolean => props.visible,
+  (isVisible: boolean) => {
+    if (isVisible) {
+      clearHideTimer()
+      if (!isRendered.value) {
+        isRendered.value = true
+        nextTick(() => {
+          if (!props.visible) return
+          isShown.value = true
+          applyPanelOffset(0, POPUP_ANIM_DURATION_MS)
+        })
+      } else if (props.visible) {
+        isShown.value = true
+        applyPanelOffset(0, POPUP_ANIM_DURATION_MS)
+      }
+    } else if (isRendered.value) {
+      clearHideTimer()
+      isShown.value = false
+      applyPanelOffset(uni.getSystemInfoSync().windowHeight, POPUP_ANIM_DURATION_MS)
+      hideTimer = setTimeout(() => {
+        hideTimer = null
+      }, POPUP_ANIM_DURATION_MS)
+    }
+  },
+  { immediate: true }
+)
+
+onUnmounted(() => {
+  clearHideTimer()
+})
+</script>
+
+<style>
+.room-popup {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 9998;
+  background-color: rgba(20, 19, 20, 0.32);
+  opacity: 0;
+  transition-property: opacity;
+  transition-duration: 250ms;
+  transition-timing-function: ease;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.room-popup__panel {
+  background-color: #FFFFFF;
+  border-top-left-radius: 32rpx;
+  border-top-right-radius: 32rpx;
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.10);
+  flex-direction: column;
+  transition-property: transform;
+  transition-duration: 250ms;
+  transition-timing-function: ease-out;
+}
+
+.room-popup__handle-area {
+  align-items: center;
+  justify-content: center;
+}
+
+.room-popup__handle {
+  width: 72rpx;
+  height: 8rpx;
+  border-radius: 999rpx;
+  background-color: rgba(28, 27, 28, 0.18);
+}
+
+.room-popup__content {
+  flex-direction: column;
+}
+</style>

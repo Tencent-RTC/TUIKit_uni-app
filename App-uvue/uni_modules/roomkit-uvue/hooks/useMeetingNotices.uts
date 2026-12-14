@@ -1,0 +1,113 @@
+import { ref, nextTick, onMounted, onUnmounted, type Ref } from 'vue'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import {
+  RoomParticipantEvent,
+  RoomParticipantEventHandler,
+  RoomParticipantEventPayload,
+} from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { getUserDisplayName } from '@/uni_modules/roomkit-uvue/utils/displayName'
+import { DEVICE_CLOSED_KEYS, ALL_DEVICES_DISABLED_KEYS } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+
+type ParticipantEventBinding = {
+  event: RoomParticipantEvent
+  handler: RoomParticipantEventHandler
+}
+
+export type MeetingNoticesApi = {
+  isToastVisible: Ref<boolean>
+  toastText: Ref<string>
+  show: (key: string, params: UTSJSONObject | null) => void
+}
+
+export function useMeetingNotices(): MeetingNoticesApi {
+  const participantStore = useRoomParticipantState()
+  const loginUserInfo = useLoginState().loginUserInfo
+  const isToastVisible = ref<boolean>(false)
+  const toastText = ref<string>('')
+
+  // 必须是 const 箭头：作为返回值里的函数值使用时，function 声明编译成类方法无法赋值
+  const show = (key: string, params: UTSJSONObject | null): void => {
+    toastText.value = t(key, params)
+    isToastVisible.value = false
+    nextTick(() => {
+      isToastVisible.value = true
+    })
+  }
+
+  function isLocal(userID: string): boolean {
+    if (userID.trim().length == 0) return false
+    const localUserID = participantStore.localParticipant.value?.userID ?? ''
+    if (localUserID.length > 0) return userID == localUserID
+    return userID == (loginUserInfo.value?.userID ?? '')
+  }
+
+  const handleAdminSet: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    if (payload.userInfo != null && isLocal(payload.userInfo.userID)) show('MeetingView.BecomeAdmin', null)
+  }
+
+  const handleAdminRevoked: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    if (payload.userInfo != null && isLocal(payload.userInfo.userID)) show('MeetingView.AdminRevoked', null)
+  }
+
+  const handleOwnerChanged: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    if (payload.userInfo != null && isLocal(payload.userInfo.userID)) show('MeetingView.BecomeOwner', null)
+  }
+
+  const handleParticipantDeviceClosed: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    const device = payload.device
+    if (device == null) return
+    const key = DEVICE_CLOSED_KEYS.get(device)
+    if (key == null) return
+    const nameParams: UTSJSONObject = { name: getUserDisplayName(payload.operator) }
+    show(key, nameParams)
+  }
+
+  const handleUserMessageDisabled: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    show(payload.disable == true ? 'MeetingView.MessageMuted' : 'MeetingView.MessageUnmuted', null)
+  }
+
+  const handleAllDevicesDisabled: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    const device = payload.device
+    const operator = payload.operator
+    if (device == null || operator == null) return
+    const keys = ALL_DEVICES_DISABLED_KEYS.get(device)
+    if (keys == null || isLocal(operator.userID)) return
+    show(payload.disable == true ? keys[0] : keys[1], null)
+  }
+
+  const handleAllMessagesDisabled: RoomParticipantEventHandler = (payload: RoomParticipantEventPayload): void => {
+    const operator = payload.operator
+    if (operator != null && isLocal(operator.userID)) return
+    show(payload.disable == true ? 'MeetingView.AllMessagesDisabled' : 'MeetingView.AllMessagesEnabled', null)
+  }
+
+  const bindings: ParticipantEventBinding[] = [
+    { event: RoomParticipantEvent.onAdminSet, handler: handleAdminSet } as ParticipantEventBinding,
+    { event: RoomParticipantEvent.onAdminRevoked, handler: handleAdminRevoked } as ParticipantEventBinding,
+    { event: RoomParticipantEvent.onOwnerChanged, handler: handleOwnerChanged } as ParticipantEventBinding,
+    { event: RoomParticipantEvent.onParticipantDeviceClosed, handler: handleParticipantDeviceClosed } as ParticipantEventBinding,
+    { event: RoomParticipantEvent.onUserMessageDisabled, handler: handleUserMessageDisabled } as ParticipantEventBinding,
+    { event: RoomParticipantEvent.onAllDevicesDisabled, handler: handleAllDevicesDisabled } as ParticipantEventBinding,
+    { event: RoomParticipantEvent.onAllMessagesDisabled, handler: handleAllMessagesDisabled } as ParticipantEventBinding,
+  ]
+
+  onMounted(() => {
+    bindings.forEach((binding: ParticipantEventBinding) => {
+      participantStore.subscribeEvent(binding.event, binding.handler)
+    })
+  })
+
+  onUnmounted(() => {
+    bindings.forEach((binding: ParticipantEventBinding) => {
+      participantStore.unsubscribeEvent(binding.event, binding.handler)
+    })
+  })
+
+  return {
+    isToastVisible: isToastVisible,
+    toastText: toastText,
+    show: show,
+  } as MeetingNoticesApi
+}

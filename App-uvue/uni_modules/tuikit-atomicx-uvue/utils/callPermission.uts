@@ -1,0 +1,182 @@
+import { registerLocale, t } from '../i18n/index.uts'
+import {
+  ensureAndroidPermission,
+  hasRequestedPermission,
+  isMediaPermissionDenied,
+  markPermissionRequested
+} from './permission.uts'
+
+const callPermissionZhCN: Map<string, string> = new Map<string, string>()
+callPermissionZhCN.set('cp.microphone', '麦克风')
+callPermissionZhCN.set('cp.camera', '摄像头')
+callPermissionZhCN.set('cp.listSeparator', '和')
+callPermissionZhCN.set('cp.dialogMessage', '通话需要{permissions}权限，请在系统设置中开启')
+callPermissionZhCN.set('cp.dialogTitle', '权限提示')
+callPermissionZhCN.set('cp.goToSettings', '去开启')
+callPermissionZhCN.set('cp.maybeLater', '以后再说')
+callPermissionZhCN.set('cp.microphoneRequired', '需要麦克风权限才能开启麦克风')
+callPermissionZhCN.set('cp.cameraRequired', '需要摄像头权限才能开启摄像头')
+
+const callPermissionEn: Map<string, string> = new Map<string, string>()
+callPermissionEn.set('cp.microphone', 'microphone')
+callPermissionEn.set('cp.camera', 'camera')
+callPermissionEn.set('cp.listSeparator', ' and ')
+callPermissionEn.set('cp.dialogMessage', 'Calls require {permissions} permission. Please enable it in system settings')
+callPermissionEn.set('cp.dialogTitle', 'Permission required')
+callPermissionEn.set('cp.goToSettings', 'Enable')
+callPermissionEn.set('cp.maybeLater', 'Not now')
+callPermissionEn.set('cp.microphoneRequired', 'Microphone permission is required')
+callPermissionEn.set('cp.cameraRequired', 'Camera permission is required')
+
+registerLocale(callPermissionZhCN, callPermissionEn)
+
+type PermissionCheckResult = {
+  missing: string[]
+  preDenied: string[]
+}
+
+let permissionChecking: boolean = false
+let permissionSessionSeq: number = 0
+const shownPermissionDialogs: Map<string, boolean> = new Map<string, boolean>()
+
+function newPermissionSession(): string {
+  permissionSessionSeq += 1
+  return 'outgoing-' + Date.now().toString() + '-' + permissionSessionSeq.toString()
+}
+
+const PERMISSION_LABEL_KEYS: Map<string, string> = new Map<string, string>()
+PERMISSION_LABEL_KEYS.set('microphone', 'cp.microphone')
+PERMISSION_LABEL_KEYS.set('camera', 'cp.camera')
+
+const LEGACY_PERMISSION_NAMES: Map<string, string> = new Map<string, string>()
+LEGACY_PERMISSION_NAMES.set('麦克风', 'microphone')
+LEGACY_PERMISSION_NAMES.set('摄像头', 'camera')
+
+const PERMISSION_RECORD_AUDIO: string = 'android.permission.RECORD_AUDIO'
+const PERMISSION_CAMERA: string = 'android.permission.CAMERA'
+const MEDIA_TYPE_VIDEO: number = 1
+
+function resolvePermissionLabel(name: string): string {
+  const legacy = LEGACY_PERMISSION_NAMES.get(name)
+  const kind = legacy == null ? name : legacy!
+  const labelKey = PERMISSION_LABEL_KEYS.get(kind)
+  return labelKey == null ? kind : t(labelKey!)
+}
+
+function isAndroidPlatform(): boolean {
+  try {
+    return uni.getSystemInfoSync().platform == 'android'
+  } catch (e) {
+    return false
+  }
+}
+
+export function clearPermissionCache(): void {
+  shownPermissionDialogs.clear()
+}
+
+async function checkCallPermissionsDetailed(mediaType: number): Promise<PermissionCheckResult> {
+  const missing: string[] = []
+  const preDenied: string[] = []
+  if (isAndroidPlatform()) {
+    const micRequested = hasRequestedPermission(PERMISSION_RECORD_AUDIO)
+    const micResult = await ensureAndroidPermission(PERMISSION_RECORD_AUDIO)
+    if (micResult != 1) {
+      missing.push('microphone')
+      if (micRequested) preDenied.push('microphone')
+      markPermissionRequested(PERMISSION_RECORD_AUDIO)
+    }
+    if (mediaType == MEDIA_TYPE_VIDEO) {
+      const cameraRequested = hasRequestedPermission(PERMISSION_CAMERA)
+      const cameraResult = await ensureAndroidPermission(PERMISSION_CAMERA)
+      if (cameraResult != 1) {
+        missing.push('camera')
+        if (cameraRequested) preDenied.push('camera')
+        markPermissionRequested(PERMISSION_CAMERA)
+      }
+    }
+  } else {
+    if (isMediaPermissionDenied('microphone')) {
+      missing.push('microphone')
+      preDenied.push('microphone')
+    }
+    if (mediaType == MEDIA_TYPE_VIDEO && isMediaPermissionDenied('camera')) {
+      missing.push('camera')
+      preDenied.push('camera')
+    }
+  }
+  return { missing, preDenied } as PermissionCheckResult
+}
+
+export async function checkCallPermissions(mediaType: number): Promise<string[]> {
+  const result = await checkCallPermissionsDetailed(mediaType)
+  return result.missing
+}
+
+export function showPermissionDialog(missingPermissions: string[]): Promise<string> {
+  return new Promise<string>((resolve) => {
+    const labels: string[] = []
+    missingPermissions.forEach((item: string) => {
+      labels.push(resolvePermissionLabel(item))
+    })
+    uni.showModal({
+      title: t('cp.dialogTitle'),
+      content: t('cp.dialogMessage', { permissions: labels.join(t('cp.listSeparator')) }),
+      confirmText: t('cp.goToSettings'),
+      cancelText: t('cp.maybeLater'),
+      success: (res) => {
+        if (res.confirm) {
+          const options = {} as OpenAppAuthorizeSettingOptions
+          uni.openAppAuthorizeSetting(options)
+          resolve('settings')
+        } else {
+          resolve('cancel')
+        }
+      },
+      fail: () => {
+        resolve('cancel')
+      },
+    })
+  })
+}
+
+export async function checkCallPermissionWithDialog(mediaType: number, session: string): Promise<boolean> {
+  if (permissionChecking) {
+    console.warn('[callPermission] permission request in progress')
+    return false
+  }
+  permissionChecking = true
+  const currentSession = session.length > 0 ? session : newPermissionSession()
+  const result = await checkCallPermissionsDetailed(mediaType)
+  if (result.missing.length == 0) {
+    permissionChecking = false
+    return true
+  }
+  console.warn('[callPermission] permission denied missing=' + result.missing.join(',')
+    + ' preDenied=' + result.preDenied.join(',') + ' session=' + currentSession)
+  for (let i = 0; i < result.preDenied.length; i++) {
+    const kind = result.preDenied[i]
+    const key = currentSession + '|' + kind
+    if (shownPermissionDialogs.get(key) == true) continue
+    shownPermissionDialogs.set(key, true)
+    const action = await showPermissionDialog([kind])
+    if (action != 'settings') break
+  }
+  permissionChecking = false
+  return false
+}
+
+export async function requestCallPermissions(mediaType: number): Promise<boolean> {
+  if (!isAndroidPlatform()) {
+    const micDenied = isMediaPermissionDenied('microphone')
+    const cameraDenied = mediaType == MEDIA_TYPE_VIDEO && isMediaPermissionDenied('camera')
+    return !micDenied && !cameraDenied
+  }
+  const micResult = await ensureAndroidPermission(PERMISSION_RECORD_AUDIO)
+  let allGranted = micResult == 1
+  if (mediaType == MEDIA_TYPE_VIDEO) {
+    const cameraResult = await ensureAndroidPermission(PERMISSION_CAMERA)
+    allGranted = allGranted && cameraResult == 1
+  }
+  return allGranted
+}

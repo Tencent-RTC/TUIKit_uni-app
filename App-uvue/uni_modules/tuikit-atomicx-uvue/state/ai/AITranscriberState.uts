@@ -1,0 +1,281 @@
+import { ref, type Ref } from 'vue'
+import {
+  invokeAtomicApi,
+  subscribeAtomicEvent,
+  unsubscribeAtomicEvent,
+  queryAtomicApi
+} from '@/uni_modules/tuikit-atomicx-uvue'
+import { mergeListByModifyType } from '../../utils/listModifyUtils.uts'
+import { getBooleanOr, getNumberOr, getStringOr } from '../../utils/utsUtils.uts'
+import { parseJsonObject } from '../../utils/roomParsers.uts'
+import {
+  SOURCE_LANGUAGE_CHINESE_ENGLISH,
+  INTERPRETATION_VOICE_FEMALE,
+  type InterpretationConfig,
+  type SetInterpretationVolumeOptions,
+  type StartInterpretationOptions,
+  type StartTranscriptionOptions,
+  type StopInterpretationOptions,
+  type StopTranscriptionOptions,
+  type TranscriberMessage,
+  type TranscriptionConfig,
+  type UpdateInterpretationOptions,
+  type UpdateTranscriptionOptions
+} from '../../types/ai/aiTranscriber'
+
+const API_CREATE_MODULE: string = 'AITranscriberModule.createModule'
+const API_DESTROY_MODULE: string = 'AITranscriberModule.destroyModule'
+const API_START_TRANSCRIPTION: string = 'AITranscriberModule.startTranscription'
+const API_UPDATE_TRANSCRIPTION: string = 'AITranscriberModule.updateTranscription'
+const API_STOP_TRANSCRIPTION: string = 'AITranscriberModule.stopTranscription'
+const API_START_INTERPRETATION: string = 'AITranscriberModule.startInterpretation'
+const API_UPDATE_INTERPRETATION: string = 'AITranscriberModule.updateInterpretation'
+const API_STOP_INTERPRETATION: string = 'AITranscriberModule.stopInterpretation'
+const API_SET_INTERPRETATION_VOLUME: string = 'AITranscriberModule.setInterpretationVolume'
+const API_QUERY_STATE: string = 'AITranscriberModule.queryState'
+
+const EVENT_STATE_CHANGED: string = 'AITranscriberModule.stateChanged'
+const DEFAULT_INTERPRETATION_VOLUME: number = 80
+
+function normalizeMessage(payload: UTSJSONObject): TranscriberMessage | null {
+  const segmentId = getStringOr(payload, 'segmentId', '')
+  if (segmentId.length == 0) return null
+  const translations = readNestedObject(payload, 'translationTexts')
+  return {
+    segmentId: segmentId,
+    speakerUserId: getStringOr(payload, 'speakerUserId', ''),
+    speakerUserName: getStringOr(payload, 'speakerUserName', ''),
+    sourceText: getStringOr(payload, 'sourceText', ''),
+    translationTexts: translations != null ? translations! : new UTSJSONObject(),
+    timestamp: getNumberOr(payload, 'timestamp', 0),
+    isCompleted: getBooleanOr(payload, 'isCompleted', false)
+  } as TranscriberMessage
+}
+
+function normalizeMessageList(raw: UTSJSONObject[] | null): TranscriberMessage[] {
+  const result: TranscriberMessage[] = []
+  if (raw == null) return result
+  for (let i = 0; i < raw!.length; i++) {
+    const message = normalizeMessage(raw![i])
+    if (message != null) result.push(message!)
+  }
+  return result
+}
+
+function readNestedObject(payload: UTSJSONObject, key: string): UTSJSONObject | null {
+  try {
+    const raw = payload.getJSON(key)
+    if (raw == null) return null
+    return parseJsonObject(JSON.stringify(raw))
+  } catch (e) {
+    const raw = payload[key]
+    if (raw == null) return null
+    return parseJsonObject(JSON.stringify(raw))
+  }
+}
+
+function readObjectArray(payload: UTSJSONObject, key: string): UTSJSONObject[] | null {
+  try {
+    const raw = payload.getArray<UTSJSONObject>(key)
+    return raw != null ? raw : null
+  } catch (e) {
+    const raw = payload[key]
+    if (raw == null) return null
+    try {
+      return JSON.parse<UTSJSONObject[]>(JSON.stringify(raw))
+    } catch (parseError) {
+      return null
+    }
+  }
+}
+
+function readConfig(payload: UTSJSONObject): TranscriptionConfig {
+  const config = readNestedObject(payload, 'transcriptionConfig')
+  return {
+    enableTranslation: config != null && getBooleanOr(config!, 'enableTranslation', false)
+  } as TranscriptionConfig
+}
+
+function readInterpretationConfig(payload: UTSJSONObject): InterpretationConfig {
+  const config = readNestedObject(payload, 'interpretationConfig')
+  return {
+    voice: config != null ? getStringOr(config!, 'voice', INTERPRETATION_VOICE_FEMALE) : INTERPRETATION_VOICE_FEMALE
+  } as InterpretationConfig
+}
+
+export class AITranscriberStateImpl {
+  readonly roomID: string
+  readonly selfLanguage: Ref<string> = ref<string>(SOURCE_LANGUAGE_CHINESE_ENGLISH)
+  readonly realtimeMessageList: Ref<TranscriberMessage[]> = ref<TranscriberMessage[]>([])
+  readonly isTranscriptionRunning: Ref<boolean> = ref<boolean>(false)
+  readonly transcriptionConfig: Ref<TranscriptionConfig> = ref<TranscriptionConfig>({ enableTranslation: false } as TranscriptionConfig)
+  readonly isInterpretationRunning: Ref<boolean> = ref<boolean>(false)
+  readonly interpretationConfig: Ref<InterpretationConfig> = ref<InterpretationConfig>({ voice: INTERPRETATION_VOICE_FEMALE } as InterpretationConfig)
+  readonly interpretationVolume: Ref<number> = ref<number>(DEFAULT_INTERPRETATION_VOLUME)
+
+  private stateToken: string = ''
+
+  constructor(roomID: string) {
+    this.roomID = roomID
+    this.stateToken = subscribeAtomicEvent(EVENT_STATE_CHANGED, (id: string, jsonData: string): void => {
+      if (id != roomID) return
+      const payload = parseJsonObject(jsonData)
+      if (payload == null) return
+      this.applyState(payload!)
+    })
+    this.createModule()
+    this.queryState()
+  }
+
+  startTranscription(options: StartTranscriptionOptions): void {
+    const param = {
+      roomID: this.roomID,
+      myLanguage: options.myLanguage,
+      config: { enableTranslation: options.config?.enableTranslation ?? false }
+    } as UTSJSONObject
+    this.invoke(API_START_TRANSCRIPTION, param, options.success, options.fail)
+  }
+
+  updateTranscription(options: UpdateTranscriptionOptions): void {
+    const param = {
+      roomID: this.roomID,
+      myLanguage: options.myLanguage,
+      config: { enableTranslation: options.config?.enableTranslation ?? false }
+    } as UTSJSONObject
+    this.invoke(API_UPDATE_TRANSCRIPTION, param, options.success, options.fail)
+  }
+
+  stopTranscription(options?: StopTranscriptionOptions): void {
+    this.invoke(API_STOP_TRANSCRIPTION, { roomID: this.roomID } as UTSJSONObject, options?.success, options?.fail)
+  }
+
+  startInterpretation(options: StartInterpretationOptions): void {
+    const param = {
+      roomID: this.roomID,
+      myLanguage: options.myLanguage,
+      config: { voice: options.config?.voice ?? INTERPRETATION_VOICE_FEMALE }
+    } as UTSJSONObject
+    this.invoke(API_START_INTERPRETATION, param, options.success, options.fail)
+  }
+
+  updateInterpretation(options: UpdateInterpretationOptions): void {
+    const param = {
+      roomID: this.roomID,
+      myLanguage: options.myLanguage,
+      config: { voice: options.config?.voice ?? INTERPRETATION_VOICE_FEMALE }
+    } as UTSJSONObject
+    this.invoke(API_UPDATE_INTERPRETATION, param, options.success, options.fail)
+  }
+
+  stopInterpretation(options?: StopInterpretationOptions): void {
+    this.invoke(API_STOP_INTERPRETATION, { roomID: this.roomID } as UTSJSONObject, options?.success, options?.fail)
+  }
+
+  setInterpretationVolume(options: SetInterpretationVolumeOptions): void {
+    const param = { roomID: this.roomID, volume: options.volume } as UTSJSONObject
+    this.invoke(API_SET_INTERPRETATION_VOLUME, param, options.success, options.fail)
+  }
+
+  dispose(): void {
+    invokeAtomicApi(API_DESTROY_MODULE, '{}', this.roomID, (_code: number, _message: string, _data: string): void => {})
+    if (this.stateToken.length > 0) {
+      unsubscribeAtomicEvent(this.stateToken)
+      this.stateToken = ''
+    }
+    this.reset()
+    aiTranscriberCache.delete(this.roomID)
+  }
+
+  private createModule(): void {
+    invokeAtomicApi(API_CREATE_MODULE, '{}', this.roomID, (code: number, message: string, _data: string): void => {
+      if (code != 0) {
+        console.error('[AITranscriberState] createModule failed: ' + code.toString() + ' ' + message)
+      }
+    })
+  }
+
+  private invoke(
+    api: string,
+    param: UTSJSONObject,
+    success?: () => void,
+    fail?: (code: number, message: string) => void
+  ): void {
+    invokeAtomicApi(api, JSON.stringify(param), this.roomID, (code: number, message: string, _data: string): void => {
+      if (code == 0) {
+        success?.()
+      } else {
+        fail?.(code, message)
+      }
+    })
+  }
+
+  private queryState(): void {
+    let json = ''
+    try {
+      json = queryAtomicApi(API_QUERY_STATE, JSON.stringify({ roomID: this.roomID } as UTSJSONObject), this.roomID)
+    } catch (e) {
+      json = ''
+    }
+    if (json.length == 0) return
+    let list: UTSJSONObject[] | null = null
+    try {
+      list = JSON.parseArray<UTSJSONObject>(json)
+    } catch (e) {
+      list = null
+    }
+    if (list == null) return
+    for (let i = 0; i < list!.length; i++) {
+      this.applyState(list![i])
+    }
+  }
+
+  private applyState(payload: UTSJSONObject): void {
+    const property = getStringOr(payload, 'property', '')
+    if (property.length == 0) return
+    if (property == 'reset') {
+      this.reset()
+    } else if (property == 'selfLanguage') {
+      this.selfLanguage.value = getStringOr(payload, 'selfLanguage', SOURCE_LANGUAGE_CHINESE_ENGLISH)
+    } else if (property == 'realtimeMessageList') {
+      const incoming = readObjectArray(payload, 'realtimeMessageList')
+      this.realtimeMessageList.value = mergeListByModifyType<TranscriberMessage>(
+        this.realtimeMessageList.value,
+        normalizeMessageList(incoming),
+        getNumberOr(payload, 'listModifyType', 0),
+        (item: TranscriberMessage): string => item.segmentId
+      )
+    } else if (property == 'isTranscriptionRunning') {
+      this.isTranscriptionRunning.value = getBooleanOr(payload, 'isTranscriptionRunning', false)
+    } else if (property == 'transcriptionConfig') {
+      this.transcriptionConfig.value = readConfig(payload)
+    } else if (property == 'isInterpretationRunning') {
+      this.isInterpretationRunning.value = getBooleanOr(payload, 'isInterpretationRunning', false)
+    } else if (property == 'interpretationConfig') {
+      this.interpretationConfig.value = readInterpretationConfig(payload)
+    } else if (property == 'interpretationVolume') {
+      this.interpretationVolume.value = getNumberOr(payload, 'interpretationVolume', DEFAULT_INTERPRETATION_VOLUME)
+    }
+  }
+
+  private reset(): void {
+    this.selfLanguage.value = SOURCE_LANGUAGE_CHINESE_ENGLISH
+    this.realtimeMessageList.value = []
+    this.isTranscriptionRunning.value = false
+    this.transcriptionConfig.value = { enableTranslation: false } as TranscriptionConfig
+    this.isInterpretationRunning.value = false
+    this.interpretationConfig.value = { voice: INTERPRETATION_VOICE_FEMALE } as InterpretationConfig
+    this.interpretationVolume.value = DEFAULT_INTERPRETATION_VOLUME
+  }
+}
+
+const aiTranscriberCache: Map<string, AITranscriberStateImpl> = new Map<string, AITranscriberStateImpl>()
+
+export function useAITranscriberState(roomID: string): AITranscriberStateImpl {
+  const existing = aiTranscriberCache.get(roomID)
+  if (existing != null) return existing!
+  const instance = new AITranscriberStateImpl(roomID)
+  aiTranscriberCache.set(roomID, instance)
+  return instance
+}
+
+export default useAITranscriberState

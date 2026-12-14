@@ -1,0 +1,1124 @@
+import { watch } from 'vue'
+import { onAppShow, onAppHide } from '@dcloudio/uni-app'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { DeviceStatus, type OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import {
+  CallMediaType,
+  CallParticipantStatus,
+  type CallCompletion,
+  type CallParticipant,
+  type HangupOptions
+} from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import {
+  showFloatBanner,
+  hideFloatBanner,
+  addFloatBannerClickListener,
+  addFloatBannerActionListener,
+  removeFloatBannerListeners,
+  startAudioForegroundService,
+  stopAudioForegroundService
+} from '@/uni_modules/tuikit-atomicx-uvue'
+import { t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { forEachJsonEntry } from '@/uni_modules/tuikit-atomicx-uvue/utils/roomParsers'
+import { isMediaPermissionDenied } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { clearPermissionCache } from '@/uni_modules/tuikit-atomicx-uvue/utils/callPermission'
+import '../utils/incomingBanner'
+import { getCallEndMessageKey } from '../utils/callEndReason'
+import { showToast } from './Common/CallToast/useCallToast'
+import { useRingtone } from './Ringtone'
+import { useCallKitConfig } from './CallKitConfig'
+import { startOrStopTranscription } from './AITranscriber/useTranscription'
+import { getCallIconPath, getDefaultAvatarPath } from '../utils/icons'
+import { setDefaultCallBeauty } from '../utils/callBeauty'
+import { findInviter } from '../utils/participants'
+import { getLocalProfile, loadMissingProfiles } from '../utils/contactProfiles'
+import { downloadAvatar } from '../utils/avatarCache'
+import { EARPIECE_DEVICE_ID, SPEAKER_DEVICE_ID, selectAudioRouteById } from '../utils/audioRoute'
+import { markCallLeaving, clearCallLeaving } from '../utils/callLeaving'
+import { isMultiCall } from '../utils/callMultiMode'
+import { INCOMING_BANNER_PROFILE_WAIT_MS } from '../constants/controlPanel'
+import {
+  BANNER_ACTION_PRIMARY,
+  BANNER_DEFAULT_ICON_SCALE,
+  BANNER_KEY_AVATAR,
+  BANNER_KEY_PRIMARY_COLOR,
+  BANNER_KEY_PRIMARY_ICON,
+  BANNER_KEY_PRIMARY_ICON_SCALE,
+  BANNER_KEY_SECONDARY_COLOR,
+  BANNER_KEY_SECONDARY_ICON,
+  BANNER_KEY_SECONDARY_ICON_SCALE,
+  BANNER_KEY_SUBTITLE,
+  BANNER_KEY_TITLE,
+  BANNER_PRIMARY_COLOR,
+  BANNER_SECONDARY_COLOR,
+  BANNER_VIDEO_ICON_SCALE
+} from '../constants/floatBanner'
+
+export const CALL_PAGE: string = '/uni_modules/callkit-uvue/pages/call/index'
+export const CALL_AUTO_MINIMIZE_EVENT: string = 'tuicallkit-auto-minimize'
+
+const DEFAULT_PAGE: string = '/pages/index/index'
+const ANSWER_GUARD_MS: number = 1500
+const TRANSITION_DEFER_MS: number = 350
+const NAVIGATION_GUARD_MS: number = 400
+const PAGE_STACK_RETRY_MS: number = 350
+const FLOAT_PAGE_EXIT_DELAY_MS: number = 100
+const CALL_PAGE_RENDER_DELAY_MS: number = 150
+const FLOAT_RESTORE_WATCHDOG_MS: number = 800
+const STAGGER_RINGTONE_MS: number = 60
+const STAGGER_DEVICE_MS: number = 120
+const CALL_ENDED_GUARD_MS: number = 600
+const PIP_CANVAS_WIDTH: number = 720
+const PIP_CANVAS_HEIGHT: number = 1280
+const PIP_BACKGROUND_COLOR: string = '#111111'
+const PIP_STREAM_TYPE: string = 'high'
+const PIP_FILL_MODE: number = 0
+const PIP_DUMMY_USER_ID: string = 'dummy'
+const PIP_SPEAKING_VOLUME: number = 10
+const PIP_SPEAKER_SWITCH_INTERVAL_MS: number = 5000
+const PIP_RESTART_DELAY_MS: number = 500
+
+let platformChecked: boolean = false
+let platformIsIOS: boolean = false
+let platformIsAndroid: boolean = false
+
+function readPlatform(): string {
+  if (platformChecked) return platformIsIOS ? 'ios' : (platformIsAndroid ? 'android' : '')
+  platformChecked = true
+  try {
+    const name = uni.getSystemInfoSync().platform.toLowerCase()
+    platformIsIOS = name == 'ios'
+    platformIsAndroid = name == 'android'
+  } catch (e) {
+    platformIsIOS = false
+    platformIsAndroid = false
+  }
+  return platformIsIOS ? 'ios' : (platformIsAndroid ? 'android' : '')
+}
+
+function isIOSPlatform(): boolean {
+  return readPlatform() == 'ios'
+}
+
+function isAndroidPlatform(): boolean {
+  return readPlatform() == 'android'
+}
+
+type BannerInviter = {
+  id: string
+  name: string
+  avatar: string
+  ready: boolean
+}
+
+export class CallLauncherImpl {
+  private started: boolean = false
+  private navigating: boolean = false
+  private needsReroute: boolean = false
+  private callEnding: boolean = false
+  private isForeground: boolean = true
+  private expandedCallId: string = ''
+  private bannerShown: boolean = false
+  private bannerPending: boolean = false
+  private isAnswering: boolean = false
+  private isHangingUp: boolean = false
+  private didOpenMic: boolean = false
+  private didOpenCamera: boolean = false
+  private audioRoutePreparedCallId: string = ''
+  private lastPage: string = DEFAULT_PAGE
+  private answerTimer: number = -1
+  private hangupTimer: number = -1
+  private pipConfigured: boolean = false
+  private pipConfiguredCallId: string = ''
+  private pipConfiguredStatus: string = ''
+  private pipParamsSignature: string = ''
+  private pipShowingUserId: string = ''
+  private pipShownCameraOpened: number = -1
+  private pipLastSpeakerSwitch: number = -1
+  private pipGeneration: number = 0
+  private pipHideGeneration: number = 0
+  private pipAvatarPaths: Map<string, string> = new Map<string, string>()
+  private pipRequestedAvatarIds: Map<string, boolean> = new Map<string, boolean>()
+  private pipRestorePending: boolean = false
+  private floatRestorePending: boolean = false
+
+  startWatchingCall(): void {
+    if (this.started) return
+    this.started = true
+    const state = useCallState()
+    useDeviceState()
+    useRingtone().preparePlayback()
+
+    onAppShow((_res: any): void => {
+      this.isForeground = true
+      this.pipHideGeneration++
+      const restorePending = this.pipRestorePending
+      this.pipRestorePending = false
+      if (this.isIncomingWaiting()) {
+        this.updatePageByCallState()
+        return
+      }
+      if (restorePending) {
+        state.stopFloatWindow((): void => {})
+        if (this.readCallId().length > 0) this.enterCallPage()
+      }
+      if (this.floatRestorePending) {
+        this.floatRestorePending = false
+        console.log('[CallFloat] onAppShow restore call page after float window failure')
+        this.restoreCallPageAfterFloatWindowFailure()
+      }
+    })
+    onAppHide((): void => {
+      this.isForeground = false
+      this.pipRestorePending = isIOSPlatform()
+        && useCallKitConfig().enableFloatWindow.value
+        && this.readCallId().length > 0
+      this.pipHideGeneration++
+      const generation = this.pipHideGeneration
+      console.log('[CallPiP] onAppHide retry generation=' + generation.toString())
+      if (isAndroidPlatform() && useCallKitConfig().enableFloatWindow.value
+        && !state.floatWindowActive.value && !this.floatRestorePending && this.readCallId().length > 0
+        && this.readStatusKey() != 'none' && this.isOnCallPage() && this.hasCallMediaPermission()) {
+        console.log('[CallFloat] onAppHide auto minimize')
+        uni.$emit(CALL_AUTO_MINIMIZE_EVENT)
+      }
+      this.pipShowingUserId = ''
+      this.pipParamsSignature = ''
+      this.updatePictureInPicture()
+      this.retryPictureInPicture(generation, 300)
+      this.retryPictureInPicture(generation, 1000)
+      this.retryPictureInPicture(generation, 2000)
+    })
+
+    state.addFloatWindowListener((): void => {
+      console.log('[CallFloat] launcher.floatWindow click foreground=' + (this.isForeground ? '1' : '0'))
+      if (isAndroidPlatform() && this.isForeground) {
+        this.restoreCallPageFromFloatWindow((): void => {
+          console.log('[CallFloat] launcher.callPage ready, stopFloatWindow')
+          state.stopFloatWindow((): void => {})
+        })
+        return
+      }
+      state.stopFloatWindow((): void => {
+        console.log('[CallFloat] launcher.floatWindow stop complete, callIdLength=' + this.readCallId().length.toString())
+        if (this.readCallId().length == 0) return
+        if (isAndroidPlatform()) {
+          this.restoreCallPageFromFloatWindow((): void => {})
+        } else {
+          this.enterCallPage()
+        }
+      })
+    })
+
+    watch((): string => this.readCallStateKey(), (): void => {
+      this.updatePageByCallState()
+    }, { immediate: true })
+
+    watch((): string => this.readPictureInPictureKey(), (): void => {
+      this.updatePictureInPicture()
+    }, { immediate: true })
+
+    watch((): string => this.readStatusKey(), (status: string): void => {
+      if (status == 'none' && state.floatWindowActive.value) {
+        state.stopFloatWindow((): void => {})
+      }
+    }, { immediate: true })
+
+    watch((): string => {
+      return (useCallKitConfig().enableAITranscriber.value ? '1' : '0') + '|' + this.readCallStateKey()
+    }, (): void => {
+      startOrStopTranscription(this.readCallId(), this.readStatusKey() == 'accept')
+    }, { immediate: true })
+
+    state.addCallListener('onCallEnded', (event: string): void => {
+      this.receiveCallEnded(event)
+    }, 'callkit-launcher')
+  }
+
+  acceptIncoming(): void {
+    this.runWithAnswerLock((options: CallCompletion): void => {
+      useCallState().accept(options)
+    })
+  }
+
+  rejectIncoming(): void {
+    this.runWithAnswerLock((options: CallCompletion): void => {
+      useCallState().reject(options)
+    })
+  }
+
+  hangup(): void {
+    const state = useCallState()
+    if (this.isHangingUp || state.activeCall.value == null) return
+    this.isHangingUp = true
+    this.hangupTimer = setTimeout((): void => {
+      this.clearHangupTimer()
+    }, ANSWER_GUARD_MS)
+    const options: HangupOptions = {
+      success: (): void => { this.clearHangupTimer() },
+      fail: (code: number, message: string): void => { this.clearHangupTimer() }
+    }
+    state.hangup(options)
+  }
+
+  handOverCameraPreview(): boolean {
+    const handedOver = useCallState().handOverCameraPreview()
+    if (handedOver) this.didOpenCamera = true
+    console.log('[CallPiP] handOverCameraPreview ' + (handedOver ? '1' : '0'))
+    return handedOver
+  }
+
+  restartPictureInPicture(): void {
+    if (!isIOSPlatform() || this.readStatusKey() != 'accept') return
+    const callId = this.readCallId()
+    setTimeout((): void => {
+      if (!this.isForeground || !this.pipConfigured || this.pipShowingUserId.length == 0) return
+      if (this.readCallId() != callId || this.readStatusKey() != 'accept') return
+      console.log('[CallPiP] restart controller user=' + this.pipShowingUserId)
+      this.sendPictureInPictureRequest(this.buildPictureInPictureDisableRequest())
+      this.updatePictureInPicture()
+    }, PIP_RESTART_DELAY_MS)
+  }
+
+  private runWithAnswerLock(action: (options: CallCompletion) => void): void {
+    if (this.isAnswering) return
+    this.isAnswering = true
+    this.answerTimer = setTimeout((): void => {
+      this.clearAnswerTimer()
+    }, ANSWER_GUARD_MS)
+    const options: CallCompletion = {
+      success: (): void => { this.clearAnswerTimer() },
+      fail: (code: number, message: string): void => { this.clearAnswerTimer() }
+    }
+    action(options)
+  }
+
+  private clearAnswerTimer(): void {
+    if (this.answerTimer >= 0) {
+      clearTimeout(this.answerTimer)
+      this.answerTimer = -1
+    }
+    this.isAnswering = false
+  }
+
+  private clearHangupTimer(): void {
+    if (this.hangupTimer >= 0) {
+      clearTimeout(this.hangupTimer)
+      this.hangupTimer = -1
+    }
+    this.isHangingUp = false
+  }
+
+  private readCallId(): string {
+    const call = useCallState().activeCall.value
+    return call == null ? '' : call!.callId
+  }
+
+  private readStatusKey(): string {
+    const self = useCallState().selfInfo.value
+    if (self == null) return 'none'
+    if (self!.status == CallParticipantStatus.Accept) return 'accept'
+    if (self!.status == CallParticipantStatus.Waiting) return 'waiting'
+    return 'none'
+  }
+
+  private readCallStateKey(): string {
+    return this.readCallId() + '|' + this.readStatusKey()
+  }
+
+  private isIncomingWaiting(): boolean {
+    if (this.readCallId().length == 0 || this.readStatusKey() != 'waiting') return false
+    const state = useCallState()
+    const inviterId = state.activeCall.value?.inviterId ?? ''
+    const selfId = state.selfInfo.value?.id ?? ''
+    return inviterId.length > 0 && inviterId != selfId
+  }
+
+  private findParticipant(userId: string): CallParticipant | null {
+    const participants = useCallState().allParticipants.value
+    for (let i = 0; i < participants.length; i++) {
+      if (participants[i].id == userId) return participants[i]
+    }
+    return null
+  }
+
+  private updatePageByCallState(): void {
+    const state = useCallState()
+    const ringtone = useRingtone()
+    const call = state.activeCall.value
+    const callId = this.readCallId()
+    const status = this.readStatusKey()
+
+    if (callId.length == 0) {
+      markCallLeaving('')
+      ringtone.stopAllRingtones()
+      this.dismissIncomingBanner()
+      this.expandedCallId = ''
+      if (this.didOpenCamera || this.didOpenMic || this.audioRoutePreparedCallId.length > 0) {
+        this.releaseCallDevices()
+      }
+      this.leaveCallPage()
+      return
+    }
+
+    clearCallLeaving(callId)
+    const selfId = state.selfInfo.value?.id ?? ''
+    const inviterId = call!.inviterId
+    const isOutgoing = inviterId.length > 0 && inviterId == selfId
+
+    if (status == 'waiting' && isOutgoing) {
+      this.openCallCamera()
+      this.enterCallPage()
+      this.runTaskAfterTransition((): void => {
+        this.selectDefaultAudioRoute()
+      })
+      this.runTaskAfterTransition((): void => {
+        ringtone.startDialTone()
+      }, STAGGER_RINGTONE_MS)
+      this.runTaskAfterTransition((): void => {
+        this.openCallMicrophone()
+      }, STAGGER_DEVICE_MS)
+    } else if (status == 'waiting') {
+      const config = useCallKitConfig()
+      const wantsBanner = config.enableIncomingBanner.value
+        && this.expandedCallId != callId
+        && !this.isOnCallPage()
+        && this.isForeground
+      if (wantsBanner) {
+        this.showIncomingBannerWhenReady(callId)
+        ringtone.startRinging()
+      } else {
+        this.expandedCallId = callId
+        this.openCallCamera()
+        if (!state.floatWindowActive.value) this.enterCallPage()
+        this.runTaskAfterTransition((): void => {
+          ringtone.startRinging()
+        }, STAGGER_RINGTONE_MS)
+      }
+    } else if (status == 'accept') {
+      this.dismissIncomingBanner()
+      this.openCallCamera()
+      if (!state.floatWindowActive.value) this.enterCallPage()
+      this.runTaskAfterTransition((): void => {
+        this.selectDefaultAudioRoute()
+      })
+      this.runTaskAfterTransition((): void => {
+        this.openCallMicrophone()
+      }, STAGGER_RINGTONE_MS)
+      ringtone.stopAllRingtones()
+    } else {
+      ringtone.stopAllRingtones()
+    }
+  }
+
+  private runTaskAfterTransition(task: () => void, stagger: number = 0): void {
+    const delay = this.isOnCallPage() ? stagger : TRANSITION_DEFER_MS + stagger
+    if (delay == 0) {
+      task()
+      return
+    }
+    const snapshot = this.readCallStateKey()
+    setTimeout((): void => {
+      if (this.readCallStateKey() != snapshot) return
+      task()
+    }, delay)
+  }
+
+  private receiveCallEnded(event: string): void {
+    if (this.callEnding) return
+    this.callEnding = true
+    let reason: number = 0
+    let userId: string = ''
+    let parsed: boolean = true
+    try {
+      const data = JSON.parse<Map<string, any | null>>(event)
+      const rawReason = data?.get('reason')
+      if (typeof rawReason == 'number') reason = rawReason as number
+      const rawUser = data?.get('userId')
+      if (typeof rawUser == 'string') userId = rawUser as string
+    } catch (e) {
+      parsed = false
+    }
+    const state = useCallState()
+    const call = state.activeCall.value
+    const selfId = state.selfInfo.value?.id ?? ''
+    const isCaller = selfId.length > 0 && call != null && call!.inviterId == selfId
+    markCallLeaving(this.readCallId())
+    this.releaseCallDevices()
+    clearPermissionCache()
+    if (parsed) {
+      const key = getCallEndMessageKey(reason, selfId.length > 0 && userId == selfId, isCaller)
+      if (key.length > 0) showToast(t(key))
+    }
+    setTimeout((): void => {
+      this.callEnding = false
+    }, CALL_ENDED_GUARD_MS)
+  }
+
+  private getCurrentPagePath(): string {
+    const pages = getCurrentPages()
+    if (pages.length == 0) return DEFAULT_PAGE
+    return '/' + pages[pages.length - 1].route
+  }
+
+  private readCurrentPageUrl(): string {
+    const pages = getCurrentPages()
+    if (pages.length == 0) return DEFAULT_PAGE
+    const page = pages[pages.length - 1]
+    const path = '/' + page.route
+    const parts: string[] = [] as string[]
+    forEachJsonEntry(page.options, (key: string, value: any | null): void => {
+      if (key.length == 0 || value == null) return
+      parts.push(key + '=' + `${value}`)
+    })
+    return parts.length == 0 ? path : path + '?' + parts.join('&')
+  }
+
+  private isOnCallPage(): boolean {
+    return this.getCurrentPagePath() == CALL_PAGE
+  }
+
+  private readFallbackPage(): string {
+    if (this.lastPage.length == 0 || this.lastPage.startsWith(CALL_PAGE)) return DEFAULT_PAGE
+    return this.lastPage
+  }
+
+  private ensurePageStack(complete: () => void): void {
+    const pages = getCurrentPages()
+    console.log('[CallFloat] ensurePageStack depth=' + pages.length.toString())
+    if (pages.length > 0) {
+      complete()
+      return
+    }
+    const fallback = this.readFallbackPage()
+    console.log('[CallFloat] ensurePageStack reLaunch ' + fallback)
+    uni.reLaunch({
+      url: fallback,
+      complete: (_res: ReLaunchComplete): void => {
+        setTimeout((): void => { complete() }, PAGE_STACK_RETRY_MS)
+      }
+    })
+  }
+
+  private enterCallPage(): void {
+    if (this.isOnCallPage()) return
+    if (this.navigating) {
+      this.needsReroute = true
+      return
+    }
+    this.navigating = true
+    let entered: boolean = false
+    this.ensurePageStack((): void => {
+      if (entered) return
+      entered = true
+      if (this.isOnCallPage()) {
+        this.resetNavigationLock()
+        return
+      }
+      this.lastPage = this.readCurrentPageUrl()
+      console.log('[CallFloat] enterCallPage navigateTo lastPage=' + this.lastPage)
+      uni.navigateTo({ url: CALL_PAGE })
+      this.resetNavigationLock()
+    })
+    setTimeout((): void => {
+      if (!entered) this.resetNavigationLock()
+    }, PAGE_STACK_RETRY_MS * 3)
+  }
+
+  private restoreCallPageFromFloatWindow(onReady: () => void): void {
+    const pages = getCurrentPages()
+    console.log('[CallFloat] restoreCallPageFromFloatWindow depth=' + pages.length.toString()
+      + ' current=' + this.getCurrentPagePath() + ' fallback=' + this.readFallbackPage())
+    this.navigating = true
+    let notified: boolean = false
+    let navigated: boolean = false
+    const notifyReady = (): void => {
+      if (notified) return
+      notified = true
+      onReady()
+    }
+    const navigateToCallPage = (): void => {
+      if (navigated || notified) return
+      navigated = true
+      if (this.isOnCallPage()) {
+        console.log('[CallFloat] restoreCallPageFromFloatWindow already on call page')
+        notifyReady()
+        this.resetNavigationLock()
+        return
+      }
+      console.log('[CallFloat] restoreCallPageFromFloatWindow navigateTo call page')
+      uni.navigateTo({
+        url: CALL_PAGE,
+        complete: (_res: NavigateToComplete): void => {
+          setTimeout(notifyReady, CALL_PAGE_RENDER_DELAY_MS)
+        }
+      })
+      this.resetNavigationLock()
+    }
+    this.ensurePageStack(navigateToCallPage)
+    setTimeout((): void => {
+      if (notified) return
+      if (!navigated && !this.isOnCallPage()) navigateToCallPage()
+      notifyReady()
+    }, FLOAT_RESTORE_WATCHDOG_MS)
+  }
+
+  leaveCallPageForFloatWindow(complete: () => void): void {
+    const pages = getCurrentPages()
+    const fallback = this.readFallbackPage()
+    console.log('[CallFloat] leaveCallPageForFloatWindow depth=' + pages.length.toString()
+      + ' foreground=' + (this.isForeground ? '1' : '0')
+      + ' current=' + this.getCurrentPagePath() + ' fallback=' + fallback)
+    let finished: boolean = false
+    const finish = (): void => {
+      if (finished) return
+      finished = true
+      setTimeout((): void => { complete() }, FLOAT_PAGE_EXIT_DELAY_MS)
+    }
+    setTimeout(finish, NAVIGATION_GUARD_MS * 2)
+    if (!this.isForeground) {
+      uni.navigateBack({
+        delta: 1,
+        success: (_res: NavigateBackSuccess): void => { finish() },
+        fail: (_err: NavigateBackFail): void => { finish() }
+      })
+      return
+    }
+    if (pages.length == 0) {
+      uni.reLaunch({
+        url: fallback,
+        complete: (_res: ReLaunchComplete): void => { finish() }
+      })
+      return
+    }
+    if (pages.length == 1) {
+      uni.redirectTo({
+        url: fallback,
+        complete: (_res: RedirectToComplete): void => { finish() }
+      })
+      return
+    }
+    uni.navigateBack({
+      delta: 1,
+      success: (_res: NavigateBackSuccess): void => { finish() },
+      fail: (_err: NavigateBackFail): void => {
+        console.warn('[CallFloat] navigateBack failed, redirectTo ' + fallback)
+        uni.redirectTo({
+          url: fallback,
+          complete: (_e: RedirectToComplete): void => { finish() }
+        })
+      }
+    })
+  }
+
+  markFloatWindowRestorePending(): void {
+    if (!isAndroidPlatform()) return
+    this.floatRestorePending = true
+    console.log('[CallFloat] markFloatWindowRestorePending foreground=' + (this.isForeground ? '1' : '0'))
+    setTimeout((): void => {
+      if (!this.floatRestorePending || !this.isForeground) return
+      this.floatRestorePending = false
+      console.log('[CallFloat] float window failure without app hide, restore call page')
+      this.restoreCallPageAfterFloatWindowFailure()
+    }, NAVIGATION_GUARD_MS * 2)
+  }
+
+  private restoreCallPageAfterFloatWindowFailure(): void {
+    const state = useCallState()
+    console.log('[CallFloat] restoreCallPageAfterFloatWindowFailure callIdLength=' + this.readCallId().length.toString()
+      + ' floatActive=' + (state.floatWindowActive.value ? '1' : '0')
+      + ' onCallPage=' + (this.isOnCallPage() ? '1' : '0'))
+    if (this.readCallId().length == 0 || state.floatWindowActive.value || this.isOnCallPage()) return
+    this.enterCallPage()
+  }
+
+  private hasCallMediaPermission(): boolean {
+    if (isMediaPermissionDenied('microphone')) return false
+    const call = useCallState().activeCall.value
+    if (call != null && call!.mediaType == CallMediaType.Video && isMediaPermissionDenied('camera')) return false
+    return true
+  }
+
+  private leaveCallPage(): void {
+    if (!this.isOnCallPage()) return
+    if (this.navigating) {
+      this.needsReroute = true
+      return
+    }
+    this.navigating = true
+    const pages = getCurrentPages()
+    if (pages.length <= 1) {
+      uni.redirectTo({ url: this.readFallbackPage() })
+    } else {
+      uni.navigateBack({ delta: 1 })
+    }
+    setTimeout((): void => {
+      if (this.isOnCallPage()) {
+        uni.redirectTo({ url: this.readFallbackPage() })
+      }
+    }, NAVIGATION_GUARD_MS)
+    this.resetNavigationLock()
+  }
+
+  private resetNavigationLock(): void {
+    setTimeout((): void => {
+      this.navigating = false
+      this.retryPageUpdate()
+    }, NAVIGATION_GUARD_MS)
+  }
+
+  private retryPageUpdate(): void {
+    if (!this.needsReroute) return
+    this.needsReroute = false
+    this.updatePageByCallState()
+  }
+
+  private showIncomingBannerWhenReady(callId: string): void {
+    if (this.bannerShown || this.bannerPending) return
+    const call = useCallState().activeCall.value
+    if (call == null) return
+    const inviter = this.getBannerInviter()
+    if (inviter.ready) {
+      this.showIncomingBannerNow(callId)
+      return
+    }
+    this.bannerPending = true
+    let done: boolean = false
+    const showBannerIfStillValid = (): void => {
+      if (done) return
+      done = true
+      this.bannerPending = false
+      if (this.readCallId() != callId) return
+      if (this.readStatusKey() != 'waiting') return
+      if (this.expandedCallId == callId || this.isOnCallPage() || !this.isForeground) return
+      this.showIncomingBannerNow(callId)
+    }
+    loadMissingProfiles([inviter.id] as string[], showBannerIfStillValid)
+    setTimeout(showBannerIfStillValid, INCOMING_BANNER_PROFILE_WAIT_MS)
+  }
+
+  private getBannerInviter(): BannerInviter {
+    const state = useCallState()
+    const call = state.activeCall.value
+    const id = call == null ? '' : call!.inviterId
+    if (id.length == 0) {
+      const fallback = findInviter(state.allParticipants.value, id, state.selfInfo.value?.id ?? '')
+      return {
+        id,
+        name: fallback == null ? '' : fallback!.name,
+        avatar: fallback == null ? '' : fallback!.avatarURL,
+        ready: true
+      } as BannerInviter
+    }
+    const found = this.findParticipant(id)
+    const cached = getLocalProfile(id)
+    const hasCached = cached != null
+    const hasParticipant = found != null && found!.name.length > 0 && found!.avatarURL.length > 0
+    return {
+      id,
+      name: found != null && found!.name.length > 0
+        ? found!.name
+        : (hasCached && cached!.name.length > 0 ? cached!.name : id),
+      avatar: found != null && found!.avatarURL.length > 0
+        ? found!.avatarURL
+        : (hasCached ? cached!.avatar : ''),
+      ready: hasCached || hasParticipant
+    } as BannerInviter
+  }
+
+  private showIncomingBannerNow(callId: string): void {
+    if (this.bannerShown) return
+    const state = useCallState()
+    const call = state.activeCall.value
+    if (call == null) return
+    const config = useCallKitConfig()
+    const inviter = this.getBannerInviter()
+    const isVideo = call!.mediaType == CallMediaType.Video
+    let subtitle = t(isVideo ? 'call.incomingVideo' : 'call.incomingAudio')
+    if (config.enableMuteMode.value) {
+      subtitle += t('call.mutedSuffix')
+    }
+    const options: UTSJSONObject = {} as UTSJSONObject
+    options[BANNER_KEY_AVATAR] = inviter.avatar.length > 0 ? inviter.avatar : getDefaultAvatarPath()
+    options[BANNER_KEY_TITLE] = inviter.name.length > 0 ? inviter.name : inviter.id
+    options[BANNER_KEY_SUBTITLE] = subtitle
+    options[BANNER_KEY_PRIMARY_ICON] = getCallIconPath(isVideo ? 'cam' : 'accept', false)
+    options[BANNER_KEY_PRIMARY_ICON_SCALE] = isVideo ? BANNER_VIDEO_ICON_SCALE : BANNER_DEFAULT_ICON_SCALE
+    options[BANNER_KEY_PRIMARY_COLOR] = BANNER_PRIMARY_COLOR
+    options[BANNER_KEY_SECONDARY_ICON] = getCallIconPath('reject', false)
+    options[BANNER_KEY_SECONDARY_ICON_SCALE] = BANNER_DEFAULT_ICON_SCALE
+    options[BANNER_KEY_SECONDARY_COLOR] = BANNER_SECONDARY_COLOR
+
+    addFloatBannerClickListener((): void => {
+      const current = useCallState().activeCall.value
+      this.expandedCallId = current == null ? callId : current!.callId
+      this.dismissIncomingBanner()
+      this.openCallCamera()
+      this.enterCallPage()
+    })
+    addFloatBannerActionListener((action: string): void => {
+      if (action == BANNER_ACTION_PRIMARY) {
+        this.acceptIncoming()
+      } else {
+        this.rejectIncoming()
+      }
+    })
+
+    showFloatBanner(JSON.stringify(options))
+    this.bannerShown = true
+  }
+
+  private dismissIncomingBanner(): void {
+    this.bannerPending = false
+    if (!this.bannerShown) return
+    this.bannerShown = false
+    removeFloatBannerListeners()
+    hideFloatBanner()
+  }
+
+  private openCallCamera(): void {
+    const call = useCallState().activeCall.value
+    if (call == null || call!.mediaType != CallMediaType.Video) return
+    if (this.didOpenCamera) return
+    const device = useDeviceState()
+    this.didOpenCamera = true
+    if (device.cameraStatus.value == DeviceStatus.ON) {
+      setDefaultCallBeauty()
+      return
+    }
+    const options = { isFront: true } as OpenLocalCameraOptions
+    device.openLocalCamera(options).then((): void => {
+      setDefaultCallBeauty()
+    }).catch((): void => {
+      this.didOpenCamera = false
+      if (isMediaPermissionDenied('camera')) showToast(t('cp.cameraRequired'))
+    })
+  }
+
+  private openCallMicrophone(): void {
+    const call = useCallState().activeCall.value
+    if (call == null || this.didOpenMic) return
+    const isVideo = call!.mediaType == CallMediaType.Video
+    const device = useDeviceState()
+    this.didOpenMic = true
+    if (device.microphoneStatus.value == DeviceStatus.ON) {
+      this.startCallForeground(isVideo)
+      return
+    }
+    device.openLocalMicrophone(null).then((): void => {
+      this.startCallForeground(isVideo)
+    }).catch((): void => {
+      this.didOpenMic = false
+      if (isMediaPermissionDenied('microphone')) showToast(t('cp.microphoneRequired'))
+    })
+  }
+
+  private selectDefaultAudioRoute(): void {
+    const call = useCallState().activeCall.value
+    if (call == null || this.audioRoutePreparedCallId == call!.callId) return
+    this.audioRoutePreparedCallId = call!.callId
+    selectAudioRouteById(call!.mediaType == CallMediaType.Video ? SPEAKER_DEVICE_ID : EARPIECE_DEVICE_ID)
+  }
+
+  private startCallForeground(isVideo: boolean): void {
+    const state = useCallState()
+    if (isVideo) {
+      state.startForegroundService()
+    } else {
+      startAudioForegroundService()
+    }
+  }
+
+  private stopCallForeground(): void {
+    useCallState().stopForegroundService()
+    stopAudioForegroundService()
+  }
+
+  private releaseCallDevices(): void {
+    const device = useDeviceState()
+    useRingtone().stopAllRingtones()
+    this.stopCallForeground()
+    if (this.didOpenCamera) {
+      this.didOpenCamera = false
+      device.closeLocalCamera()
+    }
+    if (this.didOpenMic) {
+      this.didOpenMic = false
+      device.closeLocalMicrophone()
+    }
+    this.audioRoutePreparedCallId = ''
+    selectAudioRouteById(SPEAKER_DEVICE_ID)
+  }
+
+  private readPictureInPictureKey(): string {
+    if (!isIOSPlatform()) return ''
+    const state = useCallState()
+    const call = state.activeCall.value
+    const self = state.selfInfo.value
+    const callId = this.readCallId()
+    const selfId = self == null ? '' : self!.id
+    const status = self == null ? '' : self!.status.toString()
+    const inviteeIds = call == null ? '' : call!.inviteeIds.join(',')
+    const participants: string[] = [] as string[]
+    state.allParticipants.value.forEach((participant: CallParticipant): void => {
+      participants.push(participant.id + '_' + participant.status.toString())
+    })
+    const volumes: string[] = [] as string[]
+    state.speakerVolumes.value.forEach((volume: number, id: string): void => {
+      volumes.push(id + '_' + volume.toString())
+    })
+    return (useCallKitConfig().enableFloatWindow.value ? '1' : '0') + '|' + callId + '|' + selfId + '|' + status + '|'
+      + (call == null ? '' : call!.mediaType.toString()) + '|'
+      + (call == null ? '' : call!.inviterId) + '|' + inviteeIds + '|' + participants.join(',') + '|' + volumes.join(',')
+  }
+
+  private updatePictureInPicture(): void {
+    if (!isIOSPlatform()) return
+    const state = useCallState()
+    const self = state.selfInfo.value
+    const callId = this.readCallId()
+    if (callId != this.pipConfiguredCallId) this.resetPictureInPicture(callId)
+    const enabled = useCallKitConfig().enableFloatWindow.value
+    if (!enabled || callId.length == 0 || self == null
+      || (self!.status == CallParticipantStatus.None && !isMultiCall())) {
+      if (this.pipConfigured) {
+        this.pipConfigured = false
+        this.pipConfiguredStatus = ''
+        this.sendPictureInPictureRequest(this.buildPictureInPictureDisableRequest())
+      }
+      return
+    }
+    this.pipConfigured = true
+    const statusKey = self!.status.toString()
+    if (statusKey != this.pipConfiguredStatus) {
+      this.pipConfiguredStatus = statusKey
+      this.pipParamsSignature = ''
+    }
+    const userIds: string[] = [] as string[]
+    state.allParticipants.value.forEach((participant: CallParticipant): void => {
+      if (participant.id.length > 0) userIds.push(participant.id)
+    })
+    if (self!.id.length > 0 && userIds.indexOf(self!.id) < 0) userIds.push(self!.id)
+    this.loadPictureInPictureAvatars(userIds)
+    const showingUserId = this.selectPictureInPictureUser()
+    if (showingUserId.length == 0) return
+    const cameraOpened = this.readPictureInPictureCameraOpened(showingUserId)
+    if (cameraOpened != this.pipShownCameraOpened) {
+      this.pipShownCameraOpened = cameraOpened
+      if (!this.isForeground) this.pipParamsSignature = ''
+    }
+    this.pipShowingUserId = showingUserId
+    console.log('[CallPiP] refresh user=' + showingUserId + ' camera=' + cameraOpened.toString() + ' foreground=' + (this.isForeground ? '1' : '0'))
+    this.sendPictureInPictureRequest(this.buildPictureInPictureEnableRequest(showingUserId))
+  }
+
+  private resetPictureInPicture(callId: string): void {
+    this.pipConfiguredCallId = callId
+    this.pipGeneration++
+    this.pipConfiguredStatus = ''
+    this.pipParamsSignature = ''
+    this.pipShowingUserId = ''
+    this.pipShownCameraOpened = -1
+    this.pipLastSpeakerSwitch = -1
+    this.pipAvatarPaths = new Map<string, string>()
+    this.pipRequestedAvatarIds = new Map<string, boolean>()
+  }
+
+  private retryPictureInPicture(generation: number, delay: number): void {
+    setTimeout((): void => {
+      if (generation != this.pipHideGeneration || this.isForeground) return
+      this.pipParamsSignature = ''
+      this.updatePictureInPicture()
+    }, delay)
+  }
+
+  private selectPictureInPictureUser(): string {
+    const state = useCallState()
+    const call = state.activeCall.value
+    const self = state.selfInfo.value
+    if (call == null || self == null) return ''
+    const selfId = self!.id
+    if (isMultiCall()) {
+      const volumeIds: string[] = [] as string[]
+      state.speakerVolumes.value.forEach((_volume: number, id: string): void => {
+        if (id.length > 0) volumeIds.push(id)
+      })
+      volumeIds.sort((a: string, b: string): number => {
+        if (a < b) return -1
+        if (a > b) return 1
+        return 0
+      })
+      let picked: string = ''
+      for (let i = 0; i < volumeIds.length; i++) {
+        const volume: number = state.speakerVolumes.value.get(volumeIds[i]) as number
+        if (volume > PIP_SPEAKING_VOLUME) {
+          picked = volumeIds[i]
+          break
+        }
+      }
+      if (picked.length > 0) {
+        if (picked != this.pipShowingUserId) {
+          const currentHasVideo = this.pipShowingUserId.length > 0
+            && this.readPictureInPictureCameraOpened(this.pipShowingUserId) > 0
+          const now = Date.now()
+          if (currentHasVideo && this.pipLastSpeakerSwitch >= 0
+            && now - this.pipLastSpeakerSwitch < PIP_SPEAKER_SWITCH_INTERVAL_MS) {
+            return this.pipShowingUserId
+          }
+          this.pipLastSpeakerSwitch = now
+        }
+        return this.getFallbackPictureInPictureUser(picked, selfId)
+      }
+      if (this.pipShowingUserId.length > 0
+        && this.readPictureInPictureCameraOpened(this.pipShowingUserId) > 0) {
+        return this.pipShowingUserId
+      }
+      const videoUserId = this.findPictureInPictureVideoUser()
+      if (videoUserId.length > 0) return videoUserId
+      return this.pipShowingUserId.length > 0 ? this.pipShowingUserId : selfId
+    }
+    if (call!.inviteeIds.length == 0) return ''
+    const inviteeId = call!.inviteeIds[0]
+    const remoteId = selfId == inviteeId ? call!.inviterId : inviteeId
+    if (self!.status == CallParticipantStatus.Accept) {
+      return this.getFallbackPictureInPictureUser(remoteId, selfId)
+    }
+    if (self!.status == CallParticipantStatus.Waiting) {
+      if (call!.mediaType == CallMediaType.Video) return selfId
+      return this.getFallbackPictureInPictureUser(remoteId, selfId)
+    }
+    return ''
+  }
+
+  private getFallbackPictureInPictureUser(candidate: string, selfId: string): string {
+    if (candidate.length > 0 && this.readPictureInPictureCameraOpened(candidate) > 0) return candidate
+    const videoUserId = this.findPictureInPictureVideoUser()
+    if (videoUserId.length > 0) return videoUserId
+    if (selfId.length > 0 && this.readPictureInPictureCameraOpened(selfId) > 0) return selfId
+    if (candidate.length > 0 && this.readPictureInPictureCameraOpened(candidate) >= 0) return candidate
+    return selfId
+  }
+
+  private findPictureInPictureVideoUser(): string {
+    const state = useCallState()
+    const self = state.selfInfo.value
+    if (self == null) return ''
+    const participants = state.allParticipants.value
+    for (let i = 0; i < participants.length; i++) {
+      const participant = participants[i]
+      if (participant.id.length > 0 && participant.id != self!.id && participant.isCameraOpened) {
+        return participant.id
+      }
+    }
+    return ''
+  }
+
+  private readPictureInPictureCameraOpened(userId: string): number {
+    const participant = this.findParticipant(userId)
+    if (participant != null) return participant!.isCameraOpened ? 1 : 0
+    const self = useCallState().selfInfo.value
+    if (self != null && self!.id == userId) return self!.isCameraOpened ? 1 : 0
+    return -1
+  }
+
+  private loadPictureInPictureAvatars(userIds: string[]): void {
+    const self = useCallState().selfInfo.value
+    const generation = this.pipGeneration
+    userIds.forEach((userId: string): void => {
+      if (userId.length == 0 || this.pipRequestedAvatarIds.has(userId) || this.pipAvatarPaths.has(userId)) return
+      this.pipRequestedAvatarIds.set(userId, true)
+      let url: string = ''
+      if (self != null && self!.id == userId) {
+        url = self!.avatarURL
+      } else {
+        const participant = this.findParticipant(userId)
+        if (participant != null) url = participant!.avatarURL
+      }
+      if (url.length == 0) {
+        this.setPictureInPictureDefaultAvatar(userId, generation)
+        return
+      }
+      downloadAvatar(url).then((path: string): void => {
+        if (generation != this.pipGeneration) return
+        if (path.length == 0) {
+          this.setPictureInPictureDefaultAvatar(userId, generation)
+          return
+        }
+        this.pipAvatarPaths.set(userId, path)
+        this.updatePictureInPicture()
+      })
+    })
+  }
+
+  private setPictureInPictureDefaultAvatar(userId: string, generation: number): void {
+    if (generation != this.pipGeneration) return
+    const fallbackPath = getDefaultAvatarPath()
+    if (fallbackPath.length == 0) return
+    this.pipAvatarPaths.set(userId, fallbackPath)
+    this.updatePictureInPicture()
+  }
+
+  private buildPictureInPictureEnableRequest(userId: string): string {
+    const canvas: UTSJSONObject = {} as UTSJSONObject
+    canvas['width'] = PIP_CANVAS_WIDTH
+    canvas['height'] = PIP_CANVAS_HEIGHT
+    canvas['backgroundColor'] = PIP_BACKGROUND_COLOR
+    const regions: UTSJSONObject[] = [] as UTSJSONObject[]
+    regions.push(this.buildPictureInPictureRegion(PIP_DUMMY_USER_ID, userId))
+    regions.push(this.buildPictureInPictureRegion(userId, userId))
+    const params: UTSJSONObject = {} as UTSJSONObject
+    params['enable'] = true
+    params['cameraBackgroundCapture'] = true
+    params['canvas'] = canvas
+    params['regions'] = regions
+    return this.buildPictureInPictureRequest(params)
+  }
+
+  private buildPictureInPictureRegion(regionUserId: string, avatarUserId: string): UTSJSONObject {
+    const region: UTSJSONObject = {} as UTSJSONObject
+    region['userId'] = regionUserId
+    region['width'] = 1
+    region['height'] = 1
+    region['x'] = 0
+    region['y'] = 0
+    region['fillMode'] = PIP_FILL_MODE
+    region['streamType'] = PIP_STREAM_TYPE
+    region['backgroundColor'] = PIP_BACKGROUND_COLOR
+    const avatarPath = this.pipAvatarPaths.get(avatarUserId)
+    if (avatarPath != null && avatarPath!.length > 0) region['backgroundImage'] = 'file://' + avatarPath!
+    return region
+  }
+
+  private buildPictureInPictureDisableRequest(): string {
+    const params: UTSJSONObject = {} as UTSJSONObject
+    params['enable'] = false
+    params['cameraBackgroundCapture'] = false
+    return this.buildPictureInPictureRequest(params)
+  }
+
+  private buildPictureInPictureRequest(params: UTSJSONObject): string {
+    const request: UTSJSONObject = {} as UTSJSONObject
+    request['api'] = 'configPictureInPicture'
+    request['params'] = params
+    return JSON.stringify(request)
+  }
+
+  private sendPictureInPictureRequest(request: string): void {
+    if (request.length == 0 || request == this.pipParamsSignature) return
+    this.pipParamsSignature = request
+    console.log('[CallPiP] send configPictureInPicture ' + request)
+    useCallState().configurePictureInPicture(request)
+  }
+}
+
+let launcherInstance: CallLauncherImpl | null = null
+
+export function useCallLauncher(): CallLauncherImpl {
+  if (launcherInstance == null) {
+    launcherInstance = new CallLauncherImpl()
+  }
+  return launcherInstance!
+}
+
+export default useCallLauncher

@@ -1,0 +1,779 @@
+<template>
+  <view class="page" :style="pageStyle">
+    <NavBar :title="tt('scheduleDetail.title')" @back="handleBack">
+      <template #right>
+        <view v-if="canEdit && !isRoomStarted" class="more-btn" @tap.stop="handleToggleMenu">
+          <image class="more-icon" src="/uni_modules/roomkit-uvue/static/room_nav_more.png" mode="aspectFit" />
+        </view>
+      </template>
+    </NavBar>
+
+    <scroll-view class="body-scroll" direction="vertical" :show-scrollbar="false">
+      <view class="body">
+        <view class="card">
+          <view class="row">
+            <text class="row-label">{{ tt('schedule.roomName') }}</text>
+            <text class="row-value">{{ roomName }}</text>
+          </view>
+          <view class="row">
+            <text class="row-label">{{ tt('scheduleDetail.organizer') }}</text>
+            <view class="row-end">
+              <view v-if="ownerAvatar.length > 0" class="owner-avatar-wrap">
+                <RoomAvatar :url="ownerAvatar" :text="ownerText" :size="HOST_AVATAR_SIZE_RPX" />
+              </view>
+              <text class="row-value row-value--fit">{{ ownerText }}</text>
+            </view>
+          </view>
+          <view class="row">
+            <text class="row-label">{{ tt('schedule.startTime') }}</text>
+            <text class="row-value">{{ startTimeText }}</text>
+          </view>
+          <view class="row">
+            <text class="row-label">{{ tt('schedule.duration') }}</text>
+            <text class="row-value">{{ durationText }}</text>
+          </view>
+          <view v-if="attendeesList.length > 1" class="row" @tap="handleShowMembers">
+            <text class="row-label">{{ tt('schedule.attendees') }}</text>
+            <view class="row-end">
+              <view
+                v-for="(u, userIndex) in previewAvatars"
+                :key="u.userID"
+                class="members-avatar-wrap"
+                :class="{ 'members-avatar-wrap--overlap': userIndex > 0 }"
+              >
+                <image class="members-avatar" :src="u.avatarURL" mode="aspectFill" />
+              </view>
+              <text class="row-value row-value--fit members-count">{{ membersText }}</text>
+            </view>
+            <image class="row-arrow" src="/uni_modules/roomkit-uvue/static/room_chevron_right.png" mode="aspectFit" />
+          </view>
+        </view>
+
+        <view class="card">
+          <view class="row" @tap="handleCopyRoomID">
+            <text class="row-label">{{ tt('scheduleDetail.roomId') }}</text>
+            <text class="row-value">{{ roomIDText }}</text>
+            <view class="copy-btn">
+              <image class="copy-icon" src="/uni_modules/roomkit-uvue/static/room_copy_accent.png" mode="aspectFit" />
+            </view>
+          </view>
+          <view v-if="isRoomEncrypted" class="row" @tap="handleCopyPassword">
+            <text class="row-label">{{ tt('scheduleDetail.roomPassword') }}</text>
+            <text class="row-value">{{ roomPassword }}</text>
+            <view class="copy-btn">
+              <image class="copy-icon" src="/uni_modules/roomkit-uvue/static/room_copy_accent.png" mode="aspectFit" />
+            </view>
+          </view>
+        </view>
+      </view>
+    </scroll-view>
+
+    <BottomBar>
+      <view class="foot-btn foot-btn--secondary" @tap="handleCopyInvite">
+        <text class="foot-btn-text foot-btn-text--secondary">{{ tt('scheduleDetail.copyInvite') }}</text>
+      </view>
+      <view class="foot-btn" @tap="handleEnterRoom">
+        <text class="foot-btn-text">{{ tt('scheduleDetail.enterRoom') }}</text>
+      </view>
+    </BottomBar>
+
+    <view v-if="isMenuVisible" class="menu-mask" @tap="handleCloseMenu"></view>
+    <view v-if="isMenuVisible" class="menu" :style="menuStyle" @tap.stop="noop">
+      <view class="menu-item" @tap="handleMenuEdit">
+        <image class="menu-icon" src="/uni_modules/roomkit-uvue/static/room_menu_edit.png" mode="aspectFit" />
+        <text class="menu-text">{{ tt('schedule.editTitle') }}</text>
+      </view>
+      <view class="menu-item" @tap="handleMenuCancel">
+        <image class="menu-icon" src="/uni_modules/roomkit-uvue/static/room_menu_cancel.png" mode="aspectFit" />
+        <text class="menu-text menu-text--danger">{{ tt('scheduleDetail.cancelMeeting') }}</text>
+      </view>
+    </view>
+
+    <RoomDialog
+      :model-value="isDialogVisible"
+      :title="dialogTitle"
+      :primary-button-text="dialogConfirmText"
+      :secondary-button-text="dialogCancelText"
+      :message="dialogMessage"
+      @update:modelValue="handleDialogVisibleChange"
+      @primaryClick="handleDialogConfirm"
+    />
+
+    <RoomPopup :visible="isMembersSheetVisible" contentHeight="AUTO" @dismiss="handleCloseMembers">
+      <text class="members-sheet-title">{{ attendeesTitleText }}</text>
+      <scroll-view class="members-sheet-list" direction="vertical">
+        <view
+          v-for="u in attendeesList"
+          :key="u.userID"
+          class="sheet-member-item"
+        >
+          <view class="member-avatar-wrap">
+            <RoomAvatar :url="u.avatarURL.length > 0 ? u.avatarURL : DEFAULT_IMAGE_URL" :text="u.displayName" :size="MEMBER_AVATAR_SIZE_RPX" />
+          </view>
+          <text class="member-name">{{ u.displayName }}</text>
+          <view v-if="u.isHost" class="member-tag">
+            <text class="member-tag-text">{{ tt('scheduleDetail.host') }}</text>
+          </view>
+        </view>
+      </scroll-view>
+    </RoomPopup>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, onBeforeMount, onMounted, onUnmounted } from 'vue'
+import { applyTopWindowInsets } from '@/uni_modules/roomkit-uvue/utils/windowInsets'
+
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { RoomTypeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import type { RoomInfo, RoomUser } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import RoomDialog from '@/uni_modules/roomkit-uvue/components/base/Dialog/index.uvue'
+import RoomAvatar from '@/uni_modules/roomkit-uvue/components/base/Avatar/index.uvue'
+import RoomPopup from '@/uni_modules/roomkit-uvue/components/base/Popup/index.uvue'
+import NavBar from '@/pages/room/components/base/NavBar/index.uvue'
+import BottomBar from '@/pages/room/components/base/BottomBar/index.uvue'
+import {
+  NAV_CONTENT_HEIGHT_RPX,
+  ERR_ROOM_DISMISSED,
+  DEFAULT_DURATION_MINUTES,
+  DELETE_SUCCESS_BACK_DELAY_MS,
+  HOST_AVATAR_SIZE_RPX,
+  MEMBER_AVATAR_SIZE_RPX,
+  MENU_OVERLAP_RPX,
+  MAX_PREVIEW_AVATARS,
+  DEFAULT_IMAGE_URL,
+} from '@/pages/room/constants/preRoom'
+import { SECONDS_PER_MINUTE, MS_PER_SECOND } from '@/uni_modules/roomkit-uvue/constants/common'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import { formatDuration, formatFullDateTime, formatRoomIDDisplay } from '@/pages/room/utils/roomScheduleUtils'
+import { decodeQueryValue } from '@/pages/room/utils/roomRouteQuery'
+import { showToast } from '@/uni_modules/tuikit-atomicx-uvue/utils/toast'
+import { t, tt, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from '@/pages/room/locales/index'
+import { showSdkError, parseSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+
+registerLocale(zhCN, en)
+
+type MemberItem = {
+  userID: string
+  displayName: string
+  avatarURL: string
+  isHost: boolean
+}
+
+type PreviewAvatarItem = {
+  userID: string
+  avatarURL: string
+}
+
+const MAX_ATTENDEE_PAGES = 50
+const DIALOG_ACTION_CANCEL_ROOM = 'cancelRoom'
+const DIALOG_ACTION_ROOM_DISMISSED = 'roomDismissed'
+
+const props = withDefaults(
+  defineProps<{
+    options?: UTSJSONObject | null
+  }>(),
+  {
+    options: null,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'back'): void
+  (e: 'edit', params: UTSJSONObject): void
+  (e: 'enter', params: UTSJSONObject): void
+}>()
+
+const isDialogVisible = ref<boolean>(false)
+const dialogAction = ref<string>(DIALOG_ACTION_CANCEL_ROOM)
+const dialogTitle = ref<string>('')
+const dialogMessage = ref<string>('')
+const dialogConfirmText = ref<string>('')
+const dialogCancelText = ref<string>('')
+
+const { loginUserInfo } = useLoginState()
+const roomState = useRoomState()
+
+const roomID = ref<string>('')
+const roomInfo = ref<RoomInfo | null>(null)
+const scheduledAttendees = ref<RoomUser[]>([])
+
+const windowHeightPx: number = uni.getSystemInfoSync().windowHeight
+const pageStyle: string = 'min-height: ' + windowHeightPx.toString() + 'px;'
+const menuTopPx: number = applyTopWindowInsets(rpxToPx(NAV_CONTENT_HEIGHT_RPX - MENU_OVERLAP_RPX))
+const menuStyle: string = 'top: ' + menuTopPx.toString() + 'px;'
+const isMenuVisible = ref<boolean>(false)
+const isMembersSheetVisible = ref<boolean>(false)
+let backTimerId: number | null = null
+
+const canEdit = computed<boolean>((): boolean => {
+  const info = roomInfo.value
+  const ownerUserID: string = info == null ? '' : info!.roomOwner.userID
+  const loginInfo = loginUserInfo.value
+  const localUserID: string = loginInfo == null ? '' : (loginInfo!.userID ?? '')
+  return ownerUserID.length > 0 && localUserID.length > 0 && ownerUserID == localUserID
+})
+
+const scheduledStartSec = computed<number>((): number => {
+  const info = roomInfo.value
+  if (info == null) return 0
+  return info!.scheduledStartTime ?? 0
+})
+
+const scheduledEndSec = computed<number>((): number => {
+  const info = roomInfo.value
+  if (info == null) return 0
+  return info!.scheduledEndTime ?? 0
+})
+
+const isRoomStarted = computed<boolean>((): boolean => {
+  const startSec = scheduledStartSec.value
+  if (startSec <= 0) return false
+  return Math.floor(Date.now() / MS_PER_SECOND) >= startSec
+})
+
+const roomName = computed<string>((): string => {
+  const info = roomInfo.value
+  if (info == null || info!.roomName.length == 0) return roomID.value
+  return info!.roomName
+})
+const roomPassword = computed<string>((): string => {
+  const info = roomInfo.value
+  if (info == null) return ''
+  return info!.password ?? ''
+})
+const isRoomEncrypted = computed<boolean>((): boolean => roomPassword.value.length > 0)
+const startTimeText = computed<string>((): string => formatFullDateTime(scheduledStartSec.value * MS_PER_SECOND))
+
+const resolveUserDisplayName = (user: RoomUser): string => {
+  return user.userName.length > 0 ? user.userName : user.userID
+}
+
+const ownerText = computed<string>((): string => {
+  const info = roomInfo.value
+  if (info == null) return ''
+  return resolveUserDisplayName(info!.roomOwner)
+})
+const ownerAvatar = computed<string>((): string => {
+  const info = roomInfo.value
+  if (info == null) return ''
+  return info!.roomOwner.avatarURL
+})
+
+const attendeesList = computed<MemberItem[]>((): MemberItem[] => {
+  const list: MemberItem[] = []
+  const info = roomInfo.value
+  let ownerUserID: string = ''
+  if (info != null) {
+    const owner = info!.roomOwner
+    ownerUserID = owner.userID
+    list.push({
+      userID: owner.userID,
+      displayName: resolveUserDisplayName(owner),
+      avatarURL: owner.avatarURL,
+      isHost: true,
+    } as MemberItem)
+  }
+  let attendees: RoomUser[] = scheduledAttendees.value
+  if (attendees.length == 0 && info != null) {
+    const fallbackAttendees = info!.scheduleAttendees
+    if (fallbackAttendees != null) attendees = fallbackAttendees!
+  }
+  for (let i = 0; i < attendees.length; i++) {
+    const attendee = attendees[i]
+    if (info != null && attendee.userID == ownerUserID) continue
+    list.push({
+      userID: attendee.userID,
+      displayName: resolveUserDisplayName(attendee),
+      avatarURL: attendee.avatarURL,
+      isHost: false,
+    } as MemberItem)
+  }
+  return list
+})
+
+const previewAvatars = computed<PreviewAvatarItem[]>((): PreviewAvatarItem[] => {
+  const previewList = attendeesList.value.slice(0, MAX_PREVIEW_AVATARS)
+  return previewList.map((attendee: MemberItem): PreviewAvatarItem => {
+    return {
+      userID: attendee.userID,
+      avatarURL: attendee.avatarURL.length > 0 ? attendee.avatarURL : DEFAULT_IMAGE_URL,
+    } as PreviewAvatarItem
+  })
+})
+const membersText = computed<string>((): string => {
+  const params: UTSJSONObject = { count: attendeesList.value.length }
+  const key = attendeesList.value.length > MAX_PREVIEW_AVATARS ? 'schedule.membersMore' : 'schedule.membersCount'
+  return t(key, params)
+})
+const attendeesTitleText = computed<string>((): string => {
+  const params: UTSJSONObject = { count: attendeesList.value.length }
+  return t('scheduleDetail.attendeesTitle', params)
+})
+const roomIDText = computed<string>((): string => formatRoomIDDisplay(roomID.value))
+const durationText = computed<string>((): string => {
+  const startSec = scheduledStartSec.value
+  const endSec = scheduledEndSec.value
+  if (startSec <= 0 || endSec <= startSec) return ''
+  return formatDuration(Math.round((endSec - startSec) / SECONDS_PER_MINUTE))
+})
+
+function openDialog(action: string): void {
+  dialogAction.value = action
+  if (action == DIALOG_ACTION_ROOM_DISMISSED) {
+    dialogTitle.value = tt('scheduleDetail.destroyedTitle')
+    dialogMessage.value = tt('scheduleDetail.destroyedMessage')
+    dialogConfirmText.value = tt('common.ok')
+    dialogCancelText.value = ''
+  } else {
+    dialogTitle.value = tt('scheduleDetail.cancelRoom')
+    dialogMessage.value = tt('scheduleDetail.cancelMessage')
+    dialogConfirmText.value = tt('scheduleDetail.cancelRoom')
+    dialogCancelText.value = tt('scheduleDetail.cancelLater')
+  }
+  isDialogVisible.value = true
+}
+
+async function fetchScheduledAttendees(): Promise<void> {
+  if (roomID.value.length == 0) return
+  const collected: RoomUser[] = []
+  let cursor: string = ''
+  try {
+    for (let pageIndex = 0; pageIndex < MAX_ATTENDEE_PAGES; pageIndex++) {
+      const res = await roomState.getScheduledAttendees({ roomID: roomID.value, cursor: cursor })
+      for (let i = 0; i < res.attendees.length; i++) {
+        collected.push(res.attendees[i])
+      }
+      if (res.cursor.length == 0) break
+      cursor = res.cursor
+    }
+  } catch (e: any) {
+    console.warn('[scheduleDetail] getScheduledAttendees failed:', e)
+    return
+  }
+  scheduledAttendees.value = collected
+}
+
+async function fetchRoomInfo(): Promise<void> {
+  if (roomID.value.length == 0) return
+  try {
+    const info = await roomState.getRoomInfo({ roomID: roomID.value })
+    roomInfo.value = info
+  } catch (e: any) {
+    const code = parseSdkError(e).code
+    if (code == ERR_ROOM_DISMISSED) {
+      if (!isDialogVisible.value) openDialog(DIALOG_ACTION_ROOM_DISMISSED)
+      return
+    }
+    console.warn('[scheduleDetail] fetchRoomInfo failed:', e)
+    return
+  }
+  await fetchScheduledAttendees()
+}
+
+function handlePageShow(): void {
+  fetchRoomInfo()
+}
+
+onBeforeMount((): void => {
+  const options = props.options
+  if (options == null) {
+    roomID.value = ''
+    return
+  }
+  roomID.value = decodeQueryValue(options!.getString('roomID'))
+})
+
+onMounted((): void => {
+  fetchRoomInfo()
+})
+
+onUnmounted((): void => {
+  const pendingTimerId = backTimerId
+  if (pendingTimerId != null) clearTimeout(pendingTimerId!)
+  backTimerId = null
+})
+
+defineExpose({ handlePageShow })
+
+function handleBack(): void {
+  emit('back')
+}
+
+function handleEdit(): void {
+  const info = roomInfo.value
+  if (info == null) return
+  const startSec = scheduledStartSec.value
+  const endSec = scheduledEndSec.value
+  const duration: number = endSec > startSec
+    ? Math.round((endSec - startSec) / SECONDS_PER_MINUTE)
+    : DEFAULT_DURATION_MINUTES
+  const params: UTSJSONObject = {
+    roomID: roomID.value,
+    roomName: info!.roomName,
+    roomType: info!.roomType > 0 ? info!.roomType : RoomTypeValue.Standard,
+    startTime: startSec * MS_PER_SECOND,
+    duration: duration,
+    allMicDisabled: info!.isAllMicrophoneDisabled == true ? 1 : 0,
+    allCameraDisabled: info!.isAllCameraDisabled == true ? 1 : 0,
+    allMessageDisabled: info!.isAllMessageDisabled == true ? 1 : 0,
+    allScreenShareDisabled: info!.isAllScreenShareDisabled == true ? 1 : 0,
+    password: info!.password ?? '',
+  }
+  emit('edit', params)
+}
+
+function handleEnterRoom(): void {
+  if (roomID.value.length == 0) return
+  const params: UTSJSONObject = {
+    mode: 'join',
+    roomID: roomID.value,
+    autoEnableCamera: 0,
+    autoEnableMicrophone: 1,
+    autoEnableSpeaker: 1,
+  }
+  emit('enter', params)
+}
+
+function copyTextToClipboard(text: string, successMessage: string): void {
+  uni.setClipboardData({
+    data: text,
+    showToast: false,
+    success: (_res) => {
+      showToast(successMessage)
+    },
+    fail: (_err) => {
+      showToast(tt('RoomCommon.Failure.Copy'))
+    },
+  } as SetClipboardDataOptions)
+}
+
+function buildValueParams(value: string): UTSJSONObject {
+  const params: UTSJSONObject = { value: value }
+  return params
+}
+
+function handleCopyInvite(): void {
+  if (roomID.value.length == 0) return
+  const lines: string[] = [t('inviteSheet.lineRoomName', buildValueParams(roomName.value))]
+  if (startTimeText.value.length > 0) lines.push(t('inviteSheet.lineRoomTime', buildValueParams(startTimeText.value)))
+  lines.push(t('inviteSheet.lineRoomId', buildValueParams(roomIDText.value)))
+  if (isRoomEncrypted.value) lines.push(t('inviteSheet.lineRoomPassword', buildValueParams(roomPassword.value)))
+  copyTextToClipboard(lines.join('\n'), tt('scheduleDetail.inviteCopied'))
+}
+
+function handleCopyRoomID(): void {
+  if (roomID.value.length == 0) return
+  copyTextToClipboard(roomID.value, tt('scheduleDetail.roomIdCopied'))
+}
+
+function handleCopyPassword(): void {
+  if (roomPassword.value.length == 0) return
+  copyTextToClipboard(roomPassword.value, tt('scheduleDetail.passwordCopied'))
+}
+
+function handleShowMembers(): void {
+  isMembersSheetVisible.value = true
+}
+
+function handleCloseMembers(): void {
+  isMembersSheetVisible.value = false
+}
+
+function handleToggleMenu(): void {
+  isMenuVisible.value = !isMenuVisible.value
+}
+
+function handleCloseMenu(): void {
+  isMenuVisible.value = false
+}
+
+function handleMenuEdit(): void {
+  handleCloseMenu()
+  handleEdit()
+}
+
+function handleMenuCancel(): void {
+  handleCloseMenu()
+  openDialog(DIALOG_ACTION_CANCEL_ROOM)
+}
+
+function handleDialogVisibleChange(isVisible: boolean): void {
+  isDialogVisible.value = isVisible
+}
+
+async function cancelRoom(): Promise<void> {
+  try {
+    await roomState.cancelScheduledRoom({ roomID: roomID.value })
+  } catch (e: any) {
+    showSdkError(e)
+    return
+  }
+  backTimerId = setTimeout((): void => {
+    backTimerId = null
+    emit('back')
+  }, DELETE_SUCCESS_BACK_DELAY_MS)
+}
+
+function handleDialogConfirm(): void {
+  isDialogVisible.value = false
+  if (dialogAction.value == DIALOG_ACTION_ROOM_DISMISSED) {
+    emit('back')
+    return
+  }
+  cancelRoom()
+}
+</script>
+
+<style>
+.page {
+  flex: 1;
+  background-color: #F2F3F5;
+  flex-direction: column;
+}
+
+.body-scroll {
+  flex: 1;
+}
+
+.body {
+  padding-top: 24rpx;
+  padding-bottom: 32rpx;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  flex-direction: column;
+}
+
+.card {
+  margin-bottom: 24rpx;
+  padding-top: 8rpx;
+  padding-bottom: 8rpx;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  background-color: #FFFFFF;
+  border-radius: 24rpx;
+  flex-direction: column;
+}
+
+.row {
+  height: 112rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.row-label {
+  min-width: 176rpx;
+  margin-right: 32rpx;
+  font-size: 30rpx;
+  font-weight: 400;
+  color: #1C1B1C;
+}
+
+.row-value {
+  flex: 1;
+  font-size: 30rpx;
+  font-weight: 400;
+  color: #636263;
+  text-align: right;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.row-value--fit {
+  flex: 0;
+  flex-shrink: 1;
+}
+
+.row-end {
+  flex: 1;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+}
+
+.row-arrow {
+  width: 32rpx;
+  height: 32rpx;
+  margin-left: 8rpx;
+}
+
+.owner-avatar-wrap {
+  margin-right: 8rpx;
+}
+
+.members-avatar-wrap {
+  padding-top: 0rpx;
+  padding-bottom: 0rpx;
+  padding-left: 0rpx;
+  padding-right: 0rpx;
+  border-radius: 24rpx;
+  background-color: #FFFFFF;
+}
+
+.members-avatar-wrap--overlap {
+  margin-left: -12rpx;
+}
+
+.members-avatar {
+  width: 48rpx;
+  height: 48rpx;
+  border-radius: 24rpx;
+}
+
+.members-count {
+  margin-left: 8rpx;
+}
+
+.copy-btn {
+  width: 52rpx;
+  height: 52rpx;
+  margin-left: 8rpx;
+  border-radius: 16rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.copy-icon {
+  width: 32rpx;
+  height: 32rpx;
+}
+
+.foot-btn {
+  flex: 1;
+  height: 96rpx;
+  border-radius: 24rpx;
+  background-color: #0071E3;
+  justify-content: center;
+  align-items: center;
+}
+
+.foot-btn--secondary {
+  margin-right: 24rpx;
+  background-color: #FFFFFF;
+}
+
+.foot-btn-text {
+  font-size: 30rpx;
+  font-weight: 400;
+  color: #FFFFFF;
+}
+
+.foot-btn-text--secondary {
+  color: #1C1B1C;
+}
+
+.more-btn {
+  width: 62rpx;
+  height: 62rpx;
+  margin-right: 30rpx;
+  border-radius: 16rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.more-icon {
+  width: 38rpx;
+  height: 38rpx;
+}
+
+.menu-mask {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+
+.menu {
+  position: absolute;
+  right: 15rpx;
+  width: 261rpx;
+  padding-top: 12rpx;
+  padding-bottom: 12rpx;
+  padding-left: 12rpx;
+  padding-right: 12rpx;
+  background-color: #FFFFFF;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.14);
+  border-radius: 28rpx;
+  flex-direction: column;
+}
+
+.menu-item {
+  height: 85rpx;
+  padding-left: 23rpx;
+  padding-right: 31rpx;
+  border-radius: 24rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.menu-icon {
+  width: 38rpx;
+  height: 38rpx;
+  margin-right: 19rpx;
+}
+
+.menu-text {
+  font-size: 32rpx;
+  color: #1C1B1C;
+}
+
+.menu-text--danger {
+  color: #FF453A;
+}
+
+.members-sheet-title {
+  padding-top: 8rpx;
+  padding-bottom: 23rpx;
+  padding-left: 31rpx;
+  padding-right: 31rpx;
+  font-size: 32rpx;
+  font-weight: 600;
+  color: #1C1B1C;
+}
+
+.members-sheet-list {
+  max-height: 600rpx;
+}
+
+.sheet-member-item {
+  height: 115rpx;
+  padding-left: 31rpx;
+  padding-right: 31rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+.member-avatar-wrap {
+  margin-right: 23rpx;
+}
+
+.member-name {
+  flex-shrink: 1;
+  font-size: 32rpx;
+  color: #1C1B1C;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.member-tag {
+  height: 35rpx;
+  margin-left: 23rpx;
+  padding-left: 12rpx;
+  padding-right: 12rpx;
+  border-radius: 16rpx;
+  background-color: rgba(0, 113, 227, 0.14);
+  justify-content: center;
+}
+
+.member-tag-text {
+  font-size: 22rpx;
+  font-weight: 600;
+  color: #0071E3;
+}
+</style>

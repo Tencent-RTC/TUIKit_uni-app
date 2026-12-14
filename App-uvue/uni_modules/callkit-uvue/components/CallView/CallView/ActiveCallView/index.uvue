@@ -1,0 +1,396 @@
+<template>
+  <view class="tuicallkit-active-call">
+    <view class="tuicallkit-active-call-render">
+      <CallRenderView @viewtap="toggleImmersive" @captiontopchange="updateCaptionTop" />
+    </view>
+
+    <view v-if="!connected && !isMulti && callId.length > 0" class="tuicallkit-active-call-outgoing">
+      <OutgoingOverlay />
+    </view>
+
+    <view class="tuicallkit-active-call-top" :style="statusBarStyle">
+      <TopBarView :hidden="topBarHidden" @pip="emitMinimize" @invite="openInviteSheet" />
+    </view>
+
+    <view
+      v-if="showCaptionSlot"
+      class="tuicallkit-active-call-transcript"
+      :style="transcriptInteractiveStyle"
+      @click.stop="openTranscriptionSettings"
+    >
+      <TranscriptView
+        v-if="showTranscript"
+        :callId="callId"
+        :hidden="transcriptHidden"
+        :maxHeight="transcriptMaxHeightRpx"
+        @open-settings="openTranscriptionSettings"
+        @card-visible-change="setCaptionCardVisible"
+      />
+    </view>
+
+    <view class="tuicallkit-active-call-control" :style="controlStyle">
+      <CallControlPanel
+        :immersive="immersive"
+        :background="barBgLatched"
+        @speaker="toggleAudioRouteMenu"
+        @toggle-captions="toggleCaptions"
+        @toggle-immersive="exitImmersive"
+        @surface="toggleImmersive"
+        @height="updateControlHeight"
+      />
+    </view>
+
+    <view v-if="showRouteMenu" class="tuicallkit-active-call-bubble-mask" @click="closeRouteMenu"></view>
+    <view v-if="routeRendered" class="tuicallkit-active-call-route" :style="routeStyle">
+      <AudioRouteBubble :visible="showRouteMenu" :arrowLeft="routeArrowLeft" @close="closeRouteMenu" />
+    </view>
+
+    <InviteMemberSheet
+      v-if="inviteRendered"
+      :visible="showInviteSheet"
+      @update:visible="setInviteVisible"
+      @invite="closeInviteSheet"
+    />
+
+    <TranscriptionSettingsSheet
+      v-if="transcriptionRendered"
+      :visible="showTranscriptionSettings"
+      @update:visible="setTranscriptionVisible"
+      @pick-language="openLanguagePicker"
+    />
+
+    <LanguagePickerSheet
+      v-if="languageRendered"
+      :visible="showLanguagePicker"
+      @update:visible="setLanguageVisible"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { CallMediaType, CallParticipantStatus, type CallParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { registerLocale, t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from './locales/index'
+import { aiZhCN, aiEn } from '../../../AITranscriber/locales/index'
+import { useTranscription } from '../../../AITranscriber/useTranscription'
+import { showToast } from '../../../Common/CallToast/useCallToast'
+import { getLocalProfile, loadMissingProfiles } from '../../../../utils/contactProfiles'
+import { getControlPanelMode, calcControlPanelHeight } from '../../../../utils/controlPanelMetrics'
+import { callLeaving } from '../../../../utils/callLeaving'
+import { useIsMultiCall } from '../../../../utils/callMultiMode'
+import CallRenderView from './CallRenderView/index.uvue'
+import OutgoingOverlay from './Overlays/OutgoingOverlay/index.uvue'
+import TopBarView from '../../Top/TopBarView/index.uvue'
+import CallControlPanel from '../../Bottom/CallControlPanel/index.uvue'
+import AudioRouteBubble from '../../Bottom/AudioRouteBubble/index.uvue'
+import InviteMemberSheet from '../../Top/InviteMemberSheet/index.uvue'
+import TranscriptView from '../../../AITranscriber/TranscriptView/index.uvue'
+import TranscriptionSettingsSheet from '../../../AITranscriber/TranscriptionSettingsSheet/index.uvue'
+import LanguagePickerSheet from '../../../AITranscriber/LanguagePickerSheet/index.uvue'
+
+registerLocale(zhCN, en)
+registerLocale(aiZhCN, aiEn)
+
+const ROUTE_BUBBLE_WIDTH_RPX: number = 528
+const ROUTE_ANCHOR_CENTER_RPX: number = 281
+const ROUTE_SIDE_MARGIN_RPX: number = 24
+const ROUTE_ARROW_HALF_WIDTH_RPX: number = 20
+const ROUTE_ARROW_RADIUS_GUARD_RPX: number = 40
+const ZOOM_CAPTION_TOP_RATIO: number = 490 / 852
+const TRANSCRIPT_GAP_RPX: number = 16
+const TRANSCRIPT_MIN_MAX_HEIGHT_RPX: number = 120
+
+const props = withDefaults(defineProps<{
+  connected?: boolean
+  initialImmersive?: boolean
+}>(), {
+  connected: false,
+  initialImmersive: false
+})
+
+const emit = defineEmits<{
+  (e: 'pip', immersive: boolean): void
+}>()
+
+const callState = useCallState()
+const isMulti = useIsMultiCall()
+const participantCount = computed<number>((): number => callState.allParticipants.value.length)
+const isFourPersonCall = computed<boolean>((): boolean => participantCount.value == 4)
+const isCaptionMulti = computed<boolean>((): boolean => participantCount.value >= 3 && !isFourPersonCall.value)
+const transcription = useTranscription()
+
+const showRouteMenu = ref<boolean>(false)
+const showInviteSheet = ref<boolean>(false)
+const showTranscriptionSettings = ref<boolean>(false)
+const showLanguagePicker = ref<boolean>(false)
+const routeRendered = ref<boolean>(false)
+const inviteRendered = ref<boolean>(false)
+const transcriptionRendered = ref<boolean>(false)
+const languageRendered = ref<boolean>(false)
+const immersive = ref<boolean>(props.initialImmersive)
+const barBgLatched = ref<boolean>(false)
+const captionTop = ref<number>(0)
+const captionCardVisible = ref<boolean>(false)
+
+const isVideo = computed<boolean>((): boolean => {
+  const call = callState.activeCall.value
+  return call != null && call!.mediaType == CallMediaType.Video
+})
+
+const callId = computed<string>((): string => {
+  const call = callState.activeCall.value
+  return call == null ? '' : call!.callId
+})
+
+const controlHeightRpx = ref<number>(
+  calcControlPanelHeight(getControlPanelMode(immersive.value, isMulti.value), isVideo.value || isMulti.value)
+)
+
+const topBarHidden = computed<boolean>((): boolean => immersive.value && !isMulti.value)
+
+const statusBarStyle = computed<string>((): string => {
+  try {
+    const height = uni.getSystemInfoSync().statusBarHeight
+    return 'padding-top: ' + (height > 0 ? height : 0).toString() + 'px;'
+  } catch (e) {
+    return 'padding-top: 0px;'
+  }
+})
+
+const controlStyle = computed<string>((): string => 'height: ' + controlHeightRpx.value.toString() + 'rpx;')
+
+const routeLeftRpx = computed<number>((): number => {
+  const maxLeft = 750 - ROUTE_BUBBLE_WIDTH_RPX - ROUTE_SIDE_MARGIN_RPX
+  return Math.min(Math.max(ROUTE_ANCHOR_CENTER_RPX - ROUTE_BUBBLE_WIDTH_RPX / 2, ROUTE_SIDE_MARGIN_RPX), maxLeft)
+})
+
+const routeStyle = computed<string>((): string => {
+  return 'left: ' + routeLeftRpx.value.toString() + 'rpx;'
+    + ' bottom: ' + (controlHeightRpx.value - 22).toString() + 'rpx;'
+})
+
+const routeArrowLeft = computed<number>((): number => {
+  const raw = ROUTE_ANCHOR_CENTER_RPX - routeLeftRpx.value - ROUTE_ARROW_HALF_WIDTH_RPX
+  const max = ROUTE_BUBBLE_WIDTH_RPX - ROUTE_ARROW_HALF_WIDTH_RPX * 2 - ROUTE_ARROW_RADIUS_GUARD_RPX
+  return Math.min(Math.max(raw, ROUTE_ARROW_RADIUS_GUARD_RPX), max)
+})
+
+watch(showRouteMenu, (open: boolean): void => {
+  if (open) routeRendered.value = true
+}, { immediate: true })
+
+watch(showInviteSheet, (open: boolean): void => {
+  if (open) inviteRendered.value = true
+}, { immediate: true })
+
+watch(showTranscriptionSettings, (open: boolean): void => {
+  if (open) transcriptionRendered.value = true
+}, { immediate: true })
+
+watch(showLanguagePicker, (open: boolean): void => {
+  if (open) languageRendered.value = true
+}, { immediate: true })
+
+function updateControlHeight(height: number): void {
+  if (height > 0) controlHeightRpx.value = height
+}
+
+const memberStatus: Map<string, CallParticipantStatus> = new Map<string, CallParticipantStatus>()
+const memberNames: Map<string, string> = new Map<string, string>()
+let memberDiffReady: boolean = false
+
+function getMemberName(id: string): string {
+  const name = memberNames.get(id)
+  if (name != null && name!.length > 0) return name!
+  const cached = getLocalProfile(id)
+  return cached != null && cached!.name.length > 0 ? cached!.name : id
+}
+
+watch(callState.allParticipants, (list: CallParticipant[]): void => {
+  if (callLeaving.value) return
+  const selfId = callState.selfInfo.value?.id ?? ''
+  const hasCall = callId.value.length > 0
+  const current: Map<string, CallParticipantStatus> = new Map<string, CallParticipantStatus>()
+  const missing: string[] = [] as string[]
+  list.forEach((participant: CallParticipant): void => {
+    if (participant.id.length == 0 || participant.id == selfId) return
+    current.set(participant.id, participant.status)
+    if (participant.name.length > 0) {
+      memberNames.set(participant.id, participant.name)
+    } else if (!memberNames.has(participant.id)) {
+      missing.push(participant.id)
+    }
+  })
+  if (missing.length > 0) loadMissingProfiles(missing, null)
+  if (memberDiffReady && hasCall && isMulti.value) {
+    current.forEach((status: CallParticipantStatus, id: string): void => {
+      if (status == CallParticipantStatus.Accept && memberStatus.get(id) != CallParticipantStatus.Accept) {
+        showToast(t('call.memberJoined', { name: getMemberName(id) } as UTSJSONObject))
+      }
+    })
+  }
+  memberStatus.clear()
+  current.forEach((status: CallParticipantStatus, id: string): void => {
+    memberStatus.set(id, status)
+  })
+  memberDiffReady = true
+}, { immediate: true })
+
+function readWindowSize(): UTSJSONObject {
+  try {
+    const info = uni.getSystemInfoSync()
+    return { width: info.windowWidth, height: info.windowHeight } as UTSJSONObject
+  } catch (e) {
+    return { width: 0, height: 0 } as UTSJSONObject
+  }
+}
+
+const windowSize = readWindowSize()
+const windowWidthPx: number = windowSize.getNumber('width') ?? 0
+const windowHeightPx: number = windowSize.getNumber('height') ?? 0
+
+const isZoomed = computed<boolean>((): boolean => {
+  return isMulti.value
+    && windowHeightPx > 0
+    && captionTop.value > windowHeightPx * ZOOM_CAPTION_TOP_RATIO
+})
+
+watch(isZoomed, (zoomed: boolean): void => {
+  if (!zoomed || !props.connected || immersive.value) return
+  immersive.value = true
+  barBgLatched.value = true
+})
+
+const showCaptionSlot = computed<boolean>((): boolean => {
+  if (callId.value.length == 0) return false
+  if (isCaptionMulti.value) return true
+  if (isMulti.value) return false
+  return props.connected && transcription.enabled.value
+})
+
+const showTranscript = computed<boolean>((): boolean => {
+  return transcription.enabled.value
+    && props.connected
+    && callId.value.length > 0
+    && !isFourPersonCall.value
+})
+
+watch(showTranscript, (visible: boolean): void => {
+  if (!visible) captionCardVisible.value = false
+})
+
+const transcriptHidden = computed<boolean>((): boolean => immersive.value && !isMulti.value)
+
+const captionTopRpx = computed<number>((): number => {
+  if (captionTop.value <= 0 || windowWidthPx <= 0) return 0
+  return (captionTop.value * 750) / windowWidthPx
+})
+
+const transcriptStyle = computed<string>((): string => {
+  return 'bottom: ' + (controlHeightRpx.value + TRANSCRIPT_GAP_RPX).toString() + 'rpx;'
+})
+
+const transcriptInteractiveStyle = computed<string>((): string => {
+  return transcriptStyle.value + 'pointer-events: ' + (captionCardVisible.value ? 'auto' : 'none') + ';'
+})
+
+const transcriptMaxHeightRpx = computed<number>((): number => {
+  if (!isCaptionMulti.value || captionTopRpx.value <= 0 || windowHeightPx <= 0 || windowWidthPx <= 0) return 0
+  const windowHeightRpx = (windowHeightPx * 750) / windowWidthPx
+  return Math.max(
+    windowHeightRpx - controlHeightRpx.value - TRANSCRIPT_GAP_RPX - captionTopRpx.value,
+    TRANSCRIPT_MIN_MAX_HEIGHT_RPX
+  )
+})
+
+const closeRouteMenu = (): void => {
+  showRouteMenu.value = false
+}
+
+watch(callId, (id: string, prev: string): void => {
+  if (prev != null && prev.length > 0 && id.length == 0) {
+    immersive.value = false
+    barBgLatched.value = false
+    captionTop.value = 0
+    captionCardVisible.value = false
+    closeRouteMenu()
+  }
+})
+
+function toggleImmersive(): void {
+  if (!props.connected) return
+  if (showRouteMenu.value) {
+    closeRouteMenu()
+    return
+  }
+  if (!isVideo.value && !isMulti.value) return
+  if (immersive.value) {
+    immersive.value = false
+    return
+  }
+  immersive.value = true
+  barBgLatched.value = isMulti.value
+}
+
+function updateCaptionTop(top: number): void {
+  if (top > 0) captionTop.value = top
+}
+
+function exitImmersive(): void {
+  immersive.value = false
+}
+
+function emitMinimize(): void {
+  console.log('[CallFloat] ActiveCallView.emitMinimize immersive=' + (immersive.value ? '1' : '0'))
+  emit('pip', immersive.value)
+}
+
+function openInviteSheet(): void {
+  showInviteSheet.value = true
+}
+
+function setInviteVisible(value: boolean): void {
+  showInviteSheet.value = value
+}
+
+function closeInviteSheet(_ids: string[]): void {
+  showInviteSheet.value = false
+}
+
+function toggleAudioRouteMenu(): void {
+  showRouteMenu.value = !showRouteMenu.value
+}
+
+function toggleCaptions(): void {
+  transcription.setTranscriptionEnabled(!transcription.enabled.value)
+}
+
+function setCaptionCardVisible(visible: boolean): void {
+  captionCardVisible.value = visible
+}
+
+function openTranscriptionSettings(): void {
+  if (!captionCardVisible.value) return
+  showTranscriptionSettings.value = true
+}
+
+function setTranscriptionVisible(value: boolean): void {
+  showTranscriptionSettings.value = value
+}
+
+function openLanguagePicker(): void {
+  showTranscriptionSettings.value = false
+  showLanguagePicker.value = true
+}
+
+function setLanguageVisible(value: boolean): void {
+  showLanguagePicker.value = value
+}
+
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

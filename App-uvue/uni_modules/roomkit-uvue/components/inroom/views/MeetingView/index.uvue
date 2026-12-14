@@ -1,0 +1,196 @@
+<template>
+  <view class="meeting-view" :style="'height: ' + windowHeightPx + 'px;'">
+    <view class="meeting-view__content">
+      <MeetingTopBar :roomID="roomID" @exit="closeMeetingPage" />
+      <view class="meeting-view__stage">
+        <RoomView :roomID="roomID" />
+        <RoomScreenSharingPlaceholderView />
+      </view>
+      <MeetingToolBar ref="meetingToolBar" :roomID="roomID" />
+    </view>
+    <MeetingLoadingView ref="loadingView" />
+
+    <MeetingPasswordDialog
+      v-if="isPasswordDialogVisible"
+      :wrongPassword="isWrongPassword"
+      @submit="handlePasswordDialogSubmit"
+      @cancel="handlePasswordDialogCancel"
+    />
+
+    <RoomDialog
+      v-for="dialog in invitationDialogs"
+      :key="'invitation-' + dialog.invitation.device"
+      :modelValue="true"
+      :title="t('MeetingView.Notification', null)"
+      :message="dialog.message"
+      :primaryButtonText="dialog.primaryButtonText"
+      :secondaryButtonText="dialog.secondaryButtonText"
+      :isMaskClosable="false"
+      @primaryClick="answerInvitation(dialog.invitation, true)"
+      @secondaryClick="answerInvitation(dialog.invitation, false)"
+    />
+
+    <RoomToast v-model:visible="isToastVisible" :text="toastText" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { ref, watch, onMounted, onUnmounted } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { CreateAndJoinRoomParams, JoinRoomParams } from '@/uni_modules/tuikit-atomicx-uvue/state/room/interface/room'
+import { RoomTypeValue, CreateRoomOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { DeviceRequestInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { MediaForegroundService } from '@/uni_modules/tuikit-atomicx-uvue/utils/foregroundService'
+import RoomDialog from '@/uni_modules/roomkit-uvue/components/base/Dialog/index.uvue'
+import RoomToast from '@/uni_modules/roomkit-uvue/components/base/Toast/index.uvue'
+import { applyConnectConfig, resetLocalDevices } from '@/uni_modules/roomkit-uvue/hooks/useLocalDevice'
+import RoomView from '@/uni_modules/roomkit-uvue/components/inroom/features/roomview/RoomView/index.uvue'
+import RoomScreenSharingPlaceholderView from '@/uni_modules/roomkit-uvue/components/inroom/features/screenshare/RoomScreenSharingPlaceholderView/index.uvue'
+import MeetingTopBar from '@/uni_modules/roomkit-uvue/components/inroom/views/MeetingTopBar/index.uvue'
+import MeetingToolBar from '@/uni_modules/roomkit-uvue/components/inroom/views/MeetingToolBar/index.uvue'
+import MeetingLoadingView from '@/uni_modules/roomkit-uvue/components/inroom/views/MeetingLoadingView/index.uvue'
+import MeetingPasswordDialog from '@/uni_modules/roomkit-uvue/components/inroom/views/MeetingPasswordDialog/index.uvue'
+import { RoomBehavior, ConnectConfig } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { useMeetingNotices } from '@/uni_modules/roomkit-uvue/hooks/useMeetingNotices'
+import { useInvitationDialogs } from '@/uni_modules/roomkit-uvue/hooks/useInvitationDialogs'
+import { useMeetingExit } from '@/uni_modules/roomkit-uvue/hooks/useMeetingExit'
+import { applyKeepScreenOn } from '@/uni_modules/tuikit-atomicx-uvue/utils/keepScreenOn'
+import { showSdkErrorCode, parseSdkError, SDK_ERROR_CODES } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+
+const props = defineProps<{
+  roomID: string
+  behavior: RoomBehavior
+  config: ConnectConfig
+}>()
+
+const emit = defineEmits<{
+  (e: 'exit'): void
+}>()
+
+const roomStore = useRoomState()
+const participantStore = useRoomParticipantState()
+
+const meetingToolBar = ref<ComponentPublicInstance | null>(null)
+const loadingView = ref<ComponentPublicInstance | null>(null)
+const isPasswordDialogVisible = ref<boolean>(false)
+const isWrongPassword = ref<boolean>(false)
+
+const windowHeightPx = uni.getSystemInfoSync().windowHeight
+
+const closeMeetingPage = (): void => {
+  emit('exit')
+}
+
+const { isToastVisible, toastText } = useMeetingNotices()
+const { invitationDialogs, answerInvitation } = useInvitationDialogs()
+const { isExiting } = useMeetingExit()
+
+watch(isExiting, (exiting: boolean) => {
+  if (exiting) closeMeetingPage()
+})
+
+function showLoadingView(): void {
+  const view = loadingView.value
+  if (view != null) view.$callMethod('show')
+}
+
+function hideLoadingView(): void {
+  const view = loadingView.value
+  if (view != null) view.$callMethod('hide')
+}
+
+async function joinRoom(password: string = ''): Promise<void> {
+  try {
+    await roomStore.joinRoom({ roomID: props.roomID, roomType: RoomTypeValue.Standard, password: password } as JoinRoomParams)
+  } catch (error: any) {
+    hideLoadingView()
+    const failure = parseSdkError(error)
+    const isWrongPasswordFailure = failure.code == SDK_ERROR_CODES.WRONG_PASSWORD
+    if (isWrongPasswordFailure || failure.code == SDK_ERROR_CODES.PASSWORD_REQUIRED) {
+      isWrongPassword.value = isWrongPasswordFailure
+      isPasswordDialogVisible.value = true
+      return
+    }
+    showSdkErrorCode(failure.code)
+    closeMeetingPage()
+    return
+  }
+  hideLoadingView()
+  applyConnectConfig(props.config as ConnectConfig)
+  participantStore.getParticipantList({ cursor: '' }).catch((_error: any | null): void => {})
+}
+
+async function createAndJoinRoom(options: CreateRoomOptions): Promise<void> {
+  try {
+    await roomStore.createAndJoinRoom({ roomID: props.roomID, roomType: RoomTypeValue.Standard, options: options } as CreateAndJoinRoomParams)
+  } catch (error: any) {
+    hideLoadingView()
+    showSdkErrorCode(parseSdkError(error).code)
+    closeMeetingPage()
+    return
+  }
+  hideLoadingView()
+  applyConnectConfig(props.config as ConnectConfig)
+  participantStore.getParticipantList({ cursor: '' }).catch((_error: any | null): void => {})
+}
+
+function handlePasswordDialogSubmit(password: string): void {
+  isPasswordDialogVisible.value = false
+  showLoadingView()
+  joinRoom(password)
+}
+
+function handlePasswordDialogCancel(): void {
+  isPasswordDialogVisible.value = false
+  closeMeetingPage()
+}
+
+function handleBackPress(option: OnBackPressOptions): boolean {
+  if (option.from != 'backbutton') return false
+  const toolBar = meetingToolBar.value
+  if (toolBar != null) toolBar.$callMethod('dismissMoreMenu')
+  return true
+}
+
+onMounted(() => {
+  applyKeepScreenOn(true, 'meeting')
+  resetLocalDevices()
+  showLoadingView()
+  const behavior = props.behavior as RoomBehavior
+  if (behavior.type == 'CreateAndJoinRoom') {
+    createAndJoinRoom(behavior.options ?? ({} as CreateRoomOptions))
+  } else if (behavior.type == 'Join') {
+    joinRoom()
+  } else {
+    hideLoadingView()
+    closeMeetingPage()
+  }
+})
+
+onUnmounted(() => {
+  applyKeepScreenOn(false, 'meeting')
+  MediaForegroundService.stop()
+})
+
+defineExpose({ handleBackPress })
+</script>
+
+<style>
+.meeting-view {
+  position: relative;
+  overflow: hidden;
+  background-color: #FFFFFF;
+}
+
+.meeting-view__content {
+  flex: 1;
+  flex-direction: column;
+}
+
+.meeting-view__stage {
+  flex: 1;
+  position: relative;
+}
+</style>

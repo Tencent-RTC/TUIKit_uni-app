@@ -1,4 +1,3 @@
-import AtomicXCore
 import DCloudUTSFoundation
 import UIKit
 
@@ -8,7 +7,7 @@ public class FloatViewManager: NSObject {
     public static let shared: FloatViewManager = FloatViewManager()
 
     private var floatWindow: UIWindow?
-    private var callCoreView: AtomicXCore.CallCoreView?
+    private var callRenderView: CallRenderView?
     private var clickCallback: (() -> Void)?
     public private(set) var isFloatWindowVisible = false
 
@@ -24,12 +23,13 @@ public class FloatViewManager: NSObject {
         DispatchQueue.main.async {
 
             if self.isFloatWindowVisible {
-                console.warn(
-                    Self.TAG, "There is already a floatWindow on display, do not open it again.")
+                console.warn(Self.TAG, "There is already a floatWindow on display, reuse it.")
+                callback(NSNumber(value: 0), "FloatWindow already shown")
                 return
             }
             console.log(Self.TAG, "startFloatView called, options: ", options)
 
+            CallRenderView.markAllParticipantViewsReparenting()
             self.createFloatWindow(options)
             self.floatWindow?.isHidden = false
             self.isFloatWindowVisible = true
@@ -38,14 +38,20 @@ public class FloatViewManager: NSObject {
         }
     }
 
+    public func handOverCameraPreview() -> Bool {
+        CallRenderView.markAllParticipantViewsReparenting()
+        return CallStateStore.shared.cameraStatus.value == .on
+    }
+
     /// 停止悬浮窗
     public func stopFloatView() {
         DispatchQueue.main.async {
             console.log(Self.TAG, "stopFloatView called")
 
+            self.callRenderView?.markParticipantViewsReparenting()
             self.floatWindow?.isHidden = true
             self.floatWindow = nil
-            self.callCoreView = nil
+            self.callRenderView = nil
             self.isFloatWindowVisible = false
         }
     }
@@ -80,12 +86,12 @@ public class FloatViewManager: NSObject {
         floatWindow.windowLevel = .alert + 1
 
         let floatSize = CGSize(width: 120, height: 180)
-        let callCoreView = AtomicXCore.CallCoreView()
-        callCoreView.setLayoutTemplate(.pip)
-        applyOptions(callCoreView, options)
+        let callRenderView = CallRenderView()
+        callRenderView.setLayoutTemplate("Pip")
+        applyOptions(callRenderView, options)
 
         let containerViewController = FloatContainerViewController()
-        containerViewController.callCoreView = callCoreView
+        containerViewController.callRenderView = callRenderView
         containerViewController.clickHandler = { [weak self] in
             console.log(Self.TAG, "Float window clicked")
             self?.clickCallback?()
@@ -108,63 +114,35 @@ public class FloatViewManager: NSObject {
         floatWindow.layer.shadowOpacity = 0.3
 
         self.floatWindow = floatWindow
-        self.callCoreView = callCoreView
+        self.callRenderView = callRenderView
     }
 
-    private func applyOptions(_ callCoreView: AtomicXCore.CallCoreView, _ options: String) {
+    private func applyOptions(_ callRenderView: CallRenderView, _ options: String) {
         guard !options.isEmpty,
             let data = options.data(using: .utf8),
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return }
 
-        // waitingAnimation
         if let animationPath = json["waitingAnimation"] as? String, !animationPath.isEmpty {
-            callCoreView.setWaitingAnimation(path: animationPath)
+            callRenderView.setWaitingAnimation(animationPath)
         }
-
-        // avatars: [String: String]
-        if let avatarsPath = json["avatars"] as? [String: String], !avatarsPath.isEmpty {
-            callCoreView.setParticipantAvatars(avatars: avatarsPath)
+        if let waitingText = json["waitingText"] as? String {
+            callRenderView.setWaitingText(waitingText)
         }
-
-        // volumeLevelIcon: [String: String] -> [VolumeLevel: String]
-        if let volumeMap = json["volumeLevelIcon"] as? [String: String] {
-            var result: [AtomicXCore.VolumeLevel: String] = [:]
-            for (key, value) in volumeMap {
-                switch key {
-                case "Mute": result[.mute] = value
-                case "Low": result[.low] = value
-                case "Medium": result[.medium] = value
-                case "High": result[.high] = value
-                case "Peak": result[.peak] = value
-                default: break
-                }
-            }
-            if !result.isEmpty { callCoreView.setVolumeLevelIcons(icons: result) }
+        if let avatars = json["avatars"] {
+            callRenderView.setParticipantAvatars(avatars)
         }
-
-        // networkQualityIcon: [String: String] -> [NetworkQuality: String]
-        if let networkMap = json["networkQualityIcon"] as? [String: String] {
-            var result: [AtomicXCore.NetworkQuality: String] = [:]
-            for (key, value) in networkMap {
-                switch key {
-                case "UNKNOWN": result[.unknown] = value
-                case "EXCELLENT": result[.excellent] = value
-                case "GOOD": result[.good] = value
-                case "POOR": result[.poor] = value
-                case "BAD": result[.bad] = value
-                case "VERY_BAD": result[.veryBad] = value
-                case "DOWN": result[.down] = value
-                default: break
-                }
-            }
-            if !result.isEmpty { callCoreView.setNetworkQualityIcons(icons: result) }
+        if let volumeIcons = json["volumeLevelIcons"] {
+            callRenderView.setVolumeLevelIcons(volumeIcons)
+        }
+        if let networkIcons = json["networkQualityIcons"] {
+            callRenderView.setNetworkQualityIcons(networkIcons)
         }
     }
 }
 
 private class FloatContainerViewController: UIViewController {
-    var callCoreView: AtomicXCore.CallCoreView?
+    var callRenderView: CallRenderView?
     var clickHandler: (() -> Void)?
 
     private let gestureView = UIView()
@@ -175,20 +153,20 @@ private class FloatContainerViewController: UIViewController {
     }
 
     private func setupUI() {
-        guard let callCoreView = callCoreView else { return }
+        guard let callRenderView = callRenderView else { return }
 
         view.backgroundColor = .clear
-        view.addSubview(callCoreView)
+        view.addSubview(callRenderView)
         view.addSubview(gestureView)
 
-        callCoreView.translatesAutoresizingMaskIntoConstraints = false
+        callRenderView.translatesAutoresizingMaskIntoConstraints = false
         gestureView.translatesAutoresizingMaskIntoConstraints = false
 
         NSLayoutConstraint.activate([
-            callCoreView.topAnchor.constraint(equalTo: view.topAnchor),
-            callCoreView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            callCoreView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            callCoreView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            callRenderView.topAnchor.constraint(equalTo: view.topAnchor),
+            callRenderView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            callRenderView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            callRenderView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             gestureView.topAnchor.constraint(equalTo: view.topAnchor),
             gestureView.leadingAnchor.constraint(equalTo: view.leadingAnchor),

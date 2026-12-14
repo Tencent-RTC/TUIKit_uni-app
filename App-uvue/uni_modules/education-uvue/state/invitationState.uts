@@ -2,14 +2,15 @@ import { runInSingletonScope } from '../utils/singletonScope.uts'
 import { ref, type Ref } from 'vue'
 import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
 import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
-import { DeviceType, OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { DeviceTypeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
 import { isMediaPermissionDenied } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
 import {
   DeviceRequestInfo,
-  OpenDeviceInvitationReplyOptions,
   RoomParticipantEvent,
   RoomParticipantEventPayload
 } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { ParticipantDeviceOptions } from '@/uni_modules/tuikit-atomicx-uvue/state/room/interface/roomParticipant'
 import { t, translateWithParam } from '../i18n/index.uts'
 import { showEduToast } from './eduToast.uts'
 import { useFaultState } from './faultState.uts'
@@ -27,8 +28,8 @@ function buildInviteKey(info: DeviceRequestInfo): string {
   return info.device.toString() + '-' + info.senderUserID
 }
 
-function getInviteKind(device: DeviceType): string {
-  return device == DeviceType.Camera ? DEVICE_CAMERA : DEVICE_MIC
+function getInviteKind(device: number): string {
+  return device == DeviceTypeValue.Camera ? DEVICE_CAMERA : DEVICE_MIC
 }
 
 function getSenderName(info: DeviceRequestInfo): string {
@@ -46,8 +47,10 @@ function buildInvitationState(): InvitationState {
   let pendingInvite: DeviceRequestInfo | null = null
 
   participants.subscribeEvent(RoomParticipantEvent.onDeviceInvitationReceived, (payload: RoomParticipantEventPayload): void => {
-    const info: DeviceRequestInfo = payload.invitation
-    if (info.device == DeviceType.ScreenShare) {
+    const invited = payload.invitation
+    if (invited == null) return
+    const info: DeviceRequestInfo = invited
+    if (info.device == DeviceTypeValue.ScreenShare) {
       return
     }
     pendingInvite = info
@@ -56,7 +59,8 @@ function buildInvitationState(): InvitationState {
 
   const closeInviteIfSame = (payload: RoomParticipantEventPayload): void => {
     const current: DeviceRequestInfo | null = pendingInvite
-    if (current != null && buildInviteKey(current!) == buildInviteKey(payload.invitation)) {
+    const next: DeviceRequestInfo | null = payload.invitation
+    if (current != null && next != null && buildInviteKey(current!) == buildInviteKey(next!)) {
       pendingInvite = null
       invitation.value = null
     }
@@ -65,16 +69,16 @@ function buildInvitationState(): InvitationState {
   participants.subscribeEvent(RoomParticipantEvent.onDeviceInvitationCancelled, closeInviteIfSame)
   participants.subscribeEvent(RoomParticipantEvent.onDeviceInvitationTimeout, closeInviteIfSame)
 
-  const submitInviteReply = async (options: OpenDeviceInvitationReplyOptions, accept: boolean): Promise<void> => {
+  const submitInviteReply = async (options: ParticipantDeviceOptions, accept: boolean): Promise<void> => {
     try {
       if (!accept) {
         await participants.declineOpenDeviceInvitation(options)
         return
       }
       await participants.acceptOpenDeviceInvitation(options)
-      if (options.device == DeviceType.Camera) {
+      if (options.device == DeviceTypeValue.Camera) {
         await device.openLocalCamera({ isFront: device.isFrontCamera.value } as OpenLocalCameraOptions)
-      } else if (options.device == DeviceType.Microphone) {
+      } else if (options.device == DeviceTypeValue.Microphone) {
         await device.openLocalMicrophone(null)
       }
     } catch (e) {
@@ -82,7 +86,7 @@ function buildInvitationState(): InvitationState {
       if (!accept) {
         return
       }
-      const isCamera: boolean = options.device == DeviceType.Camera
+      const isCamera: boolean = options.device == DeviceTypeValue.Camera
       if (isMediaPermissionDenied(isCamera ? 'camera' : 'microphone')) {
         fault.raise(isCamera ? DEVICE_CAMERA : DEVICE_MIC, FAULT_DENIED)
         fault.openFor(isCamera ? DEVICE_CAMERA : DEVICE_MIC)
@@ -100,7 +104,7 @@ function buildInvitationState(): InvitationState {
     if (current == null) {
       return
     }
-    const options: OpenDeviceInvitationReplyOptions = { userID: current!.senderUserID, device: current!.device } as OpenDeviceInvitationReplyOptions
+    const options: ParticipantDeviceOptions = { userID: current!.senderUserID, device: current!.device } as ParticipantDeviceOptions
     submitInviteReply(options, accept)
   }
 

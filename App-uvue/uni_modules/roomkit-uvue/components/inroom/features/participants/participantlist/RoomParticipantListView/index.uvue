@@ -1,0 +1,461 @@
+<template>
+  <view class="participant-list">
+    <text class="participant-list__title">{{ titleText }}</text>
+
+    <view class="participant-list__search-row">
+      <view class="participant-list__search-box" :class="{ 'participant-list__search-box--focused': isSearchFocused }">
+        <RoomIcon class="participant-list__search-icon" src="/uni_modules/roomkit-uvue/static/room_search.png" />
+        <input
+          class="participant-list__search-input"
+          :value="searchText"
+          :placeholder="t('Participants.SearchPlaceholder', null)"
+          :placeholder-style="PLACEHOLDER_STYLE"
+          confirm-type="done"
+          @input="handleSearchInput"
+          @focus="handleSearchFocus"
+          @blur="handleSearchBlur"
+        />
+      </view>
+    </view>
+
+    <scroll-view
+      v-if="!isSearchEmpty"
+      class="participant-list__recycler"
+      scroll-y="true"
+      :show-scrollbar="false"
+      :bounces="false"
+      @touchstart.stop="noop"
+      @touchmove.stop="noop"
+      @touchend.stop="noop"
+      @touchcancel.stop="noop"
+    >
+      <view
+        class="participant-list__section"
+        :class="{ 'participant-list__section--pressed': isSectionPressed }"
+        @tap="toggleSection"
+        @touchstart="handleSectionTouchStart"
+        @touchend="handleSectionTouchEnd"
+        @touchcancel="handleSectionTouchEnd"
+      >
+        <RoomIcon
+          class="participant-list__section-chevron"
+          :style="'transform: rotate(' + (isCollapsed ? SECTION_COLLAPSED_ROTATION_DEG : 0).toString() + 'deg);'"
+          src="/uni_modules/roomkit-uvue/static/room_chevron_down.png"
+        />
+        <text class="participant-list__section-title">{{ t('Participants.Joined', null) }}</text>
+        <text class="participant-list__section-count">{{ filteredParticipants.length }}</text>
+      </view>
+      <RoomParticipantListCell
+        v-for="participant in visibleParticipants"
+        :key="participant.userID"
+        :participant="participant"
+        :isActionable="canAction(participant)"
+        @participantTap="handleParticipantTap(participant)"
+      />
+      <view class="participant-list__recycler-bottom"></view>
+    </scroll-view>
+
+    <view v-else class="participant-list__search-empty">
+      <RoomIcon class="participant-list__search-empty-image" src="/uni_modules/roomkit-uvue/static/room_participant_search_empty.png" />
+      <text class="participant-list__search-empty-title">{{ t('Participants.SearchEmpty', null) }}</text>
+      <view class="participant-list__search-empty-desc">
+        <text class="participant-list__search-empty-text">{{ emptyDescriptionParts.prefix }}</text>
+        <text v-if="emptyDescriptionParts.keyword.length > 0" class="participant-list__search-empty-text participant-list__search-empty-text--bold">{{ emptyDescriptionParts.keyword }}</text>
+        <text v-if="emptyDescriptionParts.suffix.length > 0" class="participant-list__search-empty-text">{{ emptyDescriptionParts.suffix }}</text>
+      </view>
+      <view class="participant-list__search-empty-clear" @tap="handleClearSearchClick">
+        <text class="participant-list__search-empty-clear-text">{{ t('Participants.ClearSearch', null) }}</text>
+      </view>
+    </view>
+
+    <view v-if="isManagerFooterVisible" class="participant-list__footer">
+      <view
+        class="participant-list__footer-button"
+        :class="{ 'participant-list__footer-button--selected': isAllMicrophoneDisabled }"
+        @tap="toggleAllMicrophones"
+      >
+        <text
+          class="participant-list__footer-button-text"
+          :class="{ 'participant-list__footer-button-text--selected': isAllMicrophoneDisabled }"
+        >{{ microphoneActionText }}</text>
+      </view>
+      <view
+        class="participant-list__footer-button participant-list__footer-button--spaced"
+        :class="{ 'participant-list__footer-button--selected': isAllCameraDisabled }"
+        @tap="toggleAllCameras"
+      >
+        <text
+          class="participant-list__footer-button-text"
+          :class="{ 'participant-list__footer-button-text--selected': isAllCameraDisabled }"
+        >{{ cameraActionText }}</text>
+      </view>
+      <view class="participant-list__footer-button participant-list__footer-button--spaced" @tap="handleMoreButtonClick">
+        <text class="participant-list__footer-button-text">{{ t('Participants.More', null) }}</text>
+      </view>
+    </view>
+
+    <RoomParticipantActionPopup ref="actionPopup" />
+    <RoomParticipantMorePopup ref="morePopup" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { PLACEHOLDER_STYLE } from '@/uni_modules/roomkit-uvue/constants/common'
+import { computed, ref } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { RoomParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import { DeviceTypeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { getParticipantDisplayName } from '@/uni_modules/roomkit-uvue/utils/displayName'
+import { setAllDevicesDisabled } from '@/uni_modules/roomkit-uvue/hooks/useParticipantAdmin'
+import { canManageRole, isManagerRole } from '@/uni_modules/roomkit-uvue/utils/permission'
+import RoomParticipantListCell from '@/uni_modules/roomkit-uvue/components/inroom/features/participants/participantlist/RoomParticipantListCell/index.uvue'
+import RoomParticipantActionPopup from '@/uni_modules/roomkit-uvue/components/inroom/features/participants/participantlist/RoomParticipantActionPopup/index.uvue'
+import RoomParticipantMorePopup from '@/uni_modules/roomkit-uvue/components/inroom/features/participants/participantlist/RoomParticipantMorePopup/index.uvue'
+import { SECTION_COLLAPSED_ROTATION_DEG } from '@/uni_modules/roomkit-uvue/constants/participants'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+
+
+type EmptyDescriptionParts = {
+  prefix: string
+  keyword: string
+  suffix: string
+}
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+  }>(),
+  {
+    roomID: '',
+  }
+)
+
+const { currentRoom } = useRoomState()
+const { participantList, localParticipant } = useRoomParticipantState()
+const { loginUserInfo } = useLoginState()
+
+
+const actionPopup = ref<ComponentPublicInstance | null>(null)
+const morePopup = ref<ComponentPublicInstance | null>(null)
+
+const searchText = ref<string>('')
+const isSearchFocused = ref<boolean>(false)
+const isCollapsed = ref<boolean>(false)
+const isSectionPressed = ref<boolean>(false)
+
+const room = computed<RoomInfo | null>((): RoomInfo | null => {
+  const current = currentRoom.value
+  return props.roomID.trim().length > 0 && current != null && current.roomID == props.roomID ? current : null
+})
+const participants = computed<RoomParticipant[]>((): RoomParticipant[] =>
+  room.value != null ? participantList.value : ([] as RoomParticipant[])
+)
+const keyword = computed<string>((): string => searchText.value.trim())
+const filteredParticipants = computed<RoomParticipant[]>((): RoomParticipant[] => {
+  if (keyword.value.length == 0) return participants.value
+  const lowerKeyword = keyword.value.toLowerCase()
+  return participants.value.filter(
+    (participant: RoomParticipant): boolean => getParticipantDisplayName(participant).toLowerCase().indexOf(lowerKeyword) >= 0
+  )
+})
+const isSearchEmpty = computed<boolean>((): boolean => filteredParticipants.value.length == 0 && keyword.value.length > 0)
+const titleText = computed<string>((): string =>
+  participants.value.length == 0
+    ? t('Participants.Panel', null)
+    : t('Participants.PanelCount', { count: participants.value.length })
+)
+const emptyDescriptionParts = computed<EmptyDescriptionParts>((): EmptyDescriptionParts => {
+  const text = t('Participants.SearchEmptyDesc', { keyword: keyword.value })
+  const start = text.indexOf(keyword.value)
+  if (start >= 0) {
+    return {
+      prefix: text.substring(0, start),
+      keyword: keyword.value,
+      suffix: text.substring(start + keyword.value.length),
+    } as EmptyDescriptionParts
+  }
+  return { prefix: text, keyword: '', suffix: '' } as EmptyDescriptionParts
+})
+const visibleParticipants = computed<RoomParticipant[]>((): RoomParticipant[] =>
+  isCollapsed.value ? ([] as RoomParticipant[]) : filteredParticipants.value
+)
+const isAllMicrophoneDisabled = computed<boolean>((): boolean => room.value?.isAllMicrophoneDisabled == true)
+const isAllCameraDisabled = computed<boolean>((): boolean => room.value?.isAllCameraDisabled == true)
+const microphoneActionText = computed<string>((): string =>
+  t(isAllMicrophoneDisabled.value ? 'Participants.UnmuteAll' : 'Participants.MuteAll', null)
+)
+const cameraActionText = computed<string>((): string =>
+  t(isAllCameraDisabled.value ? 'Participants.CamOnAll' : 'Participants.CamOffAll', null)
+)
+const isManagerFooterVisible = computed<boolean>((): boolean => {
+  const local = localParticipant.value
+  if (room.value == null || local == null) return false
+  return isManagerRole(local.role)
+})
+
+const canAction = (participant: RoomParticipant): boolean => {
+  const localUserID = loginUserInfo.value?.userID ?? ''
+  if (participant.userID == localUserID) return true
+  const local = localParticipant.value
+  return local != null && canManageRole(local.role, participant.role)
+}
+
+function toggleSection(): void {
+  isCollapsed.value = !isCollapsed.value
+}
+
+function handleSectionTouchStart(): void {
+  isSectionPressed.value = true
+}
+
+function handleSectionTouchEnd(): void {
+  isSectionPressed.value = false
+}
+
+const handleParticipantTap = (participant: RoomParticipant): void => {
+  const popup = actionPopup.value
+  if (popup != null) popup.$callMethod('show', participant)
+}
+
+function handleSearchInput(event: UniInputEvent): void {
+  searchText.value = event.detail.value
+}
+
+function handleSearchFocus(): void {
+  isSearchFocused.value = true
+}
+
+function handleSearchBlur(): void {
+  isSearchFocused.value = false
+}
+
+function handleClearSearchClick(): void {
+  searchText.value = ''
+}
+
+function handleMoreButtonClick(): void {
+  const current = currentRoom.value
+  const popup = morePopup.value
+  if (current != null && popup != null) popup.$callMethod('show', current)
+}
+
+async function toggleAllMicrophones(): Promise<void> {
+  if (room.value == null) return
+  const disable = !isAllMicrophoneDisabled.value
+  await setAllDevicesDisabled(
+    DeviceTypeValue.Microphone,
+    disable,
+    disable ? 'Participants.MuteAllDone' : 'Participants.UnmuteAllDone'
+  )
+}
+
+async function toggleAllCameras(): Promise<void> {
+  if (room.value == null) return
+  const disable = !isAllCameraDisabled.value
+  await setAllDevicesDisabled(
+    DeviceTypeValue.Camera,
+    disable,
+    disable ? 'Participants.CamOffAllDone' : 'Participants.CamOnAllDone'
+  )
+}
+</script>
+
+<style>
+.participant-list {
+  flex: 1;
+  flex-direction: column;
+}
+
+.participant-list__title {
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  padding-top: 8rpx;
+  padding-bottom: 24rpx;
+  font-size: 32rpx;
+  font-weight: 600;
+  color: #1C1B1C;
+  lines: 1;
+}
+
+.participant-list__search-row {
+  flex-direction: row;
+  align-items: center;
+  margin-bottom: 20rpx;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+}
+
+.participant-list__search-box {
+  flex: 1;
+  height: 75rpx;
+  flex-direction: row;
+  align-items: center;
+  padding-left: 20rpx;
+  padding-right: 20rpx;
+  border-radius: 999rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.09);
+  background-color: #FFFFFF;
+}
+
+.participant-list__search-box--focused {
+  border-color: rgba(28, 27, 28, 0.14);
+}
+
+.participant-list__search-icon {
+  width: 28rpx;
+  height: 28rpx;
+  margin-right: 12rpx;
+}
+
+.participant-list__search-input {
+  flex: 1;
+  height: 64rpx;
+  padding-top: 0;
+  padding-right: 0;
+  padding-bottom: 0;
+  padding-left: 0;
+  font-size: 24rpx;
+  color: #1C1B1C;
+}
+
+.participant-list__recycler {
+  flex: 1;
+}
+
+.participant-list__section {
+  min-height: 56rpx;
+  flex-direction: row;
+  align-items: center;
+  padding-left: 48rpx;
+  padding-right: 48rpx;
+  padding-bottom: 8rpx;
+}
+
+.participant-list__section--pressed {
+  background-color: rgba(28, 27, 28, 0.06);
+}
+
+.participant-list__section-chevron {
+  width: 24rpx;
+  height: 24rpx;
+  margin-right: 12rpx;
+}
+
+.participant-list__section-title {
+  font-size: 24rpx;
+  font-weight: 600;
+  color: #636263;
+  lines: 1;
+}
+
+.participant-list__section-count {
+  margin-left: 12rpx;
+  font-size: 24rpx;
+  color: #8E8D8E;
+  lines: 1;
+}
+
+.participant-list__recycler-bottom {
+  height: 32rpx;
+}
+
+.participant-list__search-empty {
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+}
+
+.participant-list__search-empty-image {
+  width: 160rpx;
+  height: 128rpx;
+  margin-bottom: 28rpx;
+}
+
+.participant-list__search-empty-title {
+  font-size: 28rpx;
+  font-weight: 600;
+  color: #1C1B1C;
+}
+
+.participant-list__search-empty-desc {
+  flex-direction: row;
+  align-items: center;
+  margin-top: 8rpx;
+}
+
+.participant-list__search-empty-text {
+  font-size: 24rpx;
+  color: #8E8D8E;
+}
+
+.participant-list__search-empty-text--bold {
+  font-weight: 600;
+}
+
+.participant-list__search-empty-clear {
+  height: 60rpx;
+  margin-top: 32rpx;
+  padding-left: 28rpx;
+  padding-right: 28rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.14);
+  border-radius: 16rpx;
+  background-color: #FFFFFF;
+  justify-content: center;
+  align-items: center;
+}
+
+.participant-list__search-empty-clear-text {
+  font-size: 24rpx;
+  color: #1C1B1C;
+}
+
+.participant-list__footer {
+  flex-direction: row;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  padding-top: 20rpx;
+  padding-bottom: 20rpx;
+  background-color: #FFFFFF;
+}
+
+.participant-list__footer-button {
+  flex: 1;
+  height: 68rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(28, 27, 28, 0.09);
+  border-radius: 999rpx;
+  background-color: #FFFFFF;
+  justify-content: center;
+  align-items: center;
+}
+
+.participant-list__footer-button--spaced {
+  margin-left: 16rpx;
+}
+
+.participant-list__footer-button--selected {
+  border-color: rgba(0, 113, 227, 0.28);
+  background-color: rgba(0, 113, 227, 0.14);
+}
+
+.participant-list__footer-button-text {
+  font-size: 24rpx;
+  font-weight: 600;
+  color: #1C1B1C;
+  lines: 1;
+}
+
+.participant-list__footer-button-text--selected {
+  color: #0071E3;
+}
+</style>

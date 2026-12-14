@@ -20,19 +20,33 @@ public class LogUpload {
     public static let shared = LogUpload()
     private var fileModelArray: [FileModel] = []
     
-    public func shareLog(_ row: Int){
-        if row < self.fileModelArray.count {
-            let fileModel = self.fileModelArray[row]
-            let logPath = fileModel.filePath
-            let shareObj = URL(fileURLWithPath: logPath)
-            /// file:///var/mobile/Containers/Data/Application/3173F3A2-91A4-44B3-AC13-DBBD02C2DDBE/Documents/log/LiteAV_C_20250820-19243.clog
-            // print("LogUpload: shareObj: \(shareObj)")
-            console.log("LogUpload, shareObj:", shareObj)
-            
-            let activityView = UIActivityViewController(activityItems: [shareObj], applicationActivities: nil)
-            guard let curVC = getCurrentWindowViewController() else { return }
-            curVC.present(activityView, animated: true) {}
+    public func shareLog(_ row: Int, viewController: UIViewController?) {
+        guard row >= 0, row < self.fileModelArray.count else {
+            console.log("LogUpload, shareLog invalid row:", row, "count:", self.fileModelArray.count)
+            return
         }
+        let shareObj = URL(fileURLWithPath: self.fileModelArray[row].filePath)
+        console.log("LogUpload, shareObj:", shareObj)
+
+        guard let presenter = topPresentedController(from: viewController) ?? getCurrentWindowViewController() else {
+            console.log("LogUpload, shareLog no presenter view controller")
+            return
+        }
+        let activityView = UIActivityViewController(activityItems: [shareObj], applicationActivities: nil)
+        if let popover = activityView.popoverPresentationController {
+            popover.sourceView = presenter.view
+            popover.sourceRect = CGRect(x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 0, height: 0)
+            popover.permittedArrowDirections = []
+        }
+        presenter.present(activityView, animated: true)
+    }
+
+    private func topPresentedController(from viewController: UIViewController?) -> UIViewController? {
+        var current = viewController
+        while let presented = current?.presentedViewController, !presented.isBeingDismissed {
+            current = presented
+        }
+        return current
     }
     
     public func fetchLogfileList() -> [FileModel] {
@@ -94,11 +108,14 @@ public class LogUpload {
     /// 获取 iOS 分享面板
     private func getCurrentWindowViewController() -> UIViewController? {
         var keyWindow: UIWindow?
-        for window in UIApplication.shared.windows {
-            if window.isMember(of: UIWindow.self), window.isKeyWindow {
-                keyWindow = window
-                break
-            }
+        if #available(iOS 13.0, *) {
+            keyWindow = UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first(where: { $0.isKeyWindow })
+        }
+        if keyWindow == nil {
+            keyWindow = UIApplication.shared.windows.first(where: { $0.isKeyWindow })
         }
         guard let rootController = keyWindow?.rootViewController else {
             return nil

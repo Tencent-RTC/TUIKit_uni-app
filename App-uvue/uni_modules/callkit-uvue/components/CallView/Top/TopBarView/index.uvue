@@ -1,0 +1,95 @@
+<template>
+  <view class="tuicallkit-top-bar" :style="barStyle">
+    <view v-if="showPip && !hidden" class="tuicallkit-top-bar-side" @click="emitMinimize">
+      <image class="tuicallkit-top-bar-icon" :src="pipIcon" mode="aspectFit" />
+    </view>
+    <view v-else class="tuicallkit-top-bar-side"></view>
+    <view class="tuicallkit-top-bar-center">
+      <text v-if="isConnected" class="tuicallkit-top-bar-timer">{{ timeText }}</text>
+    </view>
+    <view v-if="!hidden" class="tuicallkit-top-bar-side" @click="emitInvite">
+      <image class="tuicallkit-top-bar-icon" :src="inviteIcon" mode="aspectFit" />
+    </view>
+    <view v-else class="tuicallkit-top-bar-side"></view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed } from 'vue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { CallParticipantStatus } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { registerLocale, t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from './locales/index'
+import { getCallImageSrc } from '../../../../utils/icons'
+import { showToast } from '../../../Common/CallToast/useCallToast'
+import { useCallKitConfig } from '../../../CallKitConfig'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(defineProps<{
+  hidden?: boolean
+}>(), {
+  hidden: false
+})
+
+const emit = defineEmits<{
+  (e: 'pip'): void
+  (e: 'invite'): void
+}>()
+
+const callState = useCallState()
+const config = useCallKitConfig()
+
+const pipIcon: string = getCallImageSrc('pip', false)
+const inviteIcon: string = getCallImageSrc('adduser', false)
+
+const barStyle = computed<string>((): string => 'opacity: ' + (props.hidden ? '0' : '1') + ';')
+const showPip = computed<boolean>((): boolean => config.enableFloatWindow.value)
+const isConnected = computed<boolean>((): boolean => {
+  const self = callState.selfInfo.value
+  return self != null && self!.status == CallParticipantStatus.Accept
+})
+
+function padWithZero(value: number): string {
+  return value < 10 ? '0' + value.toString() : value.toString()
+}
+
+const timeText = computed<string>((): string => {
+  const call = callState.activeCall.value
+  const total = call == null ? 0 : call!.duration
+  const hh = Math.floor(total / 3600)
+  const mm = Math.floor((total % 3600) / 60)
+  const ss = total % 60
+  if (hh > 0) {
+    return hh.toString() + ':' + padWithZero(mm) + ':' + padWithZero(ss)
+  }
+  return padWithZero(mm) + ':' + padWithZero(ss)
+})
+
+function isMinimizeUnsupported(): boolean {
+  // #ifdef APP-HARMONY
+  return true
+  // #endif
+  // #ifndef APP-HARMONY
+  return false
+  // #endif
+}
+
+function emitMinimize(): void {
+  const state = 'hidden=' + (props.hidden ? '1' : '0') + ' showPip=' + (showPip.value ? '1' : '0')
+  console.log('[CallFloat] TopBarView.emitMinimize ' + state)
+  if (isMinimizeUnsupported()) {
+    showToast(t('call.minimizeUnsupported'))
+    return
+  }
+  emit('pip')
+}
+
+function emitInvite(): void {
+  emit('invite')
+}
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

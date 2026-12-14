@@ -1,0 +1,880 @@
+import { ref, watch, type Ref } from 'vue'
+import {
+  invokeAtomicApi,
+  subscribeAtomicEvent,
+  callAPI,
+  addListener,
+  startFloatView,
+  handOverCameraPreview as nativeHandOverCameraPreview,
+  stopFloatView,
+  addFloatViewListener,
+  removeFloatViewListener,
+  startVibrating,
+  stopVibrating,
+  setVirtualBackground,
+  startForegroundService,
+  stopForegroundService,
+  setCallFramework,
+  warmUpCallDevice,
+} from '@/uni_modules/tuikit-atomicx-uvue'
+import type { HybridListenerOptions } from '@/uni_modules/tuikit-atomicx-uvue'
+import { NetworkQuality } from '../../types/device'
+import {
+  CallMediaType,
+  CallParticipantStatus,
+  type CallInfo,
+  type CallParticipant,
+  type RecentCall,
+  type SpeakerVolumeMap,
+  type NetworkQualityMap,
+  type CallParams,
+  type CallsOptions,
+  type AcceptOptions,
+  type RejectOptions,
+  type HangupOptions,
+  type JoinOptions,
+  type InviteOptions,
+  type QueryRecentCallsOptions,
+  type DeleteRecentCallsOptions,
+  type StartFloatWindowOptions,
+  type ICallListener,
+} from '../../types/call/call'
+import { CallMediaTypeValue, CallParticipantStatusValue } from '../../types/call/enumValues'
+import { safeParseObject } from '../../utils/utsUtils.uts'
+import {
+  parseJsonObject,
+  parseJsonArray,
+  readNestedArray,
+  readString,
+  readNumber,
+} from '../../utils/roomParsers.uts'
+import { useLoginState } from '../common/LoginState'
+
+const CALL_SCOPE_ID: string = ''
+const CALL_STORE_PARAMS: string = JSON.stringify({ storeName: 'call', id: '' })
+const ERR_DATABASE_NOT_INITIALIZED: number = -104
+const RECENT_CALLS_RETRY_LIMIT: number = 8
+const RECENT_CALLS_RETRY_DELAY: number = 1000
+
+const API_CREATE_MODULE: string = 'CallModule.createModule'
+const API_CALLS: string = 'CallModule.calls'
+const API_ACCEPT: string = 'CallModule.accept'
+const API_REJECT: string = 'CallModule.reject'
+const API_HANGUP: string = 'CallModule.hangup'
+const API_JOIN: string = 'CallModule.join'
+const API_INVITE: string = 'CallModule.invite'
+const API_QUERY_RECENT_CALLS: string = 'CallModule.queryRecentCalls'
+const API_DELETE_RECENT_CALLS: string = 'CallModule.deleteRecentCalls'
+const API_CALL_EXPERIMENTAL_API: string = 'CallModule.callExperimentalAPI'
+
+const CH_STATE_CHANGED: string = 'CallModule.stateChanged'
+const CH_CALL_EVENT: string = 'CallModule.event'
+
+type CallListenerEntry = {
+  id: string
+  listener: ICallListener
+}
+
+type CallInfoPayload = {
+  callId?: any | null
+  strRoomId?: any | null
+  roomId?: any | null
+  inviter?: any | null
+  inviteeList?: string[]
+  groupId?: any | null
+  mediaType?: any | null
+  startTime?: any | null
+  duration?: any | null
+}
+
+type CallParticipantPayload = {
+  id?: string
+  name?: string
+  avatarUrl?: string
+  status?: number
+  isMicrophoneOpened?: boolean
+  isCameraOpened?: boolean
+}
+
+type CallStateChangedPayload = {
+  callInfo?: CallInfoPayload | null
+  selfInfo?: CallParticipantPayload | null
+  allParticipants?: CallParticipantPayload[] | null
+  speakerVolumes?: UTSJSONObject | null
+  networkQualities?: UTSJSONObject | null
+}
+
+type CallParamsPayload = {
+  roomId: string
+  timeout: number
+  userData: string
+  chatGroupId: string
+  isEphemeralCall: boolean
+  cloudRecordPolicy: number
+  offlinePushTitle: string
+  offlinePushDesc: string
+}
+
+type CallsApiParams = {
+  participantIds: string[]
+  mediaType: number
+  params: CallParamsPayload
+}
+
+type InviteApiParams = {
+  participantIds: string[]
+  params: CallParamsPayload
+}
+
+export type UseCallStateReturn = {
+  activeCall: Ref<CallInfo | null>
+  recentCalls: Ref<RecentCall[]>
+  cursor: Ref<string>
+  selfInfo: Ref<CallParticipant | null>
+  allParticipants: Ref<CallParticipant[]>
+  speakerVolumes: Ref<SpeakerVolumeMap>
+  networkQualities: Ref<NetworkQualityMap>
+  calls: (params: CallsOptions) => void
+  accept: (params: AcceptOptions | null) => void
+  reject: (params: RejectOptions | null) => void
+  hangup: (params: HangupOptions | null) => void
+  join: (params: JoinOptions) => void
+  invite: (params: InviteOptions) => void
+  enableVirtualBackground: (enable: boolean) => void
+  queryRecentCalls: (params: QueryRecentCallsOptions | null) => void
+  deleteRecentCalls: (params: DeleteRecentCallsOptions) => void
+  addCallListener: (eventName: string, listener: ICallListener, listenerID: string) => void
+  removeCallListener: (eventName: string, listenerID: string) => void
+  floatWindowActive: Ref<boolean>
+  startFloatWindow: (options: StartFloatWindowOptions | null, callback: (code: number, message: string) => void) => void
+  handOverCameraPreview: () => boolean
+  stopFloatWindow: (complete: () => void) => void
+  startVibrate: () => void
+  stopVibrate: () => void
+  addFloatWindowListener: (click: () => void) => void
+  removeFloatWindowListener: () => void
+  enableCallMultiDeviceAbility: (enable: boolean) => void
+  configurePictureInPicture: (request: string) => void
+  startForegroundService: () => void
+  stopForegroundService: () => void
+  setCallFramework: (component: number) => void
+}
+
+const activeCall: Ref<CallInfo | null> = ref<CallInfo | null>(null)
+const recentCalls: Ref<RecentCall[]> = ref<RecentCall[]>([] as RecentCall[])
+const cursor: Ref<string> = ref<string>('')
+const selfInfo: Ref<CallParticipant | null> = ref<CallParticipant | null>(null)
+const allParticipants: Ref<CallParticipant[]> = ref<CallParticipant[]>([] as CallParticipant[])
+const speakerVolumes: Ref<SpeakerVolumeMap> = ref<SpeakerVolumeMap>(new Map<string, number>())
+const networkQualities: Ref<NetworkQualityMap> = ref<NetworkQualityMap>(new Map<string, NetworkQuality>())
+const floatWindowActive: Ref<boolean> = ref<boolean>(false)
+
+const callListeners: Map<string, CallListenerEntry[]> = new Map<string, CallListenerEntry[]>()
+let bindEventDone: boolean = false
+let frameworkSet: boolean = false
+
+let fingerprintActiveCall: string = ''
+let fingerprintSelfInfo: string = ''
+let fingerprintAllParticipants: string = ''
+let fingerprintSpeakerVolumes: string = ''
+let fingerprintNetworkQualities: string = ''
+let fingerprintRecentCalls: string = ''
+let recentCallsRetryTimer: number = -1
+let recentCallsRetryCount: number = 0
+
+function toText(value: any | null): string {
+  if (value == null) return ''
+  if (typeof value == 'string') return value as string
+  if (typeof value == 'number') return (value as number).toString()
+  return ''
+}
+
+function roomIdText(value: any | null): string {
+  const text = toText(value)
+  if (text.length > 0) return text
+  if (value == null) return ''
+  try {
+    const raw = JSON.stringify(value) ?? ''
+    if (raw.length == 0 || raw == '{}') return ''
+    const fields = JSON.parse<Map<string, any | null>>(raw)
+    const keys: string[] = ['strRoomId', 'roomId', 'roomID', 'value']
+    for (let i = 0; i < keys.length; i++) {
+      const nested = toText(fields?.get(keys[i]))
+      if (nested.length > 0) return nested
+    }
+  } catch (e) {
+  }
+  return ''
+}
+
+function toNumber(value: any | null, fallback: number): number {
+  if (value == null) return fallback
+  if (typeof value == 'number') return value as number
+  if (typeof value == 'boolean') return (value as boolean) ? 1 : 0
+  return fallback
+}
+
+function mediaTypeToNumber(mediaType: CallMediaType): number {
+  return mediaType == CallMediaType.Video ? CallMediaTypeValue.VIDEO : CallMediaTypeValue.AUDIO
+}
+
+function numberToMediaType(value: number): CallMediaType {
+  return value == CallMediaTypeValue.VIDEO ? CallMediaType.Video : CallMediaType.Audio
+}
+
+function numberToParticipantStatus(value: number): CallParticipantStatus {
+  if (value == CallParticipantStatusValue.ACCEPT) return CallParticipantStatus.Accept
+  if (value == CallParticipantStatusValue.WAITING) return CallParticipantStatus.Waiting
+  return CallParticipantStatus.None
+}
+
+function participantStatusToNumber(status: CallParticipantStatus): number {
+  if (status == CallParticipantStatus.Accept) return CallParticipantStatusValue.ACCEPT
+  if (status == CallParticipantStatus.Waiting) return CallParticipantStatusValue.WAITING
+  return CallParticipantStatusValue.NONE
+}
+
+function numberToNetworkQuality(value: number): NetworkQuality {
+  if (value == 1) return NetworkQuality.Excellent
+  if (value == 2) return NetworkQuality.Good
+  if (value == 3) return NetworkQuality.Poor
+  if (value == 4) return NetworkQuality.Bad
+  if (value == 5) return NetworkQuality.VeryBad
+  if (value == 6) return NetworkQuality.Down
+  return NetworkQuality.Unknown
+}
+
+function networkQualityToNumber(quality: NetworkQuality): number {
+  if (quality == NetworkQuality.Excellent) return 1
+  if (quality == NetworkQuality.Good) return 2
+  if (quality == NetworkQuality.Poor) return 3
+  if (quality == NetworkQuality.Bad) return 4
+  if (quality == NetworkQuality.VeryBad) return 5
+  if (quality == NetworkQuality.Down) return 6
+  return 0
+}
+
+function normalizeCallInfo(raw: CallInfoPayload): CallInfo {
+  const strRoomId = roomIdText(raw.strRoomId ?? null)
+  return {
+    callId: toText(raw.callId ?? null),
+    roomId: strRoomId.length > 0 ? strRoomId : roomIdText(raw.roomId ?? null),
+    inviterId: toText(raw.inviter ?? null),
+    inviteeIds: raw.inviteeList ?? ([] as string[]),
+    chatGroupId: toText(raw.groupId ?? null),
+    mediaType: numberToMediaType(toNumber(raw.mediaType ?? null, 1)),
+    startTime: toNumber(raw.startTime ?? null, 0),
+    duration: toNumber(raw.duration ?? null, 0),
+  }
+}
+
+function normalizeParticipant(raw: CallParticipantPayload): CallParticipant {
+  return {
+    id: toText(raw.id ?? null),
+    name: toText(raw.name ?? null),
+    avatarURL: toText(raw.avatarUrl ?? null),
+    remark: '',
+    status: numberToParticipantStatus(raw.status ?? 0),
+    isMicrophoneOpened: raw.isMicrophoneOpened ?? false,
+    isCameraOpened: raw.isCameraOpened ?? false,
+  }
+}
+
+function normalizeVolumeMap(raw: UTSJSONObject): SpeakerVolumeMap {
+  const result: SpeakerVolumeMap = new Map<string, number>()
+  raw.toMap().forEach((value: any | null, key: string) => {
+    result.set(key, toNumber(value, 0))
+  })
+  return result
+}
+
+function normalizeQualityMap(raw: UTSJSONObject): NetworkQualityMap {
+  const result: NetworkQualityMap = new Map<string, NetworkQuality>()
+  raw.toMap().forEach((value: any | null, key: string) => {
+    result.set(key, numberToNetworkQuality(toNumber(value, 0)))
+  })
+  return result
+}
+
+function callInfoFingerprint(info: CallInfo): string {
+  const parts: string[] = [
+    info.callId,
+    info.roomId,
+    info.inviterId,
+    info.inviteeIds.join(','),
+    info.chatGroupId,
+    `${mediaTypeToNumber(info.mediaType)}`,
+    `${info.startTime}`,
+    `${info.duration}`,
+  ]
+  return parts.join('|')
+}
+
+function participantFingerprint(participant: CallParticipant): string {
+  const parts: string[] = [
+    participant.id,
+    participant.name,
+    participant.avatarURL,
+    `${participantStatusToNumber(participant.status)}`,
+    participant.isMicrophoneOpened ? '1' : '0',
+    participant.isCameraOpened ? '1' : '0',
+  ]
+  return parts.join(':')
+}
+
+function participantsFingerprint(list: CallParticipant[]): string {
+  const parts: string[] = []
+  list.forEach((participant: CallParticipant) => {
+    parts.push(participantFingerprint(participant))
+  })
+  return parts.join('#')
+}
+
+function volumeMapFingerprint(map: SpeakerVolumeMap): string {
+  const parts: string[] = []
+  map.forEach((value: number, key: string) => {
+    parts.push(key + '=' + `${value}`)
+  })
+  return parts.join(',')
+}
+
+function qualityMapFingerprint(map: NetworkQualityMap): string {
+  const parts: string[] = []
+  map.forEach((value: NetworkQuality, key: string) => {
+    parts.push(key + '=' + `${networkQualityToNumber(value)}`)
+  })
+  return parts.join(',')
+}
+
+function firstText(obj: UTSJSONObject, keys: string[]): string {
+  for (let i = 0; i < keys.length; i++) {
+    const text = readString(obj, keys[i])
+    if (text.length > 0) return text
+  }
+  return ''
+}
+
+function firstNumber(obj: UTSJSONObject, keys: string[], fallback: number): number {
+  for (let i = 0; i < keys.length; i++) {
+    const value = readNumber(obj, keys[i])
+    if (value != 0) return value
+  }
+  return fallback
+}
+
+function inviteeIdsOf(obj: UTSJSONObject): string[] {
+  const direct = obj.getArray<string>('inviteeIds')
+    ?? obj.getArray<string>('inviteeList')
+    ?? obj.getArray<string>('invitee_list')
+  if (direct != null) return direct!
+  const text = readString(obj, 'invitee_list')
+  if (text.length == 0) return [] as string[]
+  try {
+    const parsed = JSON.parseArray<string>(text)
+    return parsed ?? ([] as string[])
+  } catch (e) {
+    return [] as string[]
+  }
+}
+
+function toRecentCall(obj: UTSJSONObject): RecentCall {
+  const startTime = firstNumber(obj, ['startTime', 'start_time'], 0)
+  const endTime = firstNumber(obj, ['endTime', 'end_time'], 0)
+  const directDuration = firstNumber(obj, ['duration'], 0)
+  const duration = directDuration > 0 ? directDuration
+    : (startTime > 0 && endTime > startTime ? Math.floor((endTime - startTime) / 1000) : 0)
+  const inviteeIds = inviteeIdsOf(obj)
+  return {
+    callId: firstText(obj, ['callId', 'call_id']),
+    roomId: firstText(obj, ['roomId', 'room_id', 'strRoomId']),
+    inviterId: firstText(obj, ['inviterId', 'inviter', 'inviter_id']),
+    inviteeIds: inviteeIds,
+    chatGroupId: firstText(obj, ['chatGroupId', 'chat_group_id', 'groupId']),
+    mediaType: numberToMediaType(firstNumber(obj, ['mediaType', 'media_type'], 1)),
+    startTime,
+    duration,
+    result: firstNumber(obj, ['result', 'callResult', 'call_result'], 0),
+  }
+}
+
+function recentCallsFromText(text: string): RecentCall[] {
+  const result: RecentCall[] = [] as RecentCall[]
+  if (text.length == 0) return result
+  let rows = parseJsonArray(text)
+  if (rows == null) {
+    if (!text.trim().startsWith('{')) return result
+    const obj = parseJsonObject(text)
+    if (obj == null) return result
+    const keys: string[] = ['recentCalls', 'list', 'data']
+    for (let i = 0; i < keys.length; i++) {
+      rows = readNestedArray(obj!, keys[i])
+      if (rows != null) break
+    }
+  }
+  if (rows == null) return result
+  rows!.forEach((item: UTSJSONObject) => {
+    result.push(toRecentCall(item))
+  })
+  return result
+}
+
+function recentCallsFingerprint(list: RecentCall[]): string {
+  const parts: string[] = []
+  list.forEach((item: RecentCall) => {
+    parts.push(item.callId + ':' + `${item.startTime}` + ':' + `${item.duration}` + ':' + `${item.result}`)
+  })
+  return parts.join('#')
+}
+
+function legacyRecentCallsOptions(): HybridListenerOptions {
+  return {
+    type: 'state',
+    store: 'CallStore',
+    name: 'recentCalls',
+    params: { createStoreParams: CALL_STORE_PARAMS }
+  } as HybridListenerOptions
+}
+
+function applyRecentCallRows(rows: RecentCall[]): void {
+  if (rows.length == 0) return
+  const fingerprint = recentCallsFingerprint(rows)
+  if (fingerprint == fingerprintRecentCalls) return
+  fingerprintRecentCalls = fingerprint
+  recentCalls.value = rows
+}
+
+function applyRecentCallsSnapshot(jsonData: string): void {
+  const snapshot = parseJsonObject(jsonData)
+  if (snapshot == null) return
+  const rows = readNestedArray(snapshot!, 'recentCalls')
+  if (rows != null) {
+    const next: RecentCall[] = [] as RecentCall[]
+    rows!.forEach((item: UTSJSONObject) => {
+      next.push(toRecentCall(item))
+    })
+    applyRecentCallRows(next)
+  }
+  const nextCursor = readString(snapshot!, 'cursor')
+  if (nextCursor.length > 0) cursor.value = nextCursor
+}
+
+function resolveLoginNickname(): string {
+  const profile = useLoginState().loginUserInfo.value
+  if (profile != null) {
+    const nickname = toText(profile!.nickname ?? null)
+    if (nickname.length > 0) return nickname
+    const userID = toText(profile!.userID ?? null)
+    if (userID.length > 0) return userID
+  }
+  return ''
+}
+
+function resolveOfflinePushDescription(): string {
+  let language = ''
+  try {
+    language = uni.getSystemInfoSync().language
+  } catch (e) {
+    language = ''
+  }
+  return language.toLowerCase().startsWith('zh') ? '您有新的来电' : 'You have a new call.'
+}
+
+function buildCallParams(params: CallParams | null): CallParamsPayload {
+  const pushTitle = params?.offlinePushTitle ?? ''
+  const pushDesc = params?.offlinePushDescription ?? params?.offlinePushDesc ?? ''
+  return {
+    roomId: params?.roomId ?? '',
+    timeout: params?.timeout ?? 30,
+    userData: params?.userData ?? '',
+    chatGroupId: params?.chatGroupId ?? '',
+    isEphemeralCall: params?.isEphemeralCall ?? false,
+    cloudRecordPolicy: params?.cloudRecordPolicy ?? 0,
+    offlinePushTitle: pushTitle.length > 0 ? pushTitle : resolveLoginNickname(),
+    offlinePushDesc: pushDesc.length > 0 ? pushDesc : resolveOfflinePushDescription(),
+  }
+}
+
+function calls(params: CallsOptions): void {
+  const apiParams: CallsApiParams = {
+    participantIds: params.participantIds,
+    mediaType: mediaTypeToNumber(params.mediaType),
+    params: buildCallParams(params.params ?? null),
+  }
+  invokeAtomicApi(API_CALLS, JSON.stringify(apiParams), CALL_SCOPE_ID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function accept(params: AcceptOptions | null): void {
+  invokeAtomicApi(API_ACCEPT, '{}', CALL_SCOPE_ID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params?.success?.()
+    } else {
+      params?.fail?.(code, message)
+    }
+  })
+}
+
+function reject(params: RejectOptions | null): void {
+  invokeAtomicApi(API_REJECT, '{}', CALL_SCOPE_ID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params?.success?.()
+    } else {
+      params?.fail?.(code, message)
+    }
+  })
+}
+
+function hangup(params: HangupOptions | null): void {
+  invokeAtomicApi(API_HANGUP, '{}', CALL_SCOPE_ID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params?.success?.()
+    } else {
+      params?.fail?.(code, message)
+    }
+  })
+}
+
+function join(params: JoinOptions): void {
+  invokeAtomicApi(API_JOIN, JSON.stringify({ callId: params.callId }), CALL_SCOPE_ID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function invite(params: InviteOptions): void {
+  const apiParams: InviteApiParams = {
+    participantIds: params.participantIds,
+    params: buildCallParams(params.params ?? null),
+  }
+  invokeAtomicApi(API_INVITE, JSON.stringify(apiParams), CALL_SCOPE_ID, (code: number, message: string, _data: string) => {
+    if (code == 0) {
+      params.success?.()
+    } else {
+      params.fail?.(code, message)
+    }
+  })
+}
+
+function enableVirtualBackgroundState(enable: boolean): void {
+  setVirtualBackground(enable)
+}
+
+function stopRecentCallsRetry(): void {
+  if (recentCallsRetryTimer >= 0) {
+    clearTimeout(recentCallsRetryTimer)
+    recentCallsRetryTimer = -1
+  }
+  recentCallsRetryCount = 0
+}
+
+function scheduleRecentCallsRetry(params: QueryRecentCallsOptions | null, offset: number, count: number): void {
+  if (recentCallsRetryTimer >= 0) return
+  if (recentCallsRetryCount >= RECENT_CALLS_RETRY_LIMIT) {
+    console.warn('[CallState] queryRecentCalls database still not initialized after '
+      + RECENT_CALLS_RETRY_LIMIT.toString() + ' retries')
+    recentCallsRetryCount = 0
+    params?.fail?.(ERR_DATABASE_NOT_INITIALIZED, 'database not initialized')
+    return
+  }
+  recentCallsRetryCount += 1
+  console.log('[CallState] queryRecentCalls retry ' + recentCallsRetryCount.toString()
+    + '/' + RECENT_CALLS_RETRY_LIMIT.toString())
+  recentCallsRetryTimer = setTimeout((): void => {
+    recentCallsRetryTimer = -1
+    requestRecentCalls(params, offset, count)
+  }, RECENT_CALLS_RETRY_DELAY)
+}
+
+function requestRecentCalls(params: QueryRecentCallsOptions | null, offset: number, count: number): void {
+  invokeAtomicApi(API_QUERY_RECENT_CALLS, JSON.stringify({ resultType: offset, count: count }), CALL_SCOPE_ID,
+    (code: number, message: string, data: string) => {
+      if (code == ERR_DATABASE_NOT_INITIALIZED) {
+        console.warn('[CallState] queryRecentCalls database not initialized, code=' + `${code}`)
+        scheduleRecentCallsRetry(params, offset, count)
+        return
+      }
+      if (code != 0) {
+        console.warn('[CallState] queryRecentCalls failed: ' + `${code}` + ' ' + message)
+        stopRecentCallsRetry()
+        params?.fail?.(code, message)
+        return
+      }
+      stopRecentCallsRetry()
+      const rows = recentCallsFromText(data)
+      const resolved = rows.length > 0 ? rows : recentCallsFromText(message)
+      console.log('[CallState] queryRecentCalls rows=' + resolved.length.toString())
+      applyRecentCallRows(resolved)
+      params?.success?.()
+    })
+}
+
+function queryRecentCalls(params: QueryRecentCallsOptions | null): void {
+  const requestCursor = params?.cursor ?? ''
+  const requestCount = params?.count ?? 20
+  const parsedOffset = requestCursor.length > 0 ? parseInt(requestCursor) : 0
+  const offset = isNaN(parsedOffset) ? 0 : parsedOffset
+  const legacyRequest = {
+    api: 'queryRecentCalls',
+    params: {
+      createStoreParams: CALL_STORE_PARAMS,
+      cursor: requestCursor,
+      count: requestCount
+    }
+  }
+  stopRecentCallsRetry()
+  callAPI(JSON.stringify(legacyRequest), (_response: string) => {})
+  requestRecentCalls(params, offset, requestCount)
+}
+
+function deleteRecentCalls(params: DeleteRecentCallsOptions): void {
+  invokeAtomicApi(API_DELETE_RECENT_CALLS, JSON.stringify({ callIdList: params.callIdList }), CALL_SCOPE_ID,
+    (code: number, message: string, _data: string) => {
+      if (code == 0) {
+        const idList = params.callIdList
+        const kept: RecentCall[] = []
+        recentCalls.value.forEach((item: RecentCall) => {
+          let removed = false
+          idList.forEach((callId: string) => {
+            if (callId == item.callId) {
+              removed = true
+            }
+          })
+          if (!removed) {
+            kept.push(item)
+          }
+        })
+        recentCalls.value = idList.length == 0 ? ([] as RecentCall[]) : kept
+        params.success?.()
+      } else {
+        params.fail?.(code, message)
+      }
+    })
+}
+
+function addCallListener(eventName: string, listener: ICallListener, listenerID: string): void {
+  const existing = callListeners.get(eventName) ?? ([] as CallListenerEntry[])
+  const entries = listenerID.length > 0
+    ? existing.filter((entry: CallListenerEntry) => entry.id != listenerID)
+    : existing.slice()
+  entries.push({ id: listenerID, listener })
+  callListeners.set(eventName, entries)
+}
+
+function removeCallListener(eventName: string, listenerID: string): void {
+  if (listenerID.length == 0) {
+    callListeners.delete(eventName)
+    return
+  }
+  const existing = callListeners.get(eventName) ?? ([] as CallListenerEntry[])
+  callListeners.set(eventName, existing.filter((entry: CallListenerEntry) => entry.id != listenerID))
+}
+
+function handleStateChanged(payload: CallStateChangedPayload): void {
+  if (payload.callInfo != null) {
+    const next = normalizeCallInfo(payload.callInfo!)
+    const fingerprint = callInfoFingerprint(next)
+    if (fingerprint != fingerprintActiveCall) {
+      fingerprintActiveCall = fingerprint
+      activeCall.value = next
+    }
+  }
+  if (payload.selfInfo != null) {
+    const next = normalizeParticipant(payload.selfInfo!)
+    const fingerprint = participantFingerprint(next)
+    if (fingerprint != fingerprintSelfInfo) {
+      fingerprintSelfInfo = fingerprint
+      selfInfo.value = next
+    }
+  }
+  if (payload.allParticipants != null) {
+    const next: CallParticipant[] = []
+    payload.allParticipants!.forEach((item: CallParticipantPayload) => {
+      next.push(normalizeParticipant(item))
+    })
+    const fingerprint = participantsFingerprint(next)
+    if (fingerprint != fingerprintAllParticipants) {
+      fingerprintAllParticipants = fingerprint
+      allParticipants.value = next
+    }
+  }
+  if (payload.speakerVolumes != null) {
+    const next = normalizeVolumeMap(payload.speakerVolumes!)
+    const fingerprint = volumeMapFingerprint(next)
+    if (fingerprint != fingerprintSpeakerVolumes) {
+      fingerprintSpeakerVolumes = fingerprint
+      speakerVolumes.value = next
+    }
+  }
+  if (payload.networkQualities != null) {
+    const next = normalizeQualityMap(payload.networkQualities!)
+    const fingerprint = qualityMapFingerprint(next)
+    if (fingerprint != fingerprintNetworkQualities) {
+      fingerprintNetworkQualities = fingerprint
+      networkQualities.value = next
+    }
+  }
+}
+
+function handleCallEvent(jsonData: string): void {
+  const eventName = safeParseObject(jsonData).getString('type') ?? ''
+  if (eventName.length == 0) return
+  const entries = callListeners.get(eventName)
+  if (entries == null || entries!.length == 0) return
+  entries!.slice().forEach((entry: CallListenerEntry) => {
+    try {
+      entry.listener(jsonData)
+    } catch (e) {
+      console.error('[CallState] listener error: ' + eventName)
+    }
+  })
+}
+
+function bindEvent(): void {
+  if (bindEventDone) return
+  bindEventDone = true
+  warmUpCallDevice()
+  invokeAtomicApi(API_CREATE_MODULE, '{}', CALL_SCOPE_ID, (code: number, message: string, _data: string) => {
+    if (code != 0) {
+      console.error('[CallState] createModule failed: ' + `${code}` + ' ' + message)
+      return
+    }
+    queryRecentCalls(null)
+  })
+  subscribeAtomicEvent(CH_STATE_CHANGED, (_id: string, jsonData: string) => {
+    try {
+      const payload = JSON.parse<CallStateChangedPayload>(jsonData)
+      if (payload != null) {
+        handleStateChanged(payload!)
+      }
+    } catch (e) {
+    }
+    applyRecentCallsSnapshot(jsonData)
+  })
+  subscribeAtomicEvent(CH_CALL_EVENT, (_id: string, jsonData: string) => {
+    handleCallEvent(jsonData)
+  })
+  addListener(legacyRecentCallsOptions(), (data: string) => {
+    applyRecentCallRows(recentCallsFromText(data))
+  })
+  watch((): string => useLoginState().loginUserInfo.value?.userID ?? '', (userID: string): void => {
+    if (userID.length == 0) return
+    console.log('[CallState] login user ready, query recent calls')
+    queryRecentCalls(null)
+  })
+}
+
+function ensureCallFramework(): void {
+  if (frameworkSet) return
+  frameworkSet = true
+  setCallFramework(17)
+}
+
+function startFloatWindow(options: StartFloatWindowOptions | null, callback: (code: number, message: string) => void): void {
+  const payload = options ?? ({} as StartFloatWindowOptions)
+  console.log('[CallFloat] CallState.startFloatWindow invoke')
+  startFloatView(JSON.stringify(payload), (code: number, message: string): void => {
+    console.log('[CallFloat] CallState.startFloatWindow callback code=' + code.toString() + ' message=' + message)
+    floatWindowActive.value = code == 0
+    callback(code, message)
+  })
+}
+
+function handOverCameraPreview(): boolean {
+  return nativeHandOverCameraPreview()
+}
+
+function stopFloatWindow(complete: () => void): void {
+  floatWindowActive.value = false
+  stopFloatView(complete)
+}
+
+function startVibrate(): void {
+  startVibrating()
+}
+
+function stopVibrate(): void {
+  stopVibrating()
+}
+
+function addFloatWindowListener(click: () => void): void {
+  addFloatViewListener(click)
+}
+
+function removeFloatWindowListener(): void {
+  removeFloatViewListener()
+}
+
+function enableCallMultiDeviceAbility(enable: boolean): void {
+  const jsonStr = JSON.stringify({ api: 'enableMultiDeviceAbility', params: { enabled: enable } })
+  invokeAtomicApi(API_CALL_EXPERIMENTAL_API, JSON.stringify({ jsonStr }), CALL_SCOPE_ID,
+    (code: number, message: string, _data: string) => {
+      if (code != 0) {
+        console.warn('[CallState] enableMultiDeviceAbility failed: ' + `${code}` + ' ' + message)
+      }
+    })
+}
+
+function configurePictureInPicture(request: string): void {
+  console.log('[CallPiP] CallState.configurePictureInPicture invoke length=' + request.length.toString())
+  invokeAtomicApi(API_CALL_EXPERIMENTAL_API, JSON.stringify({ jsonStr: request }), CALL_SCOPE_ID,
+    (code: number, message: string, _data: string) => {
+      console.log('[CallPiP] CallState.configurePictureInPicture callback code=' + `${code}` + ' message=' + message)
+      if (code != 0) {
+        console.warn('[CallState] configPictureInPicture failed: ' + `${code}` + ' ' + message)
+      }
+    })
+}
+
+export function useCallState(): UseCallStateReturn {
+  bindEvent()
+  ensureCallFramework()
+  return {
+    activeCall,
+    recentCalls,
+    cursor,
+    selfInfo,
+    allParticipants,
+    speakerVolumes,
+    networkQualities,
+    floatWindowActive,
+    calls: (params: CallsOptions): void => { calls(params); },
+    accept: (params: AcceptOptions | null): void => { accept(params); },
+    reject: (params: RejectOptions | null): void => { reject(params); },
+    hangup: (params: HangupOptions | null): void => { hangup(params); },
+    join: (params: JoinOptions): void => { join(params); },
+    invite: (params: InviteOptions): void => { invite(params); },
+    enableVirtualBackground: (enable: boolean): void => { enableVirtualBackgroundState(enable); },
+    queryRecentCalls: (params: QueryRecentCallsOptions | null): void => { queryRecentCalls(params); },
+    deleteRecentCalls: (params: DeleteRecentCallsOptions): void => { deleteRecentCalls(params); },
+    addCallListener: (eventName: string, listener: ICallListener, listenerID: string): void => {
+      addCallListener(eventName, listener, listenerID);
+    },
+    removeCallListener: (eventName: string, listenerID: string): void => {
+      removeCallListener(eventName, listenerID);
+    },
+    startFloatWindow: (options: StartFloatWindowOptions | null, callback: (code: number, message: string) => void): void => {
+      startFloatWindow(options, callback);
+    },
+    handOverCameraPreview: (): boolean => { return handOverCameraPreview(); },
+    stopFloatWindow: (complete: () => void): void => { stopFloatWindow(complete); },
+    startVibrate: (): void => { startVibrate(); },
+    stopVibrate: (): void => { stopVibrate(); },
+    addFloatWindowListener: (click: () => void): void => { addFloatWindowListener(click); },
+    removeFloatWindowListener: (): void => { removeFloatWindowListener(); },
+    enableCallMultiDeviceAbility: (enable: boolean): void => { enableCallMultiDeviceAbility(enable); },
+    configurePictureInPicture: (request: string): void => { configurePictureInPicture(request); },
+    startForegroundService: (): void => { startForegroundService(); },
+    stopForegroundService: (): void => { stopForegroundService(); },
+    setCallFramework: (component: number): void => { setCallFramework(component); },
+  } as UseCallStateReturn
+}
+
+export default useCallState

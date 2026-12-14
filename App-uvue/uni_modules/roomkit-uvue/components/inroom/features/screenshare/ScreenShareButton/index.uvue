@@ -1,0 +1,170 @@
+<template>
+  <view class="screen-share-button">
+    <view
+      class="screen-share-button__hit"
+      :style="buttonStyle"
+      @tap="toggleScreenShare"
+      @touchstart="handlePressStart"
+      @touchend="handlePressEnd"
+      @touchcancel="handlePressEnd"
+    >
+      <view class="screen-share-button__icon-box">
+        <RoomIcon class="screen-share-button__icon" :src="iconSrc" />
+      </view>
+      <text v-if="showsTitle" class="screen-share-button__label">{{ labelText }}</text>
+    </view>
+
+    <RoomDialog
+      :modelValue="dialog.isVisible"
+      :title="dialog.title"
+      :message="dialog.message"
+      :secondaryButtonText="t('RoomCommon.Cancel', null)"
+      :primaryButtonText="dialog.primaryButtonText"
+      :primaryButtonVariant="dialog.primaryButtonVariant"
+      @update:modelValue="syncDialogVisible"
+      @primaryClick="dialog.onPrimary"
+    />
+
+    <RoomToast v-model:visible="isToastVisible" :text="toastText" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { computed, ref, watch } from 'vue'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { isManagerRole } from '@/uni_modules/roomkit-uvue/utils/permission'
+import { DeviceStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import RoomDialog from '@/uni_modules/roomkit-uvue/components/base/Dialog/index.uvue'
+import RoomToast from '@/uni_modules/roomkit-uvue/components/base/Toast/index.uvue'
+import { useScreenShareConfirm } from '@/uni_modules/roomkit-uvue/hooks/useScreenShareConfirm'
+import { PRESSED_SCALE, PRESSED_DURATION } from '@/uni_modules/roomkit-uvue/constants/device'
+import { RESTRICTED_ALPHA } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { acceptTap } from '@/uni_modules/roomkit-uvue/utils/tapThrottle'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+
+
+const SHARE_START_ICON = '/uni_modules/roomkit-uvue/static/room_start_screen_share.png'
+const SHARE_STOP_ICON = '/uni_modules/roomkit-uvue/static/room_stop_screen_share.png'
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+    showsTitle?: boolean
+  }>(),
+  {
+    roomID: '',
+    showsTitle: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'requestDismiss'): void
+}>()
+
+const { localParticipant, participantWithScreen } = useRoomParticipantState()
+const { currentRoom } = useRoomState()
+
+const isPressed = ref<boolean>(false)
+const { dialog, showStartConfirm, showStopConfirm } = useScreenShareConfirm()
+const isToastVisible = ref<boolean>(false)
+const toastText = ref<string>('')
+
+const isSharing = computed<boolean>((): boolean => {
+  const participant = localParticipant.value
+  if (participant == null) return false
+  return participant.screenShareStatus == DeviceStatusValue.ON
+})
+const canShareInRoom = computed<boolean>((): boolean => {
+  const participant = localParticipant.value
+  return currentRoom.value?.isAllScreenShareDisabled != true || (participant != null && isManagerRole(participant.role))
+})
+const iconSrc = computed<string>((): string => (isSharing.value ? SHARE_STOP_ICON : SHARE_START_ICON))
+const labelText = computed<string>((): string => (isSharing.value ? t('ScreenShare.Stop', null) : t('More.ScreenShare', null)))
+
+const buttonStyle = computed<string>((): string => {
+  const alpha = canShareInRoom.value ? 1 : RESTRICTED_ALPHA
+  if (!isPressed.value) return `opacity: ${alpha};`
+  return `opacity: ${alpha}; transform: scale(${PRESSED_SCALE}); transition-duration: ${PRESSED_DURATION}ms;`
+})
+
+function handlePressStart(): void {
+  isPressed.value = true
+}
+
+function handlePressEnd(): void {
+  isPressed.value = false
+}
+
+function syncDialogVisible(isVisible: boolean): void {
+  dialog.value.isVisible = isVisible
+}
+
+function showToast(message: string): void {
+  toastText.value = message
+  isToastVisible.value = true
+}
+
+function toggleScreenShare(): void {
+  if (!acceptTap('screenshare')) return
+  isPressed.value = false
+  if (isSharing.value) {
+    showStopConfirm()
+    return
+  }
+  if (!canShareInRoom.value) {
+    showToast(t('ScreenShare.OwnerAdminOnly', null))
+    return
+  }
+  const sharingParticipant = participantWithScreen.value
+  if (sharingParticipant != null && sharingParticipant.userID.trim().length > 0) {
+    showToast(t('ScreenShare.Failure.RemoteSharing', null))
+    return
+  }
+  showStartConfirm()
+}
+
+watch(
+  (): boolean => dialog.value.isVisible,
+  (isVisible: boolean) => {
+    if (!isVisible) emit('requestDismiss')
+  }
+)
+</script>
+
+<style>
+.screen-share-button {
+  align-items: center;
+  justify-content: center;
+}
+
+.screen-share-button__hit {
+  align-items: center;
+  justify-content: center;
+  transition-property: transform;
+}
+
+.screen-share-button__icon-box {
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 44rpx;
+  background-color: rgba(28, 27, 28, 0.06);
+  align-items: center;
+  justify-content: center;
+}
+
+.screen-share-button__icon {
+  width: 40rpx;
+  height: 40rpx;
+}
+
+.screen-share-button__label {
+  margin-top: 14rpx;
+  color: #636263;
+  font-size: 24rpx;
+  text-align: center;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+</style>

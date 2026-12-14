@@ -18,8 +18,18 @@
                 type: String,
                 default: "PLAY_VIEW"
             },
+            "playEnabled": {
+                type: Boolean,
+                default: true
+            },
         },
         watch: {
+            "playEnabled": {
+                handler(newValue : Boolean, oldValue : Boolean) {
+                    this.$el?.updatePlayEnabled(newValue)
+                },
+                immediate: true
+            },
             "liveID": {
                 handler(newValue : String, oldValue : String) {
                     console.log(`>>> ${STREAM_TAG} liveID newValue, ${newValue}`);
@@ -44,6 +54,7 @@
             // 直接读组件实例的 props：模块级变量被所有实例共享，且 NVLoad 时 watch 可能尚未赋值
             let streamView = new AtomicLiveView($androidContext!)
             streamView.updateViewType(this.viewType)
+            streamView.updatePlayEnabled(this.playEnabled)
             streamView.updateRenderView(this.liveID)
             console.log(`>>> ${STREAM_TAG} NVLoad, liveID=${this.liveID}, viewType=${this.viewType}, ${streamView}`);
             Log.e(STREAM_TAG, ">>> NVLoad liveID=" + this.liveID + ", viewType=" + this.viewType)

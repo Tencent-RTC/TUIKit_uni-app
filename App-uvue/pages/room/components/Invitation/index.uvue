@@ -1,0 +1,388 @@
+<template>
+  <view class="invite-page" :style="pageStyle">
+    <view class="invite-mask"></view>
+
+    <view class="invite-card">
+      <view class="invite-head">
+        <view class="invite-avatar">
+          <Avatar :url="callerAvatarURL" :text="callerName" :size="CALLER_AVATAR_SIZE_RPX" />
+        </view>
+        <view class="invite-head-text">
+          <text class="invite-name">{{ displayCallerName }}</text>
+          <text class="invite-sub">{{ tt('invitation.invitesYou') }}</text>
+        </view>
+      </view>
+
+      <view class="invite-meta">
+        <view class="invite-row">
+          <text class="invite-row-label">{{ tt('invitation.roomName') }}</text>
+          <text class="invite-row-value">{{ displayRoomName }}</text>
+        </view>
+        <view v-if="roomID.length > 0" class="invite-row">
+          <text class="invite-row-label">{{ tt('invitation.roomId') }}</text>
+          <text class="invite-row-value">{{ roomIDText }}</text>
+        </view>
+        <view v-if="ownerName.length > 0" class="invite-row">
+          <text class="invite-row-label">{{ tt('invitation.hostLabel') }}</text>
+          <text class="invite-row-value">{{ ownerName }}</text>
+        </view>
+        <view v-if="participantCount > 0" class="invite-row">
+          <text class="invite-row-label">{{ tt('invitation.participantsLabel') }}</text>
+          <text class="invite-row-value">{{ participantCountText }}</text>
+        </view>
+      </view>
+
+      <view class="invite-actions">
+        <view class="invite-btn invite-btn--decline" @tap="handleReject">
+          <text class="invite-btn-text">{{ tt('invitation.reject') }}</text>
+        </view>
+        <view class="invite-btn invite-btn--accept" @tap="handleAccept">
+          <text class="invite-btn-text invite-btn-text--accept">{{ tt('invitation.joinNow') }}</text>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, onBeforeMount, onMounted, onUnmounted } from 'vue'
+
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { RoomInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import Avatar from '@/uni_modules/roomkit-uvue/components/base/Avatar/index.uvue'
+import { INVITATION_CLOSE_EVENT, clearPendingInvite } from '@/pages/room/utils/roomCallInvite'
+import { decodeQueryValue } from '@/pages/room/utils/roomRouteQuery'
+import { formatRoomIDDisplay } from '@/pages/room/utils/roomScheduleUtils'
+import { tt, ttp, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { zhCN, en } from '@/pages/room/locales/index'
+import { CALLER_AVATAR_SIZE_RPX, VIBRATE_INTERVAL_MS, CLOSE_BACK_DELAY_MS, DEFAULT_IMAGE_URL } from '@/pages/room/constants/preRoom'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+
+registerLocale(zhCN, en)
+
+const RING_TONE_PATH: string = '/uni_modules/roomkit-uvue/static/phone_ringing.mp3'
+
+const props = defineProps<{
+  options?: UTSJSONObject | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'back'): void
+  (e: 'accept', roomID: string): void
+}>()
+
+const roomState = useRoomState()
+
+const roomID = ref<string>('')
+const roomName = ref<string>('')
+const callerName = ref<string>('')
+const callerAvatar = ref<string>('')
+const ownerName = ref<string>('')
+const participantCount = ref<number>(0)
+
+const isHandling = ref<boolean>(false)
+
+const callerAvatarURL = computed<string>((): string => {
+  return callerAvatar.value.length > 0 ? callerAvatar.value : DEFAULT_IMAGE_URL
+})
+
+const displayCallerName = computed<string>((): string => {
+  return callerName.value.length > 0 ? callerName.value : tt('invitation.title')
+})
+
+const displayRoomName = computed<string>((): string => {
+  if (roomName.value.length > 0) return roomName.value
+  if (roomID.value.length > 0) return ttp('invitation.meetingNo', { roomId: roomID.value } as UTSJSONObject)
+  return tt('invitation.title')
+})
+
+const roomIDText = computed<string>((): string => formatRoomIDDisplay(roomID.value))
+
+const participantCountText = computed<string>((): string => {
+  return ttp('common.peopleCount', { count: participantCount.value } as UTSJSONObject)
+})
+
+const windowHeightPx: number = uni.getSystemInfoSync().windowHeight
+const pageStyle: string = 'min-height: ' + windowHeightPx.toString() + 'px;'
+
+let ringAudioContext: InnerAudioContext | null = null
+let vibrateTimerId: number | null = null
+
+const vibrateOnce = (): void => {
+  try {
+    uni.vibrateLong({} as VibrateLongOptions)
+  } catch (e: any) {
+    console.error('[invitation] vibrate failed:', e)
+  }
+}
+
+const startRinging = (): void => {
+  try {
+    const audioContext = uni.createInnerAudioContext()
+    audioContext.src = RING_TONE_PATH
+    audioContext.loop = true
+    audioContext.obeyMuteSwitch = false
+    audioContext.play()
+    ringAudioContext = audioContext
+  } catch (e: any) {
+    console.warn('[invitation] createInnerAudioContext failed:', e)
+  }
+
+  vibrateOnce()
+  vibrateTimerId = setInterval((): void => {
+    vibrateOnce()
+  }, VIBRATE_INTERVAL_MS)
+}
+
+const stopRinging = (): void => {
+  const timerId = vibrateTimerId
+  if (timerId != null) {
+    clearInterval(timerId!)
+    vibrateTimerId = null
+  }
+  const audioContext = ringAudioContext
+  if (audioContext != null) {
+    try {
+      audioContext!.stop()
+      audioContext!.destroy()
+    } catch (e: any) {
+      console.error('[invitation] stop ringtone failed:', e)
+    }
+    ringAudioContext = null
+  }
+}
+
+const handleAccept = (): void => {
+  if (isHandling.value || roomID.value.length === 0) return
+  isHandling.value = true
+  stopRinging()
+  clearPendingInvite()
+  roomState
+    .acceptCall({ roomID: roomID.value })
+    .then((): void => {
+      emit('accept', roomID.value)
+    })
+    .catch((e: any | null): void => {
+      showSdkError(e)
+    })
+}
+
+const handleEnterFailed = (err: any | null): void => {
+  console.error('[invitation] redirect to room main failed:', err)
+  isHandling.value = false
+  showSdkError(err)
+}
+
+defineExpose({ handleEnterFailed })
+
+const handleReject = (): void => {
+  if (isHandling.value || roomID.value.length === 0) {
+    emit('back')
+    return
+  }
+  isHandling.value = true
+  stopRinging()
+  clearPendingInvite()
+  roomState
+    .rejectCall({ roomID: roomID.value })
+    .then((): void => {
+      emit('back')
+    })
+    .catch((e: any | null): void => {
+      showSdkError(e)
+      emit('back')
+    })
+}
+
+const handleInviteClosed = (closedRoomID: string): void => {
+  if (closedRoomID.length > 0 && closedRoomID !== roomID.value) return
+  setTimeout((): void => {
+    emit('back')
+  }, CLOSE_BACK_DELAY_MS)
+}
+
+const readOptionText = (options: UTSJSONObject | null, key: string): string => {
+  if (options == null) return ''
+  return decodeQueryValue(options!.getString(key))
+}
+
+const fetchRoomInfoIfNeeded = (): void => {
+  if (roomID.value.length === 0) return
+  const needName = roomName.value.length === 0
+  const needOwner = ownerName.value.length === 0
+  const needCount = participantCount.value === 0
+  if (!needName && !needOwner && !needCount) return
+  roomState
+    .getRoomInfo({ roomID: roomID.value })
+    .then((info: RoomInfo): void => {
+      if (needName && info.roomName.length > 0) {
+        roomName.value = info.roomName
+      }
+      if (needOwner) {
+        const owner = info.roomOwner
+        const ownerDisplayName: string = owner.userName.length > 0 ? owner.userName : owner.userID
+        if (ownerDisplayName.length > 0) ownerName.value = ownerDisplayName
+      }
+      const infoParticipantCount: number = info.participantCount ?? 0
+      if (needCount && infoParticipantCount > 0) {
+        participantCount.value = infoParticipantCount
+      }
+      if (callerName.value.length === 0 && ownerName.value.length > 0) {
+        callerName.value = ownerName.value
+      }
+    })
+    .catch((e: any | null): void => {
+      console.warn('[invitation] getRoomInfo failed:', e)
+    })
+}
+
+onBeforeMount((): void => {
+  const options = props.options
+  roomID.value = readOptionText(options, 'roomID')
+  roomName.value = readOptionText(options, 'roomName')
+  callerName.value = readOptionText(options, 'callerName')
+  callerAvatar.value = readOptionText(options, 'callerAvatar')
+  ownerName.value = readOptionText(options, 'ownerName')
+  const parsedCount: number = parseInt(readOptionText(options, 'participantCount'), 10) ?? 0
+  participantCount.value = parsedCount > 0 ? parsedCount : 0
+  fetchRoomInfoIfNeeded()
+})
+
+onMounted((): void => {
+  uni.setKeepScreenOn({ keepScreenOn: true } as SetKeepScreenOnOptions)
+  uni.$on(INVITATION_CLOSE_EVENT, handleInviteClosed)
+  startRinging()
+})
+
+onUnmounted((): void => {
+  uni.setKeepScreenOn({ keepScreenOn: false } as SetKeepScreenOnOptions)
+  uni.$off(INVITATION_CLOSE_EVENT, handleInviteClosed)
+  stopRinging()
+  clearPendingInvite()
+})
+</script>
+
+<style>
+.invite-page {
+  flex: 1;
+  background-color: #F2F3F5;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.invite-mask {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(20, 19, 20, 0.32);
+}
+
+.invite-card {
+  margin-left: 38rpx;
+  margin-right: 38rpx;
+  padding-top: 35rpx;
+  padding-bottom: 27rpx;
+  padding-left: 31rpx;
+  padding-right: 31rpx;
+  background-color: #FFFFFF;
+  border-radius: 24rpx;
+  flex-direction: column;
+}
+
+.invite-head {
+  flex-direction: row;
+  align-items: center;
+}
+
+.invite-avatar {
+  margin-right: 19rpx;
+}
+
+.invite-head-text {
+  flex: 1;
+  flex-direction: column;
+}
+
+.invite-name {
+  font-size: 32rpx;
+  font-weight: 600;
+  color: #1C1B1C;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.invite-sub {
+  margin-top: 4rpx;
+  font-size: 24rpx;
+  color: #636263;
+}
+
+.invite-meta {
+  margin-top: 23rpx;
+  padding-top: 12rpx;
+  padding-bottom: 12rpx;
+  padding-left: 21rpx;
+  padding-right: 21rpx;
+  border-radius: 24rpx;
+  background-color: rgba(28, 27, 28, 0.06);
+  flex-direction: column;
+}
+
+.invite-row {
+  padding-top: 5rpx;
+  padding-bottom: 5rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.invite-row-label {
+  margin-right: 19rpx;
+  font-size: 24rpx;
+  color: #636263;
+}
+
+.invite-row-value {
+  flex: 1;
+  font-size: 24rpx;
+  font-weight: 600;
+  color: #1C1B1C;
+  text-align: right;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.invite-actions {
+  margin-top: 23rpx;
+  flex-direction: row;
+}
+
+.invite-btn {
+  flex: 1;
+  height: 77rpx;
+  border-radius: 24rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.invite-btn--decline {
+  margin-right: 15rpx;
+  background-color: rgba(28, 27, 28, 0.06);
+}
+
+.invite-btn--accept {
+  background-color: #0071E3;
+}
+
+.invite-btn-text {
+  font-size: 32rpx;
+  font-weight: 400;
+  color: #1C1B1C;
+}
+
+.invite-btn-text--accept {
+  color: #FFFFFF;
+}
+</style>
