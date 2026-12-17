@@ -1,0 +1,148 @@
+import { ref, computed, watch, Ref, ComputedRef } from 'vue'
+
+export type CoGuestPanelFlowOptions = {
+  canRequest: () => boolean
+  canControl: () => boolean
+  enabled: () => boolean
+  liveID: () => string
+  onSeat: () => boolean
+}
+
+export type CoGuestPanelFlow = {
+  requestingVisible: ComputedRef<boolean>
+  coGuestingVisible: ComputedRef<boolean>
+  settingsVisible: ComputedRef<boolean>
+  setRequestingVisible: (visible: boolean) => void
+  setCoGuestingVisible: (visible: boolean) => void
+  setSettingsVisible: (visible: boolean) => void
+  settingsMode: ComputedRef<string>
+  busy: ComputedRef<boolean>
+  showRequesting: () => void
+  showCoGuesting: () => void
+  showPreviewSettings: () => void
+  showConnectedSettings: () => void
+  confirmPreviewSettings: () => boolean
+  backFromSettings: () => void
+  dismissSettings: () => void
+  closeConnected: () => void
+  closeAll: () => void
+}
+
+export function useCoGuestPanelFlow(options: CoGuestPanelFlowOptions): CoGuestPanelFlow {
+  // 底层面板：申请（未上麦）与连麦中（已上麦）业务互斥，只能取其一
+  const basePanel = ref<string>('closed')
+  // 设置面板叠加在底层面板之上，关闭后底层面板保留
+  const isSettingsOpen = ref<boolean>(false)
+  let lastSettingsMode = 'preview'
+
+  const busy = computed<boolean>((): boolean => basePanel.value != 'closed' || isSettingsOpen.value)
+  const settingsMode = computed<string>((): string => {
+    if (basePanel.value == 'requesting') return 'preview'
+    if (basePanel.value == 'coGuesting') return 'connected'
+    return lastSettingsMode
+  })
+
+  const closeAll = (): void => {
+    isSettingsOpen.value = false
+    basePanel.value = 'closed'
+  }
+
+  const closeSettings = (): void => {
+    isSettingsOpen.value = false
+  }
+
+  const showRequesting = (): void => {
+    if (options.canRequest()) basePanel.value = 'requesting'
+  }
+
+  const showCoGuesting = (): void => {
+    if (options.canControl()) basePanel.value = 'coGuesting'
+  }
+
+  const showPreviewSettings = (): void => {
+    if (!options.canRequest()) return
+    lastSettingsMode = 'preview'
+    basePanel.value = 'requesting'
+    isSettingsOpen.value = true
+  }
+
+  const showConnectedSettings = (): void => {
+    if (!options.canControl()) return
+    lastSettingsMode = 'connected'
+    basePanel.value = 'coGuesting'
+    isSettingsOpen.value = true
+  }
+
+  const confirmPreviewSettings = (): boolean => {
+    if (!isSettingsOpen.value || basePanel.value != 'requesting') return false
+    closeSettings()
+    return true
+  }
+
+  const requestingVisible = computed<boolean>((): boolean => basePanel.value == 'requesting')
+  const coGuestingVisible = computed<boolean>((): boolean => basePanel.value == 'coGuesting')
+  const settingsVisible = computed<boolean>((): boolean => isSettingsOpen.value)
+
+  const setRequestingVisible = (visible: boolean): void => {
+    if (visible) showRequesting()
+    else if (basePanel.value == 'requesting') closeAll()
+  }
+
+  const setCoGuestingVisible = (visible: boolean): void => {
+    if (visible) showCoGuesting()
+    else if (basePanel.value == 'coGuesting') closeAll()
+  }
+
+  const setSettingsVisible = (visible: boolean): void => {
+    if (!visible) {
+      closeSettings()
+      return
+    }
+    if (lastSettingsMode == 'connected') showConnectedSettings()
+    else showPreviewSettings()
+  }
+
+  const backFromSettings = (): void => {
+    closeSettings()
+  }
+
+  const dismissSettings = (): void => {
+    closeSettings()
+  }
+
+  const closeConnected = (): void => {
+    if (basePanel.value == 'coGuesting') closeAll()
+  }
+
+  watch(options.enabled, (enabled: boolean) => {
+    if (!enabled) closeAll()
+  })
+
+  watch(options.liveID, () => {
+    closeAll()
+  })
+
+  watch(options.onSeat, (onSeat: boolean) => {
+    if (!onSeat) closeConnected()
+  })
+
+  return {
+    requestingVisible,
+    coGuestingVisible,
+    settingsVisible,
+    setRequestingVisible,
+    setCoGuestingVisible,
+    setSettingsVisible,
+    settingsMode,
+    busy,
+    showRequesting,
+    showCoGuesting,
+    showPreviewSettings,
+    showConnectedSettings,
+    confirmPreviewSettings,
+    backFromSettings,
+    dismissSettings,
+    closeConnected,
+    closeAll,
+  }
+}

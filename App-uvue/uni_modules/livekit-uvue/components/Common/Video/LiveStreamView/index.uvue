@@ -1,0 +1,914 @@
+<template>
+  <view class="live-stream-view-container" :class="isStageActive ? 'stage-active' : ''">
+    <image
+      v-if="isStageActive"
+      class="stage-background"
+      :style="stageBackgroundStyle"
+      src="/uni_modules/livekit-uvue/static/pusher-coguest-background.png"
+      mode="scaleToFill"
+    />
+    <view class="live-stream-view-content" :class="isAnchor ? '' : 'audience-mode'" :style="contentStyle" @touchend.stop="noop">
+      <image
+        v-if="!isAnchor"
+        class="live-stream-view-cover"
+        src="/uni_modules/livekit-uvue/static/background/live-default-cover.png"
+        mode="aspectFill"
+      />
+
+      <view v-if="showAnchorAvatar" class="default-avatar" :style="defaultAvatarStyle">
+        <image class="default-avatar-image" :src="selfAvatarURL" />
+      </view>
+
+      <view v-if="isAnchor" class="live-stream-view-background" :class="useHarmonySelfSeatFrame ? '' : 'anchor-bottom-rounded'" :style="anchorCoreFrameStyle">
+        <live-core-view :liveID="roomID" viewType="PUSH_VIEW" :style="anchorCoreSizeStyle"></live-core-view>
+      </view>
+      <template v-else>
+        <!-- #ifndef APP-HARMONY -->
+        <live-core-view
+          class="live-stream-view-core"
+          :liveID="roomID"
+          viewType="PLAY_VIEW"
+          :style="coreViewStyle"
+        ></live-core-view>
+        <!-- #endif -->
+        <!-- #ifdef APP-HARMONY -->
+        <live-core-view
+          v-if="roomID.length > 0"
+          class="live-stream-view-core"
+          :liveID="roomID"
+          viewType="PLAY_VIEW"
+          :style="coreViewStyle"
+        ></live-core-view>
+        <!-- #endif -->
+      </template>
+
+      <view v-if="!isAnchor && isInRoom && isMaskVisible" class="live-loading-mask" :style="coreViewStyle"></view>
+
+      <template v-if="isSingleAudienceSeat">
+        <view
+          v-for="seat in orderedSeats"
+          :key="seat.index"
+          class="seat-cell"
+          :style="seatSingleCellStyle(seat)"
+          @touchend.stop="noop"
+        >
+          <view class="video-off-patch-layer">
+            <view
+              v-for="(patch, patchIndex) in buildVideoOffPatches(seat, 0)"
+              :key="patchIndex"
+              class="video-off-patch"
+              :style="rectStyle(patch)"
+            ></view>
+          </view>
+          <view class="seat-single-frame" :style="seatSingleFrameStyle(seat)">
+            <view v-if="isSeatVideoOff(seat)" class="seat-avatar-wrap" :style="seatWaveBoxStyle(seat)">
+              <view v-if="isSeatSpeaking(seat)" :id="waveRingID(seat, 0)" class="seat-wave-ring" :style="seatWaveRingStyle(seat)"></view>
+              <view v-if="isSeatSpeaking(seat)" :id="waveRingID(seat, 1)" class="seat-wave-ring" :style="seatWaveRingStyle(seat)"></view>
+              <image :src="seatAvatarURL(seat)" :style="seatAvatarStyle(seat)" mode="aspectFill" />
+            </view>
+          </view>
+        </view>
+      </template>
+
+      <template v-else-if="isMultiSeat">
+        <view
+          v-for="seat in orderedSeats"
+          :key="seat.index"
+          class="seat-cell"
+          :style="rectStyle(seatCellRect(seat))"
+          @touchend.stop="noop"
+          @tap="handleSeatTap(seat)"
+        >
+          <view class="video-off-patch-layer">
+            <view
+              v-for="(patch, patchIndex) in buildVideoOffPatches(seat, GUTTER_BLEED)"
+              :key="patchIndex"
+              class="video-off-patch"
+              :style="rectStyle(patch)"
+            ></view>
+          </view>
+          <view v-if="isSeatVideoOff(seat)" class="seat-avatar-layer">
+            <view class="seat-avatar-wrap" :style="seatWaveBoxStyle(seat)">
+              <view v-if="isSeatSpeaking(seat)" :id="waveRingID(seat, 0)" class="seat-wave-ring" :style="seatWaveRingStyle(seat)"></view>
+              <view v-if="isSeatSpeaking(seat)" :id="waveRingID(seat, 1)" class="seat-wave-ring" :style="seatWaveRingStyle(seat)"></view>
+              <image :src="seatAvatarURL(seat)" :style="seatAvatarStyle(seat)" mode="aspectFill" />
+            </view>
+          </view>
+
+          <template v-if="shouldShowSeatInfo(seat)">
+            <view class="seat-mic-badge">
+              <image class="seat-mic-icon" :src="seatMicIcon(seat)" mode="aspectFit" />
+            </view>
+            <view class="seat-name-layer">
+              <text class="participant-name" :style="seatNameStyle(seat)">
+                {{ seatName(seat) }}
+              </text>
+            </view>
+          </template>
+
+          <view v-if="isEmptySeat(seat)" class="participant-wait-container" :style="emptySeatStyle(seat)">
+            <view class="participant-wait-content">
+              <text class="participant-join-plus" :style="joinPlusStyle(seat)">+</text>
+              <text v-if="shouldShowEmptySeatText(seat)" class="participant-join-content">
+                {{ isAnchor ? tt('sv.inviteToSeat') : tt('sv.applyCoGuest') }}
+              </text>
+            </view>
+          </view>
+        </view>
+      </template>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, Ref } from 'vue'
+import { registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useLiveSeatState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSeatState'
+import { useLiveLayoutState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveLayoutState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { useCoHostState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/CoHostState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useCoGuestState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/CoGuestState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { DeviceStatus } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { DeviceStatusValue, CoHostStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { StagePoint } from '@/uni_modules/tuikit-atomicx-uvue/utils/stageGesture'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import { SeatInfo, LiveCanvasParams, SeatUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+import { Rect, RectLTRB, CanvasSize, cutRects, useSeatLayoutCalc } from '@/uni_modules/livekit-uvue/components/Common/Video/LiveStreamView/useSeatLayoutCalc'
+import { DEFAULT_AVATAR, BOTTOM_BAR_HEIGHT_ANDROID_PX, BOTTOM_BAR_HEIGHT_IOS_PX } from '@/uni_modules/livekit-uvue/constants/index'
+import { toRpxText } from '@/uni_modules/livekit-uvue/utils/unit'
+import { isIOS } from '@/uni_modules/livekit-uvue/utils/systemInfo'
+import { zhCN, en } from './locales/index'
+import { StreamViewClickPayload } from './interface'
+
+registerLocale(zhCN, en)
+
+type SafeAreaInfo = {
+  top: number
+  width: number
+  height: number
+}
+type ColumnEdges = {
+  lefts: number[]
+  maxRight: number
+}
+type RowEdges = {
+  tops: number[]
+  maxBottom: number
+}
+
+const props = withDefaults(
+  defineProps<{
+    liveID?: string
+    isAnchor?: boolean
+    templateLayout?: number
+    isInRoom?: boolean
+  }>(),
+  {
+    liveID: '',
+    isAnchor: false,
+    templateLayout: 0,
+    isInRoom: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'streamViewClick', payload: StreamViewClickPayload): void
+  (e: 'stageActiveChange', active: boolean): void
+}>()
+
+const MIC_ON_ICON = '/uni_modules/livekit-uvue/static/coguest-seat-mic.png'
+const MIC_MUTED_ICON = '/uni_modules/livekit-uvue/static/coguest-seat-mic-muted.png'
+const STANDARD_WIDTH = 750
+const SUSPEND_IN_BACKGROUND = 1
+const FLOAT_TEMPLATE = 601
+const GRID_TEMPLATE = 800
+const FIXED_TEMPLATE = 801
+const EMPTY_SEAT_TEMPLATES: number[] = [GRID_TEMPLATE, FIXED_TEMPLATE]
+const EMPTY_SEAT_INSET = 1
+const GUTTER_BLEED = 1
+const COMPACT_SEAT_SIZE = 110
+const WAVE_RING_OFFSET = 2
+const WAVE_RING_COUNT = 2
+const WAVE_MAX_SCALE = 1.38
+const WAVE_DURATION_MS = 1400
+const MASK_HIDE_DELAY_MS = 400
+const FORCE_REVEAL_DELAY_MS = 3000
+const MAX_FORCE_REVEAL_RETRIES = 2
+
+// #ifdef APP-HARMONY
+const IS_HARMONY = true
+// #endif
+// #ifndef APP-HARMONY
+const IS_HARMONY = false
+// #endif
+
+const loginState = useLoginState()
+const loginUserInfo = loginState.loginUserInfo
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+const deviceState = useDeviceState()
+const cameraStatus = deviceState.cameraStatus
+const microphoneStatus = deviceState.microphoneStatus
+const currentMicVolume = deviceState.currentMicVolume
+
+const roomID = computed<string>((): string => {
+  if (props.liveID.length > 0) return props.liveID
+  const c = currentLive.value
+  return c != null ? c!.liveID : ''
+})
+
+const coHostState = useCoHostState(roomID.value)
+const coHostStatus = coHostState.coHostStatus
+const coGuestState = useCoGuestState(roomID.value)
+const connectedGuests = coGuestState.connected
+const speakingUsers = useLiveSeatState(props.liveID).speakingUsers
+const layoutState = useLiveLayoutState((): string => roomID.value, props.isAnchor)
+const seatList = layoutState.seatList
+const canvas = layoutState.canvas
+const refreshLayout = layoutState.refresh
+
+const selfID = computed<string>((): string => {
+  const u = loginUserInfo.value
+  return u != null ? (u!.userID ?? '') : ''
+})
+
+const selfAvatarURL = computed<string>((): string => {
+  const u = loginUserInfo.value
+  const url = u != null ? (u!.avatarURL ?? '') : ''
+  return url.length > 0 ? url : DEFAULT_AVATAR
+})
+
+const isDeviceReady: Ref<boolean> = ref<boolean>(false)
+const safeArea: Ref<SafeAreaInfo> = ref<SafeAreaInfo>({ top: 0, width: STANDARD_WIDTH, height: Math.round(STANDARD_WIDTH * 16 / 9) } as SafeAreaInfo)
+const viewWidth: Ref<number> = ref<number>(STANDARD_WIDTH)
+const windowHeight: Ref<number> = ref<number>(0)
+const bottomPanelHeight: Ref<number> = ref<number>(BOTTOM_BAR_HEIGHT_ANDROID_PX)
+
+const canvasSize: Ref<CanvasSize | null> = ref<CanvasSize | null>(null)
+// 加载遮罩只属于观众端：主播端看自己的预览画面，不需要遮罩
+const isMaskVisible: Ref<boolean> = ref<boolean>(!props.isAnchor)
+let maskTimer = -1
+let revealTimer = -1
+let hasRevealStarted = false
+const waveAnimations = new Map<string, UniAnimation>()
+
+const posStyle = (left: number, top: number): string => 'left: ' + toRpxText(left) + '; top: ' + toRpxText(top) + ';'
+
+const sizeStyle = (width: number, height: number): string => 'width: ' + toRpxText(width) + '; height: ' + toRpxText(height) + ';'
+
+const dispWidth = computed<number>((): number => props.isAnchor ? safeArea.value.width : viewWidth.value)
+
+const contentStyle = computed<string>((): string => {
+  const h = props.isAnchor ? (safeArea.value.top + safeArea.value.height) : windowHeight.value
+  return sizeStyle(dispWidth.value, h)
+})
+
+const streamHeight = computed<number>((): number => {
+  if (!isDeviceReady.value) return 1
+  if (!props.isAnchor) return windowHeight.value
+  return safeArea.value.top + safeArea.value.height - bottomPanelHeight.value
+})
+
+const coreViewStyle = computed<string>((): string => sizeStyle(dispWidth.value, streamHeight.value))
+
+const defaultAvatarStyle = computed<string>((): string => 'top: ' + toRpxText(streamHeight.value / 2) + ';')
+
+// uni-app x 的 image 自带默认尺寸，absolute + left/right/top/bottom 不会拉伸，必须显式给出整窗宽高
+const stageBackgroundStyle = computed<string>((): string => sizeStyle(viewWidth.value, windowHeight.value))
+
+const templateID = computed<number>((): number => {
+  const c = canvas.value
+  const id = c != null ? (c!.templateID ?? 0) : 0
+  if (id > 0) return id
+  return props.templateLayout > 0 ? props.templateLayout : 0
+})
+
+watch((): number => props.templateLayout, (layout: number) => {
+  if (layout > 0) refreshLayout()
+})
+
+const isGridLayout = computed<boolean>((): boolean => templateID.value == GRID_TEMPLATE)
+const isFixedSeatLayout = computed<boolean>((): boolean => templateID.value == FIXED_TEMPLATE)
+const isEmptySeatLayout = computed<boolean>((): boolean => EMPTY_SEAT_TEMPLATES.some((id: number): boolean => id == templateID.value))
+
+const hostID = computed<string>((): string => {
+  const c = currentLive.value
+  const owner = c != null ? c!.liveOwner : null
+  return owner != null ? (owner!.userID ?? '') : ''
+})
+
+const guestCount = computed<number>((): number => {
+  let count = 0
+  connectedGuests.value.forEach((u: SeatUserInfoParam) => {
+    const id = u.userID ?? ''
+    if (id.length > 0 && id != hostID.value && id != selfID.value) count++
+  })
+  return count
+})
+
+// 布局未下发时 seatList 为空、视频层自己铺满，此时 templateID 只能回退到 props 的初值（600），
+// 会让"非浮窗模板"这条判据在开播瞬间误命中，整屏连麦背景图盖住推流画面
+const isStageActive = computed<boolean>((): boolean => {
+  if (!props.isAnchor || !props.isInRoom) return false
+  if (canvasSize.value == null) return false
+  return coHostStatus.value == CoHostStatusValue.CONNECTED || guestCount.value > 0 || templateID.value != FLOAT_TEMPLATE
+})
+
+const seatCount = computed<number>((): number => seatList.value.length)
+// 主播端单席位就是自己，由 showAnchorAvatar 处理，不渲染席位层
+const isSingleAudienceSeat = computed<boolean>((): boolean => !props.isAnchor && canvasSize.value != null && seatCount.value == 1)
+const isMultiSeat = computed<boolean>((): boolean => canvasSize.value != null && seatCount.value > 1)
+const hasGuests = computed<boolean>((): boolean => guestCount.value > 0)
+
+const showAnchorAvatar = computed<boolean>((): boolean => {
+  return props.isAnchor && cameraStatus.value == DeviceStatus.OFF && seatCount.value == 1 && props.isInRoom
+})
+
+const seatLayout = useSeatLayoutCalc(
+  seatList,
+  canvasSize,
+  (): number => templateID.value,
+  (): number => dispWidth.value,
+  (): number => streamHeight.value,
+  (): string => selfID.value
+)
+const orderedSeats = seatLayout.orderedSeats
+const isFullCanvasSeat = seatLayout.isFullCanvasSeat
+const seatLeft = seatLayout.seatLeft
+const seatTop = seatLayout.seatTop
+const seatWidth = seatLayout.seatWidth
+const seatHeight = seatLayout.seatHeight
+const getSeatRect = seatLayout.getSeatRect
+const seatAvatarSize = seatLayout.seatAvatarSize
+
+const rectStyle = (rect: Rect): string => posStyle(rect.left, rect.top) + ' ' + sizeStyle(rect.width, rect.height)
+
+const selfSeat = computed<SeatInfo | null>((): SeatInfo | null => {
+  let found: SeatInfo | null = null
+  seatList.value.forEach((seat: SeatInfo) => {
+    if ((seat.userInfo.userID ?? '') == selfID.value) found = seat
+  })
+  return found
+})
+const selfSeatRect = computed<Rect | null>((): Rect | null => {
+  const seat = selfSeat.value
+  return seat != null ? getSeatRect(seat!) : null
+})
+const useHarmonySelfSeatFrame = computed<boolean>((): boolean => {
+  if (!IS_HARMONY || !props.isAnchor || (!isGridLayout.value && !isFixedSeatLayout.value) || hasGuests.value) return false
+  const seat = selfSeat.value
+  const rect = selfSeatRect.value
+  if (seat == null || rect == null) return false
+  return !isFullCanvasSeat(seat!) && (rect!.width < dispWidth.value || rect!.height < streamHeight.value)
+})
+const anchorCoreFrameStyle = computed<string>((): string => {
+  const rect = selfSeatRect.value
+  return useHarmonySelfSeatFrame.value && rect != null ? rectStyle(rect!) : coreViewStyle.value
+})
+const anchorCoreSizeStyle = computed<string>((): string => {
+  const rect = selfSeatRect.value
+  return useHarmonySelfSeatFrame.value && rect != null ? sizeStyle(rect!.width, rect!.height) : coreViewStyle.value
+})
+
+const logAnchorLayout = (): void => {
+  if (!props.isAnchor) return
+  const rect = selfSeatRect.value
+  const canvasText = canvasSize.value != null ? canvasSize.value!.w.toString() + 'x' + canvasSize.value!.h.toString() : 'null'
+  const rectText = rect != null ? JSON.stringify(rect) : 'null'
+  console.log('[LiveStreamView] anchor layout template=' + templateID.value.toString()
+    + ' seatCount=' + seatList.value.length.toString()
+    + ' canvas=' + canvasText
+    + ' view=' + dispWidth.value.toString() + 'x' + streamHeight.value.toString()
+    + ' selfRect=' + rectText)
+}
+
+watch([templateID, seatList, canvasSize, isDeviceReady], () => {
+  logAnchorLayout()
+}, { immediate: true } as WatchOptions)
+
+const seatSingleCellStyle = (seat: SeatInfo): string => posStyle(seatLeft(seat), seatTop(seat))
+
+const seatSingleFrameStyle = (seat: SeatInfo): string => sizeStyle(seatWidth(seat), seatHeight(seat))
+
+const seatNameStyle = (seat: SeatInfo): string => {
+  return 'max-width: ' + toRpxText(Math.max(0, seatWidth(seat) - 8)) + ';'
+}
+
+const seatAvatarURL = (seat: SeatInfo): string => {
+  const u = seat.userInfo.avatarURL ?? ''
+  return u.length > 0 ? u : DEFAULT_AVATAR
+}
+
+const seatName = (seat: SeatInfo): string => {
+  const n = seat.userInfo.userName ?? ''
+  return n.length > 0 ? n : (seat.userInfo.userID ?? '')
+}
+
+const seatMicIcon = (seat: SeatInfo): string => {
+  const status = seat.userInfo.microphoneStatus ?? DeviceStatusValue.ON
+  return status == DeviceStatusValue.OFF ? MIC_MUTED_ICON : MIC_ON_ICON
+}
+
+const isEmptySeat = (seat: SeatInfo): boolean => {
+  return isEmptySeatLayout.value && (seat.userInfo.userID ?? '').length == 0
+}
+
+const isSeatVideoOff = (seat: SeatInfo): boolean => {
+  const info = seat.userInfo
+  const userID = info.userID ?? ''
+  if (userID.length == 0) return false
+  if ((info.userSuspendStatus ?? 0) == SUSPEND_IN_BACKGROUND) return true
+  const isLocalAnchor = props.isAnchor && userID == selfID.value
+  if (isLocalAnchor) return cameraStatus.value == DeviceStatus.OFF
+  return (info.cameraStatus ?? DeviceStatusValue.OFF) == DeviceStatusValue.OFF
+}
+
+// 本地麦克风输入音量：Android 的 LiveSeatState.speakingUsers 只统计远端用户，自己的音量必须读 DeviceState，
+// 与原生 iOS / Android VoiceLoungeSeatStore.isSpeaking 的本地分支一致
+const isLocalSpeaking = computed<boolean>((): boolean => {
+  if (microphoneStatus.value != DeviceStatus.ON) return false
+  return currentMicVolume.value > 0
+})
+
+// 摄像头关闭、麦克风开启且有声音（音量 > 0）时播放固定涟漪，不随音量大小变化。
+// 远端音量读 LiveSeatState.speakingUsers（userID -> 音量），自己回退到本地麦克风输入音量
+const isSeatSpeaking = (seat: SeatInfo): boolean => {
+  if (!props.isInRoom || !isSeatVideoOff(seat)) return false
+  const info = seat.userInfo
+  if ((info.microphoneStatus ?? DeviceStatusValue.ON) != DeviceStatusValue.ON) return false
+  const userID = info.userID ?? ''
+  if (userID.length == 0) return false
+  const users = speakingUsers.value
+  const reported = users != null ? (users!.get(userID) ?? 0) : 0
+  if (reported > 0) return true
+  return userID == selfID.value && isLocalSpeaking.value
+}
+
+const isHostSeat = (seat: SeatInfo, userID: string): boolean => {
+  return hostID.value.length > 0 ? userID == hostID.value : isFullCanvasSeat(seat)
+}
+
+const shouldShowSeatInfo = (seat: SeatInfo): boolean => {
+  const userID = seat.userInfo.userID ?? ''
+  if (userID.length == 0) return false
+  if (!props.isAnchor) return props.isInRoom && !isHostSeat(seat, userID)
+  if (!isHostSeat(seat, userID)) return hasGuests.value
+  return isGridLayout.value || (templateID.value == 600 && hasGuests.value)
+}
+
+const emptySeatInnerWidth = (seat: SeatInfo): number => Math.max(0, seatWidth(seat) - EMPTY_SEAT_INSET * 2)
+const emptySeatInnerHeight = (seat: SeatInfo): number => Math.max(0, seatHeight(seat) - EMPTY_SEAT_INSET * 2)
+const isCompactSeat = (seat: SeatInfo): boolean => Math.min(emptySeatInnerWidth(seat), emptySeatInnerHeight(seat)) <= COMPACT_SEAT_SIZE
+const joinPlusFontSize = (seat: SeatInfo): number => isCompactSeat(seat) ? 29 : 26
+const joinPlusHeight = (seat: SeatInfo): number => isCompactSeat(seat) ? 32 : 30
+const shouldShowEmptySeatText = (seat: SeatInfo): boolean => emptySeatInnerHeight(seat) >= joinPlusHeight(seat) + 3 + 14
+
+const emptySeatStyle = (seat: SeatInfo): string => {
+  const bg = isCompactSeat(seat) ? 'rgba(255, 255, 255, 0.055)' : 'rgba(255, 255, 255, 0.035)'
+  return 'left: ' + toRpxText(EMPTY_SEAT_INSET) + '; top: ' + toRpxText(EMPTY_SEAT_INSET)
+    + '; width: ' + toRpxText(emptySeatInnerWidth(seat)) + '; height: ' + toRpxText(emptySeatInnerHeight(seat))
+    + '; background-color: ' + bg + ';'
+}
+
+const joinPlusStyle = (seat: SeatInfo): string => {
+  const hh = joinPlusHeight(seat)
+  return 'height: ' + toRpxText(hh) + '; line-height: ' + toRpxText(hh) + '; font-size: ' + toRpxText(joinPlusFontSize(seat)) + ';'
+}
+
+const seatAvatarStyle = (seat: SeatInfo): string => {
+  const size = seatAvatarSize(seat)
+  return sizeStyle(size, size) + ' border-radius: ' + toRpxText(size / 2) + ';'
+}
+
+const waveRingID = (seat: SeatInfo, slot: number): string => 'seat-wave-' + seat.index.toString() + '-' + slot.toString()
+
+// 只统计圆环已渲染的席位，布局就绪与说话状态变化都会触发重新同步
+const speakingSeatKey = computed<string>((): string => {
+  if (!isSingleAudienceSeat.value && !isMultiSeat.value) return ''
+  const keys: string[] = []
+  seatList.value.forEach((seat: SeatInfo) => {
+    if (isSeatSpeaking(seat)) keys.push(seat.index.toString())
+  })
+  return keys.join(',')
+})
+
+const syncWaveAnimations = (): void => {
+  const active = new Set<string>()
+  seatList.value.forEach((seat: SeatInfo) => {
+    if (!isSeatSpeaking(seat)) return
+    for (let slot = 0; slot < WAVE_RING_COUNT; slot++) {
+      const id = waveRingID(seat, slot)
+      active.add(id)
+      if (waveAnimations.has(id)) continue
+      const el = uni.getElementById(id)
+      if (el == null) continue
+      const animation = el!.animate([
+        { opacity: '0', transform: 'scale(1)', offset: 0 },
+        { opacity: '0.78', transform: 'scale(1.0532)', offset: 0.14 },
+        { opacity: '0.22', transform: 'scale(1.266)', offset: 0.7 },
+        { opacity: '0', transform: 'scale(' + WAVE_MAX_SCALE.toString() + ')', offset: 1 },
+      ], {
+        duration: WAVE_DURATION_MS,
+        delay: (WAVE_DURATION_MS / WAVE_RING_COUNT) * slot,
+        easing: 'ease-out',
+        iterations: Infinity,
+      })
+      if (animation != null) waveAnimations.set(id, animation!)
+    }
+  })
+  const stale: string[] = []
+  waveAnimations.forEach((_animation: UniAnimation, id: string) => {
+    if (!active.has(id)) stale.push(id)
+  })
+  stale.forEach((id: string) => {
+    waveAnimations.get(id)?.cancel()
+    waveAnimations.delete(id)
+  })
+}
+
+const waveRingSize = (seat: SeatInfo): number => seatAvatarSize(seat) + WAVE_RING_OFFSET * 2
+
+// 外层容器按圆环放大到最大倍数的尺寸撑开，避免扩散的圆环被容器边界裁掉
+const waveBoxSize = (seat: SeatInfo): number => Math.ceil(waveRingSize(seat) * WAVE_MAX_SCALE)
+
+const seatWaveBoxStyle = (seat: SeatInfo): string => {
+  const box = waveBoxSize(seat)
+  return sizeStyle(box, box)
+}
+
+const seatWaveRingStyle = (seat: SeatInfo): string => {
+  const ring = waveRingSize(seat)
+  const inset = (waveBoxSize(seat) - ring) / 2
+  return posStyle(inset, inset) + ' ' + sizeStyle(ring, ring) + ' border-radius: ' + toRpxText(ring / 2) + ';'
+}
+
+// 关摄像头的席位向四周外扩 bleed，盖住宫格线里露出的直播画面
+const seatCellRect = (seat: SeatInfo): Rect => {
+  const rect = getSeatRect(seat)
+  if (!isSeatVideoOff(seat)) return rect
+  return {
+    left: rect.left - GUTTER_BLEED,
+    top: rect.top - GUTTER_BLEED,
+    width: rect.width + GUTTER_BLEED * 2,
+    height: rect.height + GUTTER_BLEED * 2,
+  } as Rect
+}
+
+const buildVideoOffPatches = (seat: SeatInfo, bleed: number): Rect[] => {
+  if (!isSeatVideoOff(seat)) return [] as Rect[]
+  const rect = getSeatRect(seat)
+  const full = {
+    left: rect.left - bleed,
+    top: rect.top - bleed,
+    width: rect.width + bleed * 2,
+    height: rect.height + bleed * 2,
+  } as Rect
+  const base: RectLTRB[] = [{ left: 0, top: 0, right: full.width, bottom: full.height } as RectLTRB]
+  const holes: RectLTRB[] = []
+  seatList.value.forEach((other: SeatInfo) => {
+    if (other.index == seat.index) return
+    if ((other.userInfo.userID ?? '').length == 0) return
+    if (isSeatVideoOff(other)) return
+    const r = getSeatRect(other)
+    const hole: RectLTRB = {
+      left: r.left - full.left,
+      top: r.top - full.top,
+      right: r.left - full.left + r.width,
+      bottom: r.top - full.top + r.height,
+    } as RectLTRB
+    if (hole.left >= 0 && hole.top >= 0 && hole.right <= full.width && hole.bottom <= full.height && hole.right - hole.left > 0 && hole.bottom - hole.top > 0) {
+      holes.push(hole)
+    }
+  })
+  const cut = cutRects(base, holes)
+  return cut.map((r: RectLTRB): Rect => {
+    return { left: r.left, top: r.top, width: r.right - r.left, height: r.bottom - r.top } as Rect
+  })
+}
+
+const hideMask = (): void => {
+  isMaskVisible.value = false
+}
+
+const restartMaskTimer = (): void => {
+  if (!isMaskVisible.value) return
+  if (maskTimer != -1) {
+    clearTimeout(maskTimer)
+    maskTimer = -1
+  }
+  if (canvasSize.value != null) maskTimer = setTimeout(hideMask, MASK_HIDE_DELAY_MS)
+}
+
+// function 声明支持自递归；const 箭头函数无法在初始化内引用自身
+function forceRevealMask(attempt: number): void {
+  if (!isMaskVisible.value) return
+  if (canvasSize.value != null || attempt >= MAX_FORCE_REVEAL_RETRIES) {
+    hideMask()
+    return
+  }
+  revealTimer = setTimeout(() => {
+    forceRevealMask(attempt + 1)
+  }, FORCE_REVEAL_DELAY_MS)
+}
+
+const startForceReveal = (): void => {
+  if (hasRevealStarted) return
+  hasRevealStarted = true
+  revealTimer = setTimeout(() => {
+    forceRevealMask(0)
+  }, FORCE_REVEAL_DELAY_MS)
+}
+
+const handleSeatTap = (seat: SeatInfo): void => {
+  if (!props.isAnchor || !props.isInRoom) return
+  const userID = seat.userInfo.userID ?? ''
+  if (userID.length == 0 || userID == selfID.value) return
+  emit('streamViewClick', {
+    userID: userID,
+    userName: seat.userInfo.userName ?? '',
+    avatarURL: seat.userInfo.avatarURL ?? '',
+    seatIndex: seat.index,
+  } as StreamViewClickPayload)
+}
+
+const handleStageTap = (point: StagePoint): void => {
+  const x = point.x
+  const y = point.y
+  if (isNaN(x) || isNaN(y)) return
+  const seats = orderedSeats.value.slice().reverse()
+  for (let i = 0; i < seats.length; i++) {
+    const seat = seats[i]
+    const rect = getSeatRect(seat)
+    if (x >= rect.left && x <= rect.left + rect.width && y >= rect.top && y <= rect.top + rect.height) {
+      handleSeatTap(seat)
+      return
+    }
+  }
+}
+
+const loadDeviceInfo = (): void => {
+  const info = uni.getSystemInfoSync()
+  const sa = info.safeArea
+  if (sa != null) {
+    safeArea.value = { top: sa.top, width: sa.width, height: sa.height } as SafeAreaInfo
+  }
+  const ww = Math.max(info.windowWidth, info.screenWidth)
+  viewWidth.value = ww > 0 ? ww : STANDARD_WIDTH
+  windowHeight.value = info.windowHeight
+  if (isIOS()) bottomPanelHeight.value = BOTTOM_BAR_HEIGHT_IOS_PX
+  isDeviceReady.value = true
+  restartMaskTimer()
+}
+
+watch(canvas, (value: LiveCanvasParams | null) => {
+  if (value == null) return
+  const w = value!.w
+  const h = value!.h
+  if (w == 0 || h == 0) return
+  canvasSize.value = { w, h } as CanvasSize
+  restartMaskTimer()
+}, { immediate: true })
+
+watch(seatList, () => {
+  restartMaskTimer()
+})
+
+watch(isStageActive, (active: boolean) => {
+  emit('stageActiveChange', active)
+}, { immediate: true })
+
+watch(connectedGuests, (list: SeatUserInfoParam[]) => {
+  if (!props.isAnchor && list.length == 1) restartMaskTimer()
+})
+
+watch(speakingSeatKey, () => {
+  nextTick(() => {
+    syncWaveAnimations()
+  })
+}, { immediate: true } as WatchOptions)
+
+onMounted(() => {
+  if (!props.isAnchor) startForceReveal()
+  loadDeviceInfo()
+})
+
+onUnmounted(() => {
+  if (maskTimer != -1) clearTimeout(maskTimer)
+  if (revealTimer != -1) clearTimeout(revealTimer)
+  waveAnimations.forEach((animation: UniAnimation, _id: string) => {
+    animation.cancel()
+  })
+  waveAnimations.clear()
+})
+
+defineExpose({ handleStageTap })
+</script>
+
+<style>
+.live-stream-view-container {
+  flex: 1;
+  position: relative;
+  background-color: rgba(15, 16, 20, 0.5);
+  z-index: -1;
+  overflow: hidden;
+}
+
+.live-stream-view-container.stage-active {
+  background-color: transparent;
+}
+
+.stage-background {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+.live-stream-view-content {
+  flex: 1;
+  position: relative;
+}
+
+.live-stream-view-content.audience-mode {
+  background-color: #000000;
+}
+
+.live-stream-view-cover {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  z-index: -2;
+}
+
+.live-stream-view-background {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: -1;
+}
+
+.live-stream-view-core {
+  position: absolute;
+  left: 0;
+  top: 0;
+  z-index: -1;
+}
+
+.anchor-bottom-rounded {
+  border-bottom-left-radius: 32rpx;
+  border-bottom-right-radius: 32rpx;
+  overflow: hidden;
+}
+
+.live-loading-mask {
+  position: absolute;
+  left: 0;
+  top: 0;
+  background-color: #000000;
+  z-index: 1;
+}
+
+.default-avatar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.default-avatar-image {
+  width: 96rpx;
+  height: 96rpx;
+  border-radius: 48rpx;
+}
+
+.seat-cell {
+  position: absolute;
+  overflow: hidden;
+}
+
+.seat-single-frame {
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.seat-avatar-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.seat-avatar-wrap {
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+/* 双层白色圆环，由 syncWaveAnimations 用 animate() 驱动（uvue 不支持百分比关键帧），对应 Android LiveSeatNoVideoView */
+.seat-wave-ring {
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-width: 4rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.9);
+  opacity: 0;
+}
+
+.video-off-patch-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+}
+
+/* 关摄像头席位的底色：左上亮、右下深，相邻席位的交界处产生明暗差，避免多个席位的纯色底连成一片 */
+.video-off-patch {
+  position: absolute;
+  background-color: #111f32;
+  background-image: linear-gradient(to bottom right, #1b3350, #0b1523);
+}
+
+.seat-mic-badge {
+  background-color: rgba(0, 0, 0, 0.32);
+  position: absolute;
+  left: 12rpx;
+  top: 12rpx;
+  width: 40rpx;
+  height: 28rpx;
+  border-radius: 14rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.seat-mic-icon {
+  width: 24rpx;
+  height: 24rpx;
+}
+
+.seat-name-layer {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 28rpx;
+  background-image: linear-gradient(to bottom, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.4));
+  justify-content: center;
+  align-items: flex-start;
+}
+
+.participant-name {
+  font-size: 20rpx;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.8);
+  margin-left: 8rpx;
+  lines: 1;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.participant-wait-container {
+  position: absolute;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.participant-wait-content {
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.participant-join-plus {
+  width: 100%;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.46);
+  font-weight: 100;
+  lines: 1;
+}
+
+.participant-join-content {
+  width: 100%;
+  height: 28rpx;
+  line-height: 28rpx;
+  margin-top: 6rpx;
+  font-size: 20rpx;
+  font-weight: 400;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.48);
+  lines: 1;
+}
+</style>

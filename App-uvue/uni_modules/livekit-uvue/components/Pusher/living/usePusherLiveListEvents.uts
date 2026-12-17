@@ -1,0 +1,58 @@
+import { onMounted, onUnmounted } from 'vue'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { LiveEndedReason, LiveKickedOutReason, PusherCode, LiveStatisticsData } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { tryParseJSON } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { CONTENT_REJECTED_ERROR_PATTERN, KICKED_OUT_TIP_KEYS } from '@/uni_modules/livekit-uvue/components/Pusher/constants/living'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+
+export function usePusherLiveListEvents(onEnded: (statisticsData: LiveStatisticsData | null, message: string) => void): void {
+  const liveListState = useLiveListState()
+  const addLiveListListener = liveListState.addLiveListListener
+  const removeLiveListListener = liveListState.removeLiveListListener
+
+  const handleSdkLiveEnded = (eventData: string): void => {
+    const payload = tryParseJSON(eventData)
+    const reason = payload != null ? Math.floor(payload!.getNumber('reason') ?? 0) : 0
+    const isEndedByServer = reason == (LiveEndedReason.ENDED_BY_SERVER as number)
+    onEnded(null, t(isEndedByServer ? 'anchor.interruptionServer' : 'anchor.interruptionEnded'))
+  }
+
+  const handleSdkKickedOut = (eventData: string): void => {
+    const payload = tryParseJSON(eventData)
+    const reason = payload != null ? Math.floor(payload!.getNumber('reason') ?? 0) : 0
+    const fallback = KICKED_OUT_TIP_KEYS.get(LiveKickedOutReason.BY_ADMIN as number) ?? 'anchor.interruptionAdmin'
+    const tipKey = KICKED_OUT_TIP_KEYS.get(reason) ?? fallback
+    onEnded(null, t(tipKey))
+  }
+
+  const handleSdkPusherError = (eventData: string): void => {
+    const payload = tryParseJSON(eventData)
+    const errorCode = payload != null ? Math.floor(payload!.getNumber('reason') ?? 0) : 0
+    if (errorCode == (PusherCode.OK as number)) return
+    const errorMessage = payload != null ? (payload!.getString('message') ?? '') : ''
+    const isUpdateFailed = errorCode == (PusherCode.ERROR_UPDATE_CONFIG_REQUEST_FAILED as number)
+    const isRequestFailed = isUpdateFailed || errorCode == (PusherCode.ERROR_START_PUSH_REQUEST_FAILED as number)
+    let tip = t('anchor.errorOperationFailed')
+    if (isRequestFailed) {
+      if (CONTENT_REJECTED_ERROR_PATTERN.test(errorMessage)) {
+        tip = t('anchor.errorContentRejected')
+      } else if (isUpdateFailed) {
+        tip = t('anchor.errorUpdateFailed')
+      }
+    }
+    showLiveToast(tip)
+  }
+
+  onMounted(() => {
+    addLiveListListener('onLiveEnded', handleSdkLiveEnded)
+    addLiveListListener('onKickedOutOfLive', handleSdkKickedOut)
+    addLiveListListener('onPusherError', handleSdkPusherError)
+  })
+
+  onUnmounted(() => {
+    removeLiveListListener('onLiveEnded', handleSdkLiveEnded)
+    removeLiveListListener('onKickedOutOfLive', handleSdkKickedOut)
+    removeLiveListListener('onPusherError', handleSdkPusherError)
+  })
+}

@@ -1,0 +1,184 @@
+<template>
+  <GiftPlayer ref="playerRef" v-model="isPlaying" :bottomPx="playerBottomPx" />
+  <GiftButton v-if="isAudience" @tap="handleOpen" />
+  <GiftPicker v-if="isAudience" v-model="isOpen" @giftSent="showSelfGift" @advancedComboStart="startCombo" @heightChanged="handleGiftPickerHeight" />
+  <GiftEntryBanner ref="bannerRef" :bottomRpx="bannerBottomRpx" :elevated="isOpen" :hidden="hiddenFlag" />
+  <FloatingGiftCombo v-if="isAudience" ref="comboRef" @comboSend="showSelfGift" />
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, Ref, ComputedRef } from 'vue'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { useGiftState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/GiftState'
+import { SetLanguageOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/gift'
+import { getSystemLanguage, resolveSdkLanguage } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { setSdkLanguageFromSystem } from '@/uni_modules/livekit-uvue/utils/setSdkLanguageFromSystem'
+import { heightPercentToRpx } from '@/uni_modules/livekit-uvue/utils/systemInfo'
+import { getSafeBottomPx } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { getBottomBarHeightPx } from '@/uni_modules/livekit-uvue/constants/index'
+import { toRpx } from '@/uni_modules/livekit-uvue/utils/unit'
+import GiftPlayer from '../GiftPlayer/index.uvue'
+import GiftButton from '../GiftButton/index.uvue'
+import GiftPicker from '../GiftPicker/index.uvue'
+import GiftEntryBanner from '../GiftEntryBanner/index.uvue'
+import FloatingGiftCombo from '../FloatingGiftCombo/index.uvue'
+import { GiftActionPayload } from '../interface'
+import { GiftInput, SenderInput, RecipientInput, BannerInput } from '../GiftEntryBanner/interface'
+
+const props = withDefaults(
+  defineProps<{
+    role?: string
+    hidden?: boolean
+    paused?: boolean
+    bottomRpx?: number
+  }>(),
+  {
+    role: 'audience',
+    hidden: false,
+    paused: false,
+    bottomRpx: -1,
+  }
+)
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+const loginState = useLoginState()
+const loginUserInfo = loginState.loginUserInfo
+
+const liveID = computed<string>((): string => {
+  const c = currentLive.value
+  return c != null ? c!.liveID : ''
+})
+const giftState = useGiftState(liveID.value)
+const setGiftLanguage = giftState.setLanguage
+
+let safeHeightPx = 750
+try {
+  const sa = uni.getSystemInfoSync().safeArea
+  if (sa != null) safeHeightPx = sa!.height
+} catch (e) {}
+
+const isAudience: ComputedRef<boolean> = computed<boolean>((): boolean => props.role == 'audience')
+const hiddenFlag: ComputedRef<boolean> = computed<boolean>((): boolean => props.hidden)
+const isPlaying: Ref<boolean> = ref<boolean>(false)
+const isOpen: Ref<boolean> = ref<boolean>(false)
+const giftPickerHeightRpx: Ref<number> = ref<number>(0)
+
+// 子组件不是 easycom，interface 无法作为 ref 类型（组件类未实现接口），统一用 ComponentPublicInstance + $callMethod
+const playerRef = ref<ComponentPublicInstance | null>(null)
+const bannerRef = ref<ComponentPublicInstance | null>(null)
+const comboRef = ref<ComponentPublicInstance | null>(null)
+
+const bannerBottomRpx: ComputedRef<number> = computed<number>((): number => {
+  if (props.bottomRpx >= 0) return props.bottomRpx
+  if (isOpen.value) {
+    const panelHeight = giftPickerHeightRpx.value > 0 ? giftPickerHeightRpx.value : heightPercentToRpx(0.5)
+    return panelHeight + 80 + 16
+  }
+  return toRpx(safeHeightPx / 8) + 380 + 16
+})
+
+const handleGiftPickerHeight = (height: number): void => {
+  giftPickerHeightRpx.value = height
+}
+
+// 主播端底栏是不透明背景（非 stage-active 时为 #0A0A0F），礼物动画锚在左下角会被它盖掉底部一截，
+// 屏幕越小占比越明显，所以抬到底栏之上。观众端底部是浮层按钮、无不透明背景条，保持贴底不变。
+const bottomBarTotalPx = getBottomBarHeightPx() + getSafeBottomPx()
+const playerBottomPx: ComputedRef<number> = computed<number>((): number => {
+  return isAudience.value ? 0 : bottomBarTotalPx
+})
+
+function extractObject(obj: UTSJSONObject, key: string): UTSJSONObject | null {
+  const sub = obj.getJSON(key)
+  if (sub != null) return sub
+  const str = obj.getString(key)
+  if (str != null && str!.length > 0) {
+    try {
+      return JSON.parse<UTSJSONObject>(str!)
+    } catch (e) {
+      return null
+    }
+  }
+  return null
+}
+
+const handleOpen = (): void => {
+  isOpen.value = true
+}
+
+const receive = (eventData: string): void => {
+  if (eventData.length == 0) return
+  let data: UTSJSONObject | null = null
+  try {
+    data = JSON.parse<UTSJSONObject>(eventData)
+  } catch (e) {
+    data = null
+  }
+  if (data == null) return
+
+  const giftObj = extractObject(data!, 'gift')
+  const senderObj = extractObject(data!, 'sender')
+  const senderID = senderObj != null ? (senderObj!.getString('userID') ?? '') : ''
+  const self = loginUserInfo.value
+  const selfID = self != null ? (self!.userID ?? '') : ''
+  const isOwnGift = isAudience.value && senderID.length > 0 && senderID == selfID
+
+  const resourceURL = giftObj != null ? (giftObj!.getString('resourceURL') ?? '') : ''
+  const giftName = giftObj != null ? (giftObj!.getString('name') ?? '') : ''
+  const giftID = giftObj != null ? (giftObj!.getString('giftID') ?? '') : ''
+  const iconURL = giftObj != null ? (giftObj!.getString('iconURL') ?? '') : ''
+
+  if (!isOwnGift && !props.paused) {
+    const owner = currentLive.value != null ? currentLive.value!.liveOwner : null
+    const senderName = senderObj != null ? (senderObj!.getString('userName') ?? senderID) : senderID
+    const senderAvatar = senderObj != null ? (senderObj!.getString('avatarURL') ?? '') : ''
+    const count = Math.max(1, Math.round(data!.getNumber('count') ?? 1))
+    const target = bannerRef.value
+    if (target != null) {
+      target!.$callMethod('push', {
+        gift: { giftID: giftID, name: giftName, iconURL: iconURL } as GiftInput,
+        sender: { userID: senderID, userName: senderName, avatarURL: senderAvatar } as SenderInput,
+        recipient: owner != null ? ({ userID: owner!.userID ?? '', userName: (owner!.userName ?? owner!.userID) ?? '' } as RecipientInput) : null,
+        count: count,
+      } as BannerInput)
+    }
+  }
+
+  const player = playerRef.value
+  if (player != null) player!.$callMethod('playGift', resourceURL, giftName, giftID, false)
+}
+
+const showSelfGift = (payload: GiftActionPayload): void => {
+  const gift = payload.gift
+  const self = loginUserInfo.value
+  const selfID = self != null ? (self!.userID ?? '') : ''
+  const selfName = self != null ? ((self!.nickname ?? self!.userID) ?? '') : ''
+  const selfAvatar = self != null ? (self!.avatarURL ?? '') : ''
+  const target = bannerRef.value
+  if (target != null) {
+    target!.$callMethod('push', {
+      gift: { giftID: gift.giftID, name: gift.name, iconURL: gift.iconURL } as GiftInput,
+      sender: { userID: selfID.length > 0 ? selfID : 'self', userName: selfName, avatarURL: selfAvatar } as SenderInput,
+      recipient: null,
+    } as BannerInput)
+  }
+}
+
+const startCombo = (payload: GiftActionPayload): void => {
+  isOpen.value = false
+  const target = comboRef.value
+  if (target != null) target!.$callMethod('activate', payload.gift, payload.count)
+}
+
+onMounted(() => {
+  setSdkLanguageFromSystem()
+  watch(liveID, (id: string) => {
+    if (id.length == 0) return
+    setGiftLanguage({ liveID: id, language: resolveSdkLanguage(getSystemLanguage()) } as SetLanguageOptions)
+  }, { immediate: true })
+})
+
+defineExpose({ receive })
+</script>

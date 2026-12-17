@@ -1,0 +1,108 @@
+import { computed, Ref, ComputedRef } from 'vue'
+import { onAppShow, onAppHide } from '@dcloudio/uni-app'
+import { localGuest, GuestStatus, GuestMode } from '@/uni_modules/livekit-uvue/utils/localGuest'
+import { isPermissionPrompting } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { useLiveSeatState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSeatState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useBaseBeautyState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/BaseBeautyState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { SeatInfo, MuteMicrophoneOptions, UnmuteMicrophoneOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+import { OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { DeviceStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { SetSmoothLevelOptions, SetWhitenessLevelOptions, SetRuddyLevelOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/baseBeauty'
+
+export type GuestBackgroundHandle = {
+  resetBackground: () => void
+}
+
+export function useGuestBackground(liveID: Ref<string>): GuestBackgroundHandle {
+  const loginState = useLoginState()
+  const loginUserInfo = loginState.loginUserInfo
+  const seatState = useLiveSeatState(liveID.value)
+  const seatList = seatState.seatList
+  const muteMicrophone = seatState.muteMicrophone
+  const unmuteMicrophone = seatState.unmuteMicrophone
+  const deviceState = useDeviceState()
+  const closeLocalCamera = deviceState.closeLocalCamera
+  const openLocalCamera = deviceState.openLocalCamera
+  const isFrontCamera = deviceState.isFrontCamera
+  const baseBeautyState = useBaseBeautyState()
+  const setSmoothLevel = baseBeautyState.setSmoothLevel
+  const setWhitenessLevel = baseBeautyState.setWhitenessLevel
+  const setRuddyLevel = baseBeautyState.setRuddyLevel
+  const smoothLevel = baseBeautyState.smoothLevel
+  const whitenessLevel = baseBeautyState.whitenessLevel
+  const ruddyLevel = baseBeautyState.ruddyLevel
+
+  let shouldRestoreCamera = false
+  let shouldRestoreMic = false
+  let wasFront = true
+  let appIsActive = true
+
+  const selfSeat: ComputedRef<SeatInfo | null> = computed<SeatInfo | null>((): SeatInfo | null => {
+    const list = seatList.value
+    const self = loginUserInfo.value
+    const selfID = self != null ? (self!.userID ?? '') : ''
+    for (let i = 0; i < list.length; i++) {
+      if ((list[i].userInfo.userID ?? '') == selfID) return list[i]
+    }
+    return null
+  })
+
+  const resetBackground = (): void => {
+    shouldRestoreCamera = false
+    shouldRestoreMic = false
+  }
+
+  const restoreBeauty = (): void => {
+    setSmoothLevel({ smoothLevel: smoothLevel.value } as SetSmoothLevelOptions)
+    setWhitenessLevel({ whitenessLevel: whitenessLevel.value } as SetWhitenessLevelOptions)
+    setRuddyLevel({ ruddyLevel: ruddyLevel.value } as SetRuddyLevelOptions)
+  }
+
+  const handleHide = (): void => {
+    if (isPermissionPrompting()) return
+    appIsActive = false
+    if (localGuest.status != GuestStatus.CONNECTED) return
+    const seat = selfSeat.value
+    if (seat == null) return
+    const info = seat!.userInfo
+    if (localGuest.mode != GuestMode.MIC && info.cameraStatus == DeviceStatusValue.ON) {
+      shouldRestoreCamera = true
+      wasFront = isFrontCamera.value != false
+      closeLocalCamera()
+    }
+    if (info.microphoneStatus == DeviceStatusValue.ON) {
+      shouldRestoreMic = true
+      muteMicrophone({ liveID: liveID.value } as MuteMicrophoneOptions)
+    }
+  }
+
+  const handleShow = (): void => {
+    appIsActive = true
+    if (!shouldRestoreCamera && !shouldRestoreMic) return
+    const seat = selfSeat.value
+    if (localGuest.status != GuestStatus.CONNECTED || seat == null) {
+      resetBackground()
+      return
+    }
+    if (shouldRestoreCamera) {
+      shouldRestoreCamera = false
+      if (localGuest.mode != GuestMode.MIC) {
+        openLocalCamera({ isFront: wasFront } as OpenLocalCameraOptions)
+        restoreBeauty()
+      }
+    }
+    if (shouldRestoreMic) {
+      shouldRestoreMic = false
+      if ((seat!.userInfo.allowOpenMicrophone ?? true) == false) return
+      unmuteMicrophone({ liveID: liveID.value } as UnmuteMicrophoneOptions)
+      if (!appIsActive) muteMicrophone({ liveID: liveID.value } as MuteMicrophoneOptions)
+    }
+  }
+
+  onAppHide(() => { handleHide() })
+  onAppShow((_res) => { handleShow() })
+
+  return { resetBackground: resetBackground } as GuestBackgroundHandle
+}

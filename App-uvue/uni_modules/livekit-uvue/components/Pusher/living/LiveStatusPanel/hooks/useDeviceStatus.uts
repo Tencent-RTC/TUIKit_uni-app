@@ -1,0 +1,206 @@
+import { ref, computed, watch, Ref, ComputedRef } from 'vue'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { useLiveSeatState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSeatState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { AVStatistics } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+import { DeviceStatus, DeviceError, VolumeOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { NetworkQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { PusherConnectState } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { PusherConnectStateValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import {
+  MIN_HEALTHY_FPS,
+  NO_DATA_PLACEHOLDER,
+  NETWORK_STATUS_META,
+  VIDEO_STATUS_META,
+  AUDIO_STATUS_META,
+} from '@/uni_modules/livekit-uvue/components/Pusher/constants/living'
+import { useSystemNetworkConnected } from './useSystemNetworkConnected'
+import {
+  DeviceStatusExports,
+  DeviceStatusMeta,
+  MediaColumn,
+  MediaInfoView,
+  MediaRow,
+  NetworkMetric,
+  NetworkStatusMeta,
+  NetworkStatusView,
+  PushStats,
+  StatusView,
+} from '@/uni_modules/livekit-uvue/components/Pusher/types'
+
+const toNonNegative = (value: number): number => Math.max(0, isNaN(value) ? 0 : value)
+const toVolume = (value: number): number => Math.max(0, Math.round(isNaN(value) ? 0 : value))
+
+const formatNetworkMetric = (value: number, suffix: string): string => {
+  if (isNaN(value) || value < 0) return NO_DATA_PLACEHOLDER
+  return Math.round(value).toString() + suffix
+}
+
+const toStatusView = (meta: DeviceStatusMeta): StatusView => {
+  return {
+    icon: meta.icon,
+    levelClass: meta.level.length > 0 ? ('live-status-health-icon--' + meta.level) : '',
+    text: t(meta.textKey),
+    copy: t(meta.copyKey),
+  } as StatusView
+}
+
+export function useDeviceStatus(liveID: string): DeviceStatusExports {
+  const liveListState = useLiveListState(liveID)
+  const pusherStatistics = liveListState.pusherStatistics
+  const pusherNetworkState = liveListState.pusherNetworkState
+
+  // PusherStatistics 不含采样率，主播采样率只在 LiveSeatState.avStatistics 中
+  const seatState = useLiveSeatState(liveID)
+  const avStatistics = seatState.avStatistics
+  const loginUserInfo = useLoginState().loginUserInfo
+
+  const deviceState = useDeviceState()
+  const cameraStatus = deviceState.cameraStatus
+  const cameraLastError = deviceState.cameraLastError
+  const microphoneStatus = deviceState.microphoneStatus
+  const microphoneLastError = deviceState.microphoneLastError
+  const captureVolume = deviceState.captureVolume
+  const setCaptureVolume = deviceState.setCaptureVolume
+  const networkInfo = deviceState.networkInfo
+  const networkQuality = deviceState.networkQuality
+
+  const systemNetworkConnected = useSystemNetworkConnected()
+
+  // 与 iOS 模版一致：优先登录 userID 的条目，取不到再回退 userID 为空串的本端条目
+  const localSampleRate = computed<number>((): number => {
+    const list = avStatistics.value
+    const self = loginUserInfo.value
+    const selfID = self != null ? (self!.userID ?? '') : ''
+    let fallback = -1
+    for (let i = 0; i < list.length; i++) {
+      const item = list[i] as AVStatistics
+      if (selfID.length > 0 && item.userID == selfID) return toNonNegative(item.audioSampleRate)
+      if (item.userID.length == 0 && fallback < 0) fallback = toNonNegative(item.audioSampleRate)
+    }
+    return fallback > 0 ? fallback : 0
+  })
+
+  const pushStats = computed<PushStats>((): PushStats => {
+    const s = pusherStatistics.value
+    const width = toNonNegative(s.videoWidth)
+    const height = toNonNegative(s.videoHeight)
+    const fps = toNonNegative(s.videoFps)
+    const videoBitrate = toNonNegative(s.videoBitrate)
+    const audioBitrate = toNonNegative(s.audioBitrate)
+    const audioSampleRate = localSampleRate.value
+    const hasData = pusherNetworkState.value == PusherConnectStateValue.CONNECTED
+      && (width > 0 || fps > 0 || videoBitrate > 0 || audioBitrate > 0 || audioSampleRate > 0)
+    return { width, height, fps, videoBitrate, audioBitrate, audioSampleRate, hasData } as PushStats
+  })
+
+  const mediaInfo = computed<MediaInfoView>((): MediaInfoView => {
+    const stats = pushStats.value
+    const hasData = stats.hasData
+    const pick = (valid: boolean, text: string): string => (hasData && valid) ? text : NO_DATA_PLACEHOLDER
+    // renderKey 带列前缀与取值：video/audio 两列都有 bitrate 行，key 单独使用会在嵌套
+    // v-for 中重复；带上 value 后内容变化即重建节点，避免原地改写 text 造成数字截断
+    const makeRow = (column: string, key: string, label: string, value: string): MediaRow => {
+      return { key: key, renderKey: column + '|' + key + '|' + value, label: label, value: value } as MediaRow
+    }
+    const videoRows: MediaRow[] = [
+      makeRow('video', 'resolution', t('liveStatus.resolution'), pick(stats.width > 0 && stats.height > 0, stats.width.toString() + '×' + stats.height.toString())),
+      makeRow('video', 'bitrate', t('liveStatus.bitrate'), pick(stats.videoBitrate > 0, stats.videoBitrate.toString() + ' kbps')),
+      makeRow('video', 'fps', t('liveStatus.frameRate'), pick(stats.fps > 0, stats.fps.toString() + ' FPS')),
+    ]
+    const audioRows: MediaRow[] = [
+      makeRow('audio', 'sampleRate', t('liveStatus.sampleRate'), pick(stats.audioSampleRate > 0, stats.audioSampleRate.toString() + ' Hz')),
+      makeRow('audio', 'bitrate', t('liveStatus.bitrate'), pick(stats.audioBitrate > 0, stats.audioBitrate.toString() + ' kbps')),
+    ]
+    const columns: MediaColumn[] = [
+      { key: 'video', title: t('liveStatus.videoInfo'), rows: videoRows } as MediaColumn,
+      { key: 'audio', title: t('liveStatus.audioInfo'), rows: audioRows } as MediaColumn,
+    ]
+    return {
+      videoQuality: pick(stats.width > 0, stats.width.toString() + 'P'),
+      columns: columns,
+    } as MediaInfoView
+  })
+
+  const resolveNetworkStatus = (): string => {
+    if (!systemNetworkConnected.value) return 'disconnected'
+    const quality = networkQuality.value
+    if (quality == NetworkQualityValue.Down) return 'disconnected'
+    if (quality == NetworkQualityValue.Bad || quality == NetworkQualityValue.VeryBad) return 'bad'
+    if (quality == NetworkQualityValue.Poor) return 'poor'
+    if (quality == NetworkQualityValue.Excellent || quality == NetworkQualityValue.Good) return 'good'
+    return 'checking'
+  }
+
+  const networkStatus = computed<NetworkStatusView>((): NetworkStatusView => {
+    const info = networkInfo.value
+    const status = resolveNetworkStatus()
+    const meta = NETWORK_STATUS_META.get(status) as NetworkStatusMeta
+    const delay = info != null ? (info!.getNumber('delay') ?? -1) : -1
+    const downLoss = info != null ? (info!.getNumber('downLoss') ?? -1) : -1
+    const upLoss = info != null ? (info!.getNumber('upLoss') ?? -1) : -1
+    // renderKey 带取值：内容变化即重建节点，避免原地改写 text 造成数字截断
+    const makeNetworkMetric = (key: string, label: string, value: string): NetworkMetric => {
+      return { key: key, renderKey: key + '|' + value, label: label, value: value } as NetworkMetric
+    }
+    const metrics: NetworkMetric[] = [
+      makeNetworkMetric('rtt', t('liveStatus.roundTripLatency'), formatNetworkMetric(delay, 'ms')),
+      makeNetworkMetric('downLoss', t('liveStatus.downstreamLoss'), formatNetworkMetric(downLoss, '%')),
+      makeNetworkMetric('upLoss', t('liveStatus.upstreamLoss'), formatNetworkMetric(upLoss, '%')),
+    ]
+    return {
+      status: status,
+      triggerIcon: meta.triggerIcon,
+      triggerIconWidth: meta.triggerIconWidth,
+      triggerLabel: t(meta.triggerLabelKey),
+      healthIcon: meta.healthIcon,
+      text: t(meta.stateTextKey),
+      copy: t(meta.stateCopyKey),
+      metrics: metrics,
+    } as NetworkStatusView
+  })
+
+  const resolveVideoStatus = (): string => {
+    if (cameraLastError.value != DeviceError.NO_ERROR) return 'deviceError'
+    if (cameraStatus.value != DeviceStatus.ON) return 'off'
+    if (networkQuality.value == NetworkQualityValue.Down) return 'streamError'
+    if (pushStats.value.hasData && pushStats.value.fps < MIN_HEALTHY_FPS) return 'streamError'
+    return 'normal'
+  }
+
+  const videoStatus = computed<StatusView>((): StatusView => toStatusView(VIDEO_STATUS_META.get(resolveVideoStatus()) as DeviceStatusMeta))
+
+  const micVolume: Ref<number> = ref<number>(0)
+  watch(captureVolume, (val: number) => {
+    micVolume.value = toVolume(val)
+  }, { immediate: true })
+
+  const onMicVolumeInput = (v: number): void => {
+    micVolume.value = toVolume(v)
+    setCaptureVolume({ volume: micVolume.value } as VolumeOptions)
+  }
+  const onMicVolumeChange = (v: number): void => {
+    micVolume.value = toVolume(v)
+    setCaptureVolume({ volume: micVolume.value } as VolumeOptions)
+  }
+
+  const resolveAudioStatus = (): string => {
+    if (microphoneLastError.value != DeviceError.NO_ERROR) return 'error'
+    if (microphoneStatus.value != DeviceStatus.ON || micVolume.value <= 0) return 'off'
+    return 'normal'
+  }
+
+  const audioStatus = computed<StatusView>((): StatusView => toStatusView(AUDIO_STATUS_META.get(resolveAudioStatus()) as DeviceStatusMeta))
+
+  return {
+    networkStatus: networkStatus,
+    videoStatus: videoStatus,
+    audioStatus: audioStatus,
+    mediaInfo: mediaInfo,
+    micVolume: micVolume,
+    onMicVolumeInput: onMicVolumeInput,
+    onMicVolumeChange: onMicVolumeChange,
+  } as DeviceStatusExports
+}

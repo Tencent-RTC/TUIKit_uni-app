@@ -1,0 +1,133 @@
+import { toRpx } from './unit'
+
+export function getTopBarOffsetRpx(): number {
+  try {
+    const sa = uni.getSystemInfoSync().safeArea
+    const top = sa != null ? sa!.top : 0
+    return toRpx(top) + 8
+  } catch (e) {
+    return 88
+  }
+}
+
+export function getSafeBottomPx(): number {
+  try {
+    const insets = uni.getSystemInfoSync().safeAreaInsets
+    const bottom = insets != null ? insets!.bottom : 0
+    return Math.max(0, Math.round(bottom))
+  } catch (e) {
+    return 0
+  }
+}
+
+export function getSafeBottomRpx(): number {
+  return toRpx(getSafeBottomPx())
+}
+
+export function getSafeTopRpx(): number {
+  try {
+    const sa = uni.getSystemInfoSync().safeArea
+    const top = sa != null ? sa!.top : 0
+    return toRpx(top)
+  } catch (e) {
+    return 80
+  }
+}
+
+export type StageRange = {
+  top: number
+  bottom: number
+}
+
+const TOP_BAR_GAP_RPX = 8
+const TOP_BAR_HEIGHT_RPX = 124
+const BOTTOM_BAR_HEIGHT_RPX = 176
+
+export function getStageRange(): StageRange {
+  let windowHeight = 0
+  let safeTop = 0
+  try {
+    const info = uni.getSystemInfoSync()
+    windowHeight = info.windowHeight
+    const sa = info.safeArea
+    safeTop = sa != null ? sa!.top : 0
+  } catch (e) {}
+  return {
+    top: safeTop + uni.rpx2px(TOP_BAR_GAP_RPX + TOP_BAR_HEIGHT_RPX),
+    bottom: windowHeight - uni.rpx2px(BOTTOM_BAR_HEIGHT_RPX),
+  } as StageRange
+}
+
+export const LIVE_SUMMARY_BACKGROUND_IMAGE = '/uni_modules/livekit-uvue/static/background/summary-bg.jpg'
+export const LIVE_ENDED_BACKGROUND_IMAGE = '/uni_modules/livekit-uvue/static/background/live-ended-shade.jpg'
+export const LIVE_MUTE_PLACEHOLDER_IMAGE = '/uni_modules/livekit-uvue/static/background/mute-local-video.jpg'
+
+export function tryParseJSON(raw: string): UTSJSONObject | null {
+  if (raw.length == 0) return null
+  try {
+    return JSON.parse<UTSJSONObject>(raw)
+  } catch (e) {
+    return null
+  }
+}
+
+export function extractJSONObject(obj: UTSJSONObject, key: string): UTSJSONObject | null {
+  const sub = obj.getJSON(key)
+  if (sub != null) return sub
+  const str = obj.getString(key)
+  if (str != null && str!.length > 0) return tryParseJSON(str!)
+  return null
+}
+
+export function toMsTimestamp(value: number): number {
+  if (isNaN(value) || value <= 0) return 0
+  if (value > 1e12) return Math.floor(value)
+  if (value > 1e9) return Math.floor(value * 1000)
+  return 0
+}
+
+export type PreloadImagesHandle = {
+  cancel: () => void
+}
+
+export function preloadLiveImages(list: string[], concurrency: number = 3): PreloadImagesHandle {
+  let cancelled = false
+  let cursor = 0
+  const total = list.length
+
+  function runNext(): void {
+    if (cancelled) return
+    if (cursor >= total) return
+    const src = list[cursor]
+    cursor += 1
+    const finish = (): void => {
+      if (cancelled) return
+      setTimeout((): void => { runNext() }, 0)
+    }
+    try {
+      uni.getImageInfo({
+        src: src,
+        success: (_res: GetImageInfoSuccess) => {
+          finish()
+        },
+        fail: (_err: GetImageInfoFail) => {
+          finish()
+        },
+      } as GetImageInfoOptions)
+    } catch (e) {
+      finish()
+    }
+  }
+
+  let lanes = concurrency < 1 ? 1 : concurrency
+  if (lanes > total) lanes = total
+  for (let i = 0; i < lanes; i++) {
+    runNext()
+  }
+
+  return {
+    cancel: () => {
+      cancelled = true
+    },
+  } as PreloadImagesHandle
+}

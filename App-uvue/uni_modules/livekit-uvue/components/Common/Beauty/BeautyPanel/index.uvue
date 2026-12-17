@@ -1,0 +1,345 @@
+<template>
+  <Drawer
+    v-model="isVisible"
+    :height="DRAWER_HEIGHT"
+    :overlayOpacity="overlayOpacity"
+    bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+    :bgImageHeight="DRAWER_HEIGHT"
+    :showHandle="true"
+    :zIndex="zIndex"
+  >
+    <text class="beauty-title">{{ tt('beauty_title') }}</text>
+    <view class="beauty-slider-row">
+      <text class="beauty-slider-label">{{ activeLabel }}</text>
+      <Slider
+        class="beauty-slider"
+        :modelValue="activeLevel"
+        :min="0"
+        :max="MAX_LEVEL"
+        :trackWidth="TRACK_WIDTH"
+        :disabled="!isEnabled"
+        :style="{ opacity: isEnabled ? 1 : 0.4 }"
+        @input="handleLevelChange"
+        @change="handleLevelChange"
+      />
+      <text class="beauty-slider-value">{{ activeLevel }}</text>
+    </view>
+    <view class="beauty-option-row">
+      <view class="beauty-option">
+        <view class="beauty-option-slot">
+          <SwitchButton class="beauty-option-switch" :modelValue="isEnabled" @change="handleEnabledChange" />
+        </view>
+        <text class="beauty-option-label">{{ tt('beauty_title') }}</text>
+      </view>
+      <view
+        v-for="tab in tabs"
+        :key="tab.key"
+        class="beauty-option"
+        @click="activeKey = tab.key"
+      >
+        <view class="beauty-option-slot">
+          <view class="beauty-option-icon" :class="{ 'is-selected': activeKey == tab.key }">
+            <image class="beauty-option-img" :src="tab.icon" mode="aspectFit" />
+          </view>
+        </view>
+        <text class="beauty-option-label" :class="{ 'is-selected': activeKey == tab.key }">{{ tab.label }}</text>
+      </view>
+    </view>
+  </Drawer>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, Ref } from 'vue'
+import Slider from '@/uni_modules/tuikit-atomicx-uvue/components/common/Slider/index.uvue'
+import SwitchButton from '@/uni_modules/tuikit-atomicx-uvue/components/common/SwitchButton/index.uvue'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import { t, registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useBaseBeautyState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/BaseBeautyState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { SetRuddyLevelOptions, SetSmoothLevelOptions, SetWhitenessLevelOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/baseBeauty'
+import { zhCN, en } from '../locales/index'
+
+type BeautyPrefs = {
+  isEnabled: boolean
+  smoothLevel: number
+  whitenessLevel: number
+  ruddyLevel: number
+}
+
+type TabItem = {
+  key: string
+  label: string
+  icon: string
+}
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+    zIndex?: number
+    overlayOpacity?: number
+  }>(),
+  {
+    modelValue: false,
+    zIndex: 2600,
+    overlayOpacity: 0.4,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+}>()
+
+const DRAWER_HEIGHT = 440
+const TRACK_WIDTH = 526
+const MAX_LEVEL = 9
+const STORAGE_PREFIX = 'TUILiveKit.beauty.v1.'
+
+const isVisible = computed<boolean>({
+  get: (): boolean => props.modelValue,
+  set: (value: boolean) => {
+    emit('update:modelValue', value)
+  },
+} as WritableComputedOptions<boolean>)
+
+const beautyState = useBaseBeautyState()
+const smoothLevel = beautyState.smoothLevel
+const whitenessLevel = beautyState.whitenessLevel
+const ruddyLevel = beautyState.ruddyLevel
+const setSmoothLevel = beautyState.setSmoothLevel
+const setWhitenessLevel = beautyState.setWhitenessLevel
+const setRuddyLevel = beautyState.setRuddyLevel
+
+const loginState = useLoginState()
+const loginUserInfo = loginState.loginUserInfo
+
+const tabs: TabItem[] = [
+  { key: 'smooth', label: t('smoothing'), icon: '/uni_modules/livekit-uvue/static/beauty-smooth.png' } as TabItem,
+  { key: 'whiteness', label: t('whitening'), icon: '/uni_modules/livekit-uvue/static/beauty-whiten.png' } as TabItem,
+  { key: 'ruddy', label: t('rosy'), icon: '/uni_modules/livekit-uvue/static/beauty-rosy.png' } as TabItem,
+]
+
+const activeKey: Ref<string> = ref<string>('smooth')
+
+const createDefaultPrefs = (): BeautyPrefs => {
+  return { isEnabled: true, smoothLevel: 0, whitenessLevel: 0, ruddyLevel: 0 } as BeautyPrefs
+}
+
+const prefs: Ref<BeautyPrefs> = ref<BeautyPrefs>(createDefaultPrefs())
+let storageKey: string = ''
+
+const isEnabled = computed<boolean>((): boolean => prefs.value.isEnabled)
+
+const getPrefLevel = (key: string): number => {
+  const p = prefs.value
+  if (key == 'whiteness') return p.whitenessLevel
+  if (key == 'ruddy') return p.ruddyLevel
+  return p.smoothLevel
+}
+
+const setPrefLevel = (key: string, level: number): void => {
+  if (key == 'whiteness') prefs.value.whitenessLevel = level
+  else if (key == 'ruddy') prefs.value.ruddyLevel = level
+  else prefs.value.smoothLevel = level
+}
+
+const activeLabel = computed<string>((): string => {
+  for (let i = 0; i < tabs.length; i++) {
+    if (tabs[i].key == activeKey.value) return tabs[i].label
+  }
+  return ''
+})
+
+const activeLevel = computed<number>((): number => getPrefLevel(activeKey.value))
+
+const clampLevel = (value: number): number => {
+  let level = Math.round(value)
+  if (level < 0) level = 0
+  if (level > MAX_LEVEL) level = MAX_LEVEL
+  return level
+}
+
+const loadPrefs = (): void => {
+  const userID = loginUserInfo.value != null ? (loginUserInfo.value!.userID ?? '') : ''
+  storageKey = userID.length > 0 ? STORAGE_PREFIX + userID : ''
+  let loaded: BeautyPrefs | null = null
+  if (storageKey.length > 0) {
+    try {
+      const raw = uni.getStorageSync(storageKey)
+      if (typeof raw == 'string' && (raw as string).length > 0) {
+        const parsed = JSON.parse<UTSJSONObject>(raw as string)
+        if (parsed != null) {
+          loaded = {
+            isEnabled: parsed!.getBoolean('isEnabled') ?? false,
+            smoothLevel: clampLevel(parsed!.getNumber('smoothLevel') ?? 0),
+            whitenessLevel: clampLevel(parsed!.getNumber('whitenessLevel') ?? 0),
+            ruddyLevel: clampLevel(parsed!.getNumber('ruddyLevel') ?? 0),
+          } as BeautyPrefs
+        }
+      }
+    } catch (e) {
+      loaded = null
+    }
+  }
+  prefs.value = loaded != null ? loaded! : createDefaultPrefs()
+}
+
+const savePrefs = (): void => {
+  if (storageKey.length == 0) return
+  try {
+    const p = prefs.value
+    uni.setStorageSync(storageKey, JSON.stringify({
+      isEnabled: p.isEnabled,
+      smoothLevel: p.smoothLevel,
+      whitenessLevel: p.whitenessLevel,
+      ruddyLevel: p.ruddyLevel,
+    }))
+  } catch (e) {
+  }
+}
+
+const syncStateLevel = (key: string, level: number): void => {
+  if (key == 'whiteness') whitenessLevel.value = level
+  else if (key == 'ruddy') ruddyLevel.value = level
+  else smoothLevel.value = level
+}
+
+const applyLevel = (key: string, level: number): void => {
+  if (key == 'whiteness') setWhitenessLevel({ whitenessLevel: level } as SetWhitenessLevelOptions)
+  else if (key == 'ruddy') setRuddyLevel({ ruddyLevel: level } as SetRuddyLevelOptions)
+  else setSmoothLevel({ smoothLevel: level } as SetSmoothLevelOptions)
+}
+
+const applyPrefs = (): void => {
+  const keys: string[] = ['smooth', 'whiteness', 'ruddy']
+  const enabled = prefs.value.isEnabled
+  keys.forEach((key: string) => {
+    const level = enabled ? getPrefLevel(key) : 0
+    syncStateLevel(key, level)
+    applyLevel(key, level)
+  })
+}
+
+const handleEnabledChange = (enabled: boolean): void => {
+  if (prefs.value.isEnabled == enabled) return
+  prefs.value.isEnabled = enabled
+  savePrefs()
+  applyPrefs()
+}
+
+const handleLevelChange = (value: number): void => {
+  if (!prefs.value.isEnabled) return
+  const level = clampLevel(value)
+  const key = activeKey.value
+  setPrefLevel(key, level)
+  syncStateLevel(key, level)
+  applyLevel(key, level)
+  savePrefs()
+}
+
+onMounted(() => {
+  loadPrefs()
+  applyPrefs()
+})
+
+watch(isVisible, (visible: boolean) => {
+  if (!visible) return
+  loadPrefs()
+  applyPrefs()
+  activeKey.value = 'smooth'
+})
+</script>
+
+<style>
+.beauty-title {
+  margin-top: 16rpx;
+  font-size: 30rpx;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.94);
+  text-align: center;
+}
+
+.beauty-slider-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  margin-top: 36rpx;
+}
+
+.beauty-slider-label {
+  width: 68rpx;
+  font-size: 24rpx;
+  color: rgba(255, 255, 255, 0.64);
+}
+
+.beauty-slider-value {
+  width: 44rpx;
+  font-size: 26rpx;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.9);
+  text-align: right;
+}
+
+.beauty-option-row {
+  width: 670rpx;
+  display: flex;
+  flex-direction: row;
+  justify-content: space-between;
+  margin-top: 32rpx;
+}
+
+.beauty-option {
+  width: 166rpx;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.beauty-option-slot {
+  width: 166rpx;
+  height: 96rpx;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-top: 4rpx;
+}
+
+.beauty-option-icon {
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 44rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.12);
+  background-color: rgba(255, 255, 255, 0.08);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.beauty-option-icon.is-selected {
+  border-color: #4fa3ff;
+  background-color: rgba(46, 122, 235, 0.32);
+}
+
+.beauty-option-img {
+  width: 48rpx;
+  height: 48rpx;
+  opacity: 0.82;
+}
+
+.beauty-option-icon.is-selected .beauty-option-img {
+  opacity: 1;
+}
+
+.beauty-option-label {
+  margin-top: 16rpx;
+  font-size: 24rpx;
+  color: rgba(255, 255, 255, 0.64);
+}
+
+.beauty-option-label.is-selected {
+  color: rgba(255, 255, 255, 0.94);
+}
+</style>

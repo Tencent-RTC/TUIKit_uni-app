@@ -1,0 +1,280 @@
+<template>
+  <view class="living-view" @touchstart="stageGesture.onTouchStart" @touchend="stageGesture.onTouchEnd">
+    <view class="living-bottom-scrim" />
+    <LiveStatusPanel v-if="currentLiveID.length > 0" :liveID="currentLiveID" />
+    <BarrageList
+      mode="anchor"
+      :liveID="currentLiveID"
+      :bottomPx="barrageBottomPx"
+      @receiveGift="onBarrageGiftReceived"
+    />
+    <AudienceWelcomeView :liveID="currentLiveID" :autoWelcome="true" :bottomPx="barrageBottomPx" />
+    <GiftView
+      ref="giftViewRef"
+      role="anchor"
+      :bottomRpx="giftEntryBottomRpx"
+      :hidden="isAnyOverlayVisible || isPaused"
+      :paused="isPaused"
+    />
+    <Like v-if="currentLiveID.length > 0" role="anchor" :liveID="currentLiveID" :paused="isPaused" />
+    <view class="living-top-bar" :style="topBarStyle">
+      <HostInfoView role="anchor" :liveID="currentLiveID" @fanClubTap="onFanClubTap" />
+      <view class="living-top-bar-right">
+        <PusherAudienceListEntry :liveID="currentLiveID" @overlayActiveChange="onAudienceOverlayActiveChange" />
+        <EndConfirmPanel
+          v-if="currentLiveID.length > 0"
+          @ended="onLiveEndedByAnchor"
+          @overlayActiveChange="onEndLiveOverlayActiveChange"
+        />
+      </view>
+    </view>
+    <view class="living-bottom-bar" :class="stageActive ? 'stage-active' : ''" :style="bottomBarStyle">
+      <CoGuest
+        v-if="currentLiveID.length > 0"
+        :liveID="currentLiveID"
+        @overlayActiveChange="onCoGuestOverlayActiveChange"
+      />
+      <PusherMoreOperatePanel
+        v-if="currentLiveID.length > 0"
+        @overlayActiveChange="onMoreOverlayActiveChange"
+        @showComment="isCommentInputVisible = true"
+      />
+    </view>
+    <CoGuestAudienceManagePanel
+      v-if="currentLiveID.length > 0"
+      v-model="isCoGuestManagePanelVisible"
+      :liveID="currentLiveID"
+      :userInfo="coGuestManageUser"
+    />
+    <BarrageInput
+      v-if="currentLiveID.length > 0"
+      v-model="isCommentInputVisible"
+      :liveID="currentLiveID"
+      @inputTopChange="onCommentInputTopChange"
+    />
+    <PauseOverlay />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, onMounted, onUnmounted, Ref, ComputedRef } from 'vue'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { LiveStatisticsData } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { t, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { createStageGesture, StagePoint, StageGestureOptions } from '@/uni_modules/tuikit-atomicx-uvue/utils/stageGesture'
+import { getSafeTopRpx, getSafeBottomPx, LIVE_SUMMARY_BACKGROUND_IMAGE, preloadLiveImages } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { usePusherPause } from './pauseStore'
+import { usePusherLiveListEvents } from './usePusherLiveListEvents'
+import { toRpx, toRpxText } from '@/uni_modules/livekit-uvue/utils/unit'
+import {
+  BARRAGE_LIST_HEIGHT_RPX,
+  BARRAGE_VIDEO_GAP_RPX,
+  BARRAGE_COMPOSER_GAP_RPX,
+  GIFT_ENTRY_GAP_RPX,
+  SUMMARY_IMAGE_PRELOAD_DELAY_MS,
+} from '@/uni_modules/livekit-uvue/components/Pusher/constants/living'
+import { getBottomBarHeightPx } from '@/uni_modules/livekit-uvue/constants/index'
+import AudienceWelcomeView from '@/uni_modules/livekit-uvue/components/Common/Audience/AudienceWelcomeView/index.uvue'
+import BarrageList from '@/uni_modules/livekit-uvue/components/Common/Barrage/BarrageList/index.uvue'
+import BarrageInput from '@/uni_modules/livekit-uvue/components/Common/Barrage/BarrageInput/index.uvue'
+import GiftView from '@/uni_modules/livekit-uvue/components/Common/Gift/GiftView/index.uvue'
+import HostInfoView from '@/uni_modules/livekit-uvue/components/Common/HostInfoView/index.uvue'
+import Like from '@/uni_modules/livekit-uvue/components/Common/Like/index.uvue'
+import PusherAudienceListEntry from './PusherAudienceListEntry/index.uvue'
+import LiveStatusPanel from './LiveStatusPanel/index.uvue'
+import CoGuest from './CoGuest/index.uvue'
+import CoGuestAudienceManagePanel from './CoGuest/AudienceManagePanel/index.uvue'
+import PusherMoreOperatePanel from './PusherMoreOperatePanel/index.uvue'
+import PauseOverlay from './PauseOverlay/index.uvue'
+import EndConfirmPanel from './EndConfirmPanel/index.uvue'
+import { StageManageUser, StageSafeArea } from '@/uni_modules/livekit-uvue/components/Pusher/types'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import { zhCN, en } from './locales/index'
+
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    liveID?: string
+    safeArea?: StageSafeArea | null
+    stageActive?: boolean
+  }>(),
+  {
+    liveID: '',
+    safeArea: null,
+    stageActive: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'ended', statisticsData: LiveStatisticsData | null, message: string): void
+  (e: 'stageTap', point: StagePoint): void
+}>()
+
+const currentLive = useLiveListState().currentLive
+
+const currentLiveID: ComputedRef<string> = computed<string>((): string => {
+  if (props.liveID.length > 0) return props.liveID
+  const live = currentLive.value
+  return live != null ? live!.liveID : ''
+})
+
+const BARRAGE_BOTTOM_GAP_PX = uni.rpx2px(BARRAGE_VIDEO_GAP_RPX)
+const BARRAGE_COMPOSER_GAP_PX = uni.rpx2px(BARRAGE_COMPOSER_GAP_RPX)
+const bottomBarHeightPx = getBottomBarHeightPx()
+const safeBottomPx = getSafeBottomPx()
+
+const safeTopRpx = getSafeTopRpx()
+const topBarStyle: ComputedRef<string> = computed<string>((): string => 'top: ' + safeTopRpx.toString() + 'rpx;')
+const bottomBarStyle = 'height: ' + toRpxText(bottomBarHeightPx + safeBottomPx)
+  + '; padding-bottom: ' + toRpxText(safeBottomPx) + ';'
+const defaultBarrageBottomPx = safeBottomPx + bottomBarHeightPx + BARRAGE_BOTTOM_GAP_PX
+const commentInputTopPx: Ref<number> = ref<number>(0)
+const onCommentInputTopChange = (topFromBottomPx: number): void => {
+  commentInputTopPx.value = topFromBottomPx
+}
+const barrageBottomPx: ComputedRef<number> = computed<number>((): number => {
+  const inputTop = commentInputTopPx.value
+  if (inputTop <= 0) return defaultBarrageBottomPx
+  return Math.max(defaultBarrageBottomPx, inputTop + BARRAGE_COMPOSER_GAP_PX)
+})
+const giftEntryBottomRpx: ComputedRef<number> = computed<number>((): number => {
+  const safeArea: StageSafeArea | null = props.safeArea == null ? null : (props.safeArea as StageSafeArea)
+  const bottomGapPx = (safeArea != null ? safeArea!.height : 0) / 8
+  return toRpx(bottomGapPx) + BARRAGE_LIST_HEIGHT_RPX + GIFT_ENTRY_GAP_RPX
+})
+
+const stageGesture = createStageGesture({
+  screenWidth: (): number => {
+    try {
+      return uni.getSystemInfoSync().windowWidth
+    } catch (e) {
+      return 375
+    }
+  },
+  onTap: (point: StagePoint): void => {
+    emit('stageTap', point)
+  },
+} as StageGestureOptions)
+
+const onFanClubTap = (): void => {
+  showLiveToast(t('anchor.fanClubComingSoon'))
+}
+
+const isAudienceOverlayActive: Ref<boolean> = ref<boolean>(false)
+const isCoGuestOverlayActive: Ref<boolean> = ref<boolean>(false)
+const isMoreOverlayActive: Ref<boolean> = ref<boolean>(false)
+const isEndLiveOverlayActive: Ref<boolean> = ref<boolean>(false)
+const onAudienceOverlayActiveChange = (active: boolean): void => {
+  isAudienceOverlayActive.value = active
+}
+const onCoGuestOverlayActiveChange = (active: boolean): void => {
+  isCoGuestOverlayActive.value = active
+}
+const onMoreOverlayActiveChange = (active: boolean): void => {
+  isMoreOverlayActive.value = active
+}
+const onEndLiveOverlayActiveChange = (active: boolean): void => {
+  isEndLiveOverlayActive.value = active
+}
+const isCommentInputVisible: Ref<boolean> = ref<boolean>(false)
+const isCoGuestManagePanelVisible: Ref<boolean> = ref<boolean>(false)
+const coGuestManageUser: Ref<StageManageUser | null> = ref<StageManageUser | null>(null)
+const openCoGuestManage = (user: StageManageUser): void => {
+  coGuestManageUser.value = user
+  isCoGuestManagePanelVisible.value = true
+}
+const { isPaused, reset: resetPause } = usePusherPause()
+
+const onLiveEndedByAnchor = (statisticsData: LiveStatisticsData): void => {
+  emit('ended', statisticsData, '')
+}
+
+const onLiveTerminatedBySdk = (statisticsData: LiveStatisticsData | null, message: string): void => {
+  emit('ended', statisticsData, message)
+}
+usePusherLiveListEvents(onLiveTerminatedBySdk)
+
+const giftViewRef = ref<ComponentPublicInstance | null>(null)
+const isAnyOverlayVisible: ComputedRef<boolean> = computed<boolean>((): boolean => {
+  return isAudienceOverlayActive.value
+    || isCoGuestOverlayActive.value
+    || isMoreOverlayActive.value
+    || isEndLiveOverlayActive.value
+})
+const onBarrageGiftReceived = (eventData: string): void => {
+  const giftView = giftViewRef.value
+  if (giftView != null) giftView!.$callMethod('receive', eventData)
+}
+
+onMounted(() => {
+  setTimeout(() => {
+    preloadLiveImages([LIVE_SUMMARY_BACKGROUND_IMAGE], 1)
+  }, SUMMARY_IMAGE_PRELOAD_DELAY_MS)
+})
+
+onUnmounted(() => {
+  resetPause()
+})
+
+defineExpose({ openCoGuestManage })
+</script>
+
+<style>
+.living-view {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+.living-bottom-scrim {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 372rpx;
+  background-image: linear-gradient(to bottom, rgba(0, 0, 0, 0), rgba(0, 0, 0, 0.58));
+  pointer-events: none;
+}
+
+.living-bottom-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding-left: 40rpx;
+  padding-right: 40rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  background-color: #0A0A0F;
+}
+
+.living-bottom-bar.stage-active {
+  background-color: transparent;
+}
+
+.living-top-bar {
+  position: absolute;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  padding-top: 28rpx;
+  padding-right: 32rpx;
+  padding-bottom: 20rpx;
+  padding-left: 32rpx;
+  width: 750rpx;
+}
+
+.living-top-bar-right {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+}
+</style>

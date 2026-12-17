@@ -1,0 +1,159 @@
+<template>
+  <view class="home">
+    <view class="header">
+      <view class="header-bar">
+        <text class="header-title">{{ tt('liveList.title') }}</text>
+      </view>
+    </view>
+    <LiveList ref="liveListRef" class="live-list" @liveTap="handleLiveTap" />
+    <view class="footer">
+      <view class="create-btn" @click="goAnchorPage">
+        <text class="create-text">{{ tt('liveList.startLive') }}</text>
+      </view>
+    </view>
+    <Toast :duration="2000" />
+    <!-- 直播间按原生 PagerView 的方式挂在列表页里：进场/离场只切显隐，
+         不再 navigateTo / navigateBack，因此不会走页面级 destroy -->
+    <view v-if="playerMounted" v-show="playerVisible" class="player-layer">
+      <Player :liveID="playerLiveID" :active="playerVisible" @exit="closePlayer" />
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref } from 'vue'
+import { onShow, onBackPress } from '@dcloudio/uni-app'
+import { registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { LiveInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import LiveList from '@/uni_modules/livekit-uvue/components/LiveList/index.uvue'
+import Player from '@/uni_modules/livekit-uvue/components/Player/index.uvue'
+import Toast from '@/uni_modules/livekit-uvue/components/Common/Toast/index.uvue'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+// 非 easycom 的 .uvue 组件无法用 interface 做 ref 类型（组件类未实现该接口，读取时会 ClassCastException），
+// 按官方方式用 ComponentPublicInstance + $callMethod 调用 defineExpose 暴露的方法
+const liveListRef = ref<ComponentPublicInstance | null>(null)
+
+const playerMounted = ref<boolean>(false)
+const playerVisible = ref<boolean>(false)
+// 与原生 pageCache 的单实例版本：直播间切换时改这个值，Player 内部据此重置回预览态
+const playerLiveID = ref<string>('')
+
+const openPlayer = (liveID: string): void => {
+  if (liveID.length == 0) return
+  playerLiveID.value = liveID
+  playerMounted.value = true
+  playerVisible.value = true
+}
+
+const closePlayer = (): void => {
+  playerVisible.value = false
+  // 退出后列表数据可能已过期，沿用从直播间返回时刷新一次的行为
+  const target = liveListRef.value
+  if (target != null) {
+    target!.$callMethod('handlePageShow')
+  }
+}
+
+const handleLiveTap = (live: LiveInfoParam): void => {
+  openPlayer(live.liveID)
+}
+
+const goAnchorPage = (): void => {
+  uni.navigateTo({
+    url: '/pages/live/pusher/index',
+  })
+}
+
+// 直播间不是独立页面，返回键由本页统一接管：开着就关直播间，没开才放行给系统。
+// 放在页面里而不是 Player 里，是因为 Player 不再是页面，页面级钩子必须在页面上注册
+onBackPress((option: OnBackPressOptions): boolean => {
+  if (option.from != 'backbutton') return false
+  if (!playerVisible.value) return false
+  closePlayer()
+  return true
+})
+
+// 进入直播列表页拉取一次，列表内再通过下拉刷新与上拉分页更新。
+// 直播间覆盖在本页之上，此时不刷新列表，退出直播间由 closePlayer 刷一次
+onShow(() => {
+  if (playerVisible.value) return
+  const target = liveListRef.value
+  if (target != null) {
+    target!.$callMethod('handlePageShow')
+  }
+})
+</script>
+
+<style>
+.home {
+  flex: 1;
+  position: relative;
+  flex-direction: column;
+  background-color: #101116;
+  
+}
+
+.player-layer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 100;
+}
+
+.header {
+  flex-direction: column;
+  padding-top: var(--status-bar-height);
+}
+
+.header-bar {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  height: 88rpx;
+  position: relative;
+}
+
+.header-title {
+  font-size: 34rpx;
+  font-weight: 600;
+  color: #ffffff;
+}
+
+.live-list {
+  flex: 1;
+  margin-top: 16rpx;
+}
+
+.footer {
+  position: absolute;
+  bottom: 60rpx;
+  left: 0;
+  right: 0;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.create-btn {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  padding-top: 24rpx;
+  padding-bottom: 24rpx;
+  padding-left: 80rpx;
+  padding-right: 80rpx;
+  border-radius: 48rpx;
+  background-color: #1C66E5;
+}
+
+.create-text {
+  color: #FFFFFF;
+  font-size: 32rpx;
+  font-weight: 700;
+}
+</style>

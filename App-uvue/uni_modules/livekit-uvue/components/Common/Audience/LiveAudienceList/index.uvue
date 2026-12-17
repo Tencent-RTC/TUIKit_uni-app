@@ -1,0 +1,361 @@
+<template>
+  <Drawer
+    v-model="isVisible"
+    :height="drawerHeight"
+    :overlayOpacity="0.4"
+    bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+    :bgImageHeight="drawerHeight"
+    padding="0 31rpx 46rpx 31rpx"
+    :showHandle="true"
+  >
+    <view class="audience-header">
+      <text class="audience-title">{{ tt('al.title') }}</text>
+    </view>
+    <scroll-view
+      class="audience-content"
+      :style="'height: ' + scrollHeightRpx + 'rpx;'"
+      :scroll-y="true"
+      :show-scrollbar="false"
+    >
+      <view
+        v-for="(audience, index) in audienceList"
+        :key="audience.userID"
+        class="audience-row-wrap"
+      >
+        <view class="audience-item" @tap="handleAudienceTap(audience)">
+          <text class="audience-marker" :style="'width: ' + markerWidthRpx + 'rpx;'">{{ index + 1 }}</text>
+          <view class="audience-avatar-container">
+            <image
+              class="audience-avatar"
+              :src="getAvatar(audience)"
+              mode="aspectFill"
+              @error="handleAvatarError(audience)"
+            />
+          </view>
+          <view class="audience-identity">
+            <text class="audience-name" :numberOfLines="1">{{ getDisplayName(audience) }}</text>
+            <view class="aud-level-badge">
+              <image class="aud-level-bg" :src="getLevelBadgeUrlFor(audience)" mode="scaleToFill" />
+              <text :class="['aud-level-num', getLevelNumClassFor(audience)]">{{ getAudienceLevel(audience) }}</text>
+            </view>
+          </view>
+          <text class="audience-gift">{{ GIFT_VALUE_TEXT }}</text>
+          <view v-if="index != audienceList.length - 1" class="audience-line"></view>
+        </view>
+      </view>
+      <view v-if="audienceList.length == 0" class="empty-state">
+        <text class="empty-text">{{ tt('al.empty') }}</text>
+      </view>
+      <view v-if="isLoading" class="loading-state">
+        <image src="/uni_modules/tuikit-atomicx-uvue/static/icon/loading.png" mode="aspectFit" class="loading-image" />
+      </view>
+    </scroll-view>
+  </Drawer>
+
+  <AudienceActionPanel v-model="isActionPanelVisible" :userInfo="selectedAudience" :liveID="liveID" />
+  <AudienceProfilePanel v-model="isProfilePanelVisible" :userInfo="selectedAudience" />
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, Ref } from 'vue'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import AudienceActionPanel from '../AudienceActionPanel/index.uvue'
+import AudienceProfilePanel from '../AudienceProfilePanel/index.uvue'
+import { getLevelBadgeUrl, toPositiveLevel } from '@/uni_modules/livekit-uvue/utils/levelBadge'
+import { t, tt, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { useLiveAudienceState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveAudienceState'
+import { FetchAudienceListOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveAudience'
+import { LiveUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { DEFAULT_AVATAR } from '@/uni_modules/livekit-uvue/constants/index'
+import { zhCN, en } from '../locales/index'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+    liveID?: string
+  }>(),
+  {
+    modelValue: false,
+    liveID: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+  (e: 'overlayActiveChange', active: boolean): void
+}>()
+
+const DRAWER_HEIGHT_RPX = 812
+const HANDLE_HEIGHT = 54
+const HEADER_HEIGHT = 58
+const LIST_BOTTOM_INSET = 46
+const MIN_MARKER_WIDTH = 23
+const MARKER_DIGIT_WIDTH = 17
+const GIFT_VALUE_TEXT = '0'
+
+const { currentLive } = useLiveListState()
+const { loginUserInfo } = useLoginState()
+
+const roomID = computed<string>((): string => {
+  if (props.liveID.length > 0) return props.liveID
+  const c = currentLive.value
+  return c != null ? c!.liveID : ''
+})
+
+const { audienceList, fetchAudienceList } = useLiveAudienceState(roomID.value)
+
+const isVisible = computed<boolean>({
+  get: (): boolean => props.modelValue,
+  set: (value: boolean) => {
+    emit('update:modelValue', value)
+  },
+} as WritableComputedOptions<boolean>)
+
+const isLoading: Ref<boolean> = ref<boolean>(false)
+const isActionPanelVisible: Ref<boolean> = ref<boolean>(false)
+const isProfilePanelVisible: Ref<boolean> = ref<boolean>(false)
+const selectedAudience: Ref<LiveUserInfoParam | null> = ref<LiveUserInfoParam | null>(null)
+const failedAvatarIDs: Ref<Map<string, boolean>> = ref<Map<string, boolean>>(new Map<string, boolean>())
+
+const selfID = computed<string>((): string => {
+  const u = loginUserInfo.value;
+  return u != null ? (u!.userID ?? '') : '';
+})
+
+const isHost = computed<boolean>((): boolean => {
+  const c = currentLive.value
+  const ownerID = (c != null && c!.liveOwner != null) ? (c!.liveOwner!.userID ?? '') : ''
+  return selfID.value.length > 0 && selfID.value == ownerID
+})
+
+const markerWidthRpx = computed<number>((): number => {
+  const count = Math.max(1, audienceList.value.length)
+  const digits = count.toString().length
+  return Math.max(MIN_MARKER_WIDTH, digits * MARKER_DIGIT_WIDTH)
+})
+
+const scrollHeightRpx = computed<number>((): number => {
+  return Math.max(1, DRAWER_HEIGHT_RPX - HANDLE_HEIGHT - HEADER_HEIGHT - LIST_BOTTOM_INSET)
+})
+
+const drawerHeight = computed<number>((): number => DRAWER_HEIGHT_RPX)
+
+const getDisplayName = (audience: LiveUserInfoParam): string => {
+  const name = audience.userName ?? ''
+  return name.length > 0 ? name : (audience.userID ?? '')
+}
+
+const getAvatar = (audience: LiveUserInfoParam): string => {
+  const id = audience.userID ?? ''
+  if (id.length > 0 && failedAvatarIDs.value.get(id) == true) return DEFAULT_AVATAR
+  const url = audience.avatarURL ?? ''
+  return url.length > 0 ? url : DEFAULT_AVATAR
+}
+
+const getAudienceLevel = (audience: LiveUserInfoParam): number => {
+  const level = toPositiveLevel(audience.level ?? 0)
+  if (level > 0) return level
+  const id = audience.userID ?? ''
+  if (id.length > 0 && id == selfID.value) {
+    const u = loginUserInfo.value
+    return toPositiveLevel(u != null ? (u!.level ?? 0) : 0)
+  }
+  return 0
+}
+
+const getLevelBadgeUrlFor = (audience: LiveUserInfoParam): string => {
+  return getLevelBadgeUrl(getAudienceLevel(audience))
+}
+
+const getLevelNumClassFor = (audience: LiveUserInfoParam): string => {
+  const level = getAudienceLevel(audience)
+  if (level >= 1000) return 'aud-level-num-xwide'
+  if (level >= 100) return 'aud-level-num-wide'
+  return ''
+}
+
+const handleAvatarError = (audience: LiveUserInfoParam): void => {
+  const id = audience.userID ?? ''
+  if (id.length == 0 || failedAvatarIDs.value.get(id) == true) return
+  const next = new Map<string, boolean>(failedAvatarIDs.value)
+  next.set(id, true)
+  failedAvatarIDs.value = next
+}
+
+const handleAudienceTap = (audience: LiveUserInfoParam): void => {
+  const id = audience.userID ?? ''
+  if (id.length > 0 && id == selfID.value) return
+  selectedAudience.value = audience
+  isVisible.value = false
+  if (isHost.value) isActionPanelVisible.value = true
+  else isProfilePanelVisible.value = true
+}
+
+watch((): boolean => isActionPanelVisible.value || isProfilePanelVisible.value, (active: boolean) => {
+  emit('overlayActiveChange', active)
+})
+
+watch(isVisible, (visible: boolean) => {
+  if (visible && roomID.value.length > 0) {
+    fetchAudienceList({ liveID: roomID.value } as FetchAudienceListOptions)
+  }
+})
+</script>
+
+<style>
+.audience-header {
+  flex-direction: row;
+  align-items: flex-start;
+  justify-content: center;
+  height: 58rpx;
+  padding-top: 4rpx;
+}
+
+.audience-title {
+  font-size: 30rpx;
+  line-height: 35rpx;
+  color: #FFFFFF;
+  font-weight: 600;
+}
+
+.audience-row-wrap {
+  flex-direction: column;
+  width: 688rpx;
+}
+
+.audience-item {
+  position: relative;
+  flex-direction: row;
+  align-items: center;
+  width: 688rpx;
+  height: 123rpx;
+  padding: 0 19rpx;
+}
+
+.audience-line {
+  position: absolute;
+  left: 19rpx;
+  right: 19rpx;
+  bottom: 1px;
+  height: 1px;
+  background-color: rgba(255, 255, 255, 0.08);
+}
+
+.audience-marker {
+  width: 23rpx;
+  color: rgba(255, 255, 255, 0.38);
+  font-size: 30rpx;
+  text-align: center;
+  margin-right: 27rpx;
+  lines: 1;
+}
+
+.audience-avatar-container {
+  width: 81rpx;
+  height: 81rpx;
+  margin-right: 27rpx;
+  overflow: hidden;
+  border-radius: 41rpx;
+}
+
+.audience-avatar {
+  width: 81rpx;
+  height: 81rpx;
+  border-radius: 41rpx;
+}
+
+.audience-identity {
+  flex: 1;
+  flex-direction: row;
+  align-items: center;
+  min-width: 0;
+}
+
+.audience-gift {
+  min-width: 73rpx;
+  margin-left: 23rpx;
+  color: #FFE29A;
+  font-size: 24rpx;
+  font-weight: 700;
+  text-align: right;
+  lines: 1;
+}
+
+.audience-name {
+  flex: 0 1 auto;
+  font-size: 30rpx;
+  color: rgba(255, 255, 255, 0.88);
+  font-weight: 500;
+  lines: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  max-width: 300rpx;
+}
+
+.aud-level-badge {
+  position: relative;
+  width: 68rpx;
+  height: 30rpx;
+  margin-left: 27rpx;
+  flex-shrink: 0;
+  flex-direction: row;
+  align-items: center;
+}
+
+.aud-level-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 68rpx;
+  height: 30rpx;
+}
+
+.aud-level-num {
+  position: relative;
+  color: #FFFFFF;
+  font-size: 17rpx;
+  font-weight: 800;
+  line-height: 30rpx;
+  margin-left: 28rpx;
+  margin-right: 8rpx;
+  width: 32rpx;
+  text-align: center;
+  lines: 1;
+  overflow: hidden;
+}
+
+.aud-level-num-wide {
+  font-size: 14rpx;
+}
+
+.aud-level-num-xwide {
+  font-size: 11rpx;
+}
+
+.empty-state {
+  padding: 64rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.loading-state {
+  padding: 64rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.empty-text {
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 28rpx;
+}
+
+.loading-image {
+  width: 48rpx;
+  height: 48rpx;
+}
+</style>

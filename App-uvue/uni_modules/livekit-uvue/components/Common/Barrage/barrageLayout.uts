@@ -1,0 +1,71 @@
+import { ref, Ref } from 'vue'
+import { getBottomBarHeightPx } from '@/uni_modules/livekit-uvue/constants/index'
+
+export type BarrageRect = {
+  top: number
+  height: number
+  right: number
+}
+
+const BARRAGE_HEIGHT_RPX = 290
+const BARRAGE_WIDTH_RPX = 600
+const FALLBACK_GAP_PX = 84
+
+export function getBarrageRect(): BarrageRect {
+  const height = uni.rpx2px(BARRAGE_HEIGHT_RPX)
+  const right = uni.rpx2px(BARRAGE_WIDTH_RPX)
+  let winHeight = 0
+  let safeTop = 0
+  let safeHeight = 0
+  try {
+    const info = uni.getSystemInfoSync()
+    winHeight = info.windowHeight
+    const area = info.safeArea
+    if (area != null) {
+      safeTop = area!.top
+      safeHeight = area!.height
+    }
+  } catch (e) {
+  }
+  if (winHeight <= 0) {
+    return { top: -9999, height: height, right: right } as BarrageRect
+  }
+  const reserved = getBottomBarHeightPx()
+  const videoBottom = safeTop + safeHeight - reserved
+  const gap = (videoBottom > height && videoBottom <= winHeight) ? winHeight - videoBottom : FALLBACK_GAP_PX
+  const top = Math.max(0, Math.round(winHeight - gap - height))
+  return { top: top, height: height, right: right } as BarrageRect
+}
+
+export function getBarrageTopEdgeFromBottomPx(bottomPx: number): number {
+  return bottomPx + uni.rpx2px(BARRAGE_HEIGHT_RPX)
+}
+
+// 弹幕输入条的最近触摸时间。Player / Pusher 根容器的“点空白收键盘”需要据此跳过输入条自身的点击：
+// uvue 原生渲染下 @click.stop 无法可靠阻止跨组件的 click 冒泡，只能用触摸时间戳判定
+const BARRAGE_INPUT_TOUCH_GRACE_MS = 350
+let barrageInputTouchAt: number = 0
+
+export function markBarrageInputTouched(): void {
+  barrageInputTouchAt = Date.now()
+}
+
+export function clearBarrageInputTouched(): void {
+  barrageInputTouchAt = 0
+}
+
+export function isBarrageInputTouchedRecently(): boolean {
+  return barrageInputTouchAt > 0 && Date.now() - barrageInputTouchAt < BARRAGE_INPUT_TOUCH_GRACE_MS
+}
+
+// 关闭输入条的信号。根容器“点空白收键盘”时同步递增，让输入条与键盘一起消失：
+// 若等 onKeyboardHeightChange(0) 再关，iOS 要等键盘收起动画结束才回调，会看到明显的两段式
+const barrageInputCloseSignal: Ref<number> = ref<number>(0)
+
+export function useBarrageInputCloseSignal(): Ref<number> {
+  return barrageInputCloseSignal
+}
+
+export function requestCloseBarrageInput(): void {
+  barrageInputCloseSignal.value = barrageInputCloseSignal.value + 1
+}

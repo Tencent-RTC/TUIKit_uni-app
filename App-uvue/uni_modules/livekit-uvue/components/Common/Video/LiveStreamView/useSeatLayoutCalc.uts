@@ -1,0 +1,226 @@
+import { computed, Ref, ComputedRef } from 'vue'
+import { SeatInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+
+export type Rect = {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+export type RectLTRB = {
+  left: number
+  top: number
+  right: number
+  bottom: number
+}
+export type CanvasSize = {
+  w: number
+  h: number
+}
+type ColumnEdges = {
+  lefts: number[]
+  maxRight: number
+}
+type RowEdges = {
+  tops: number[]
+  maxBottom: number
+}
+
+export type SeatLayoutCalc = {
+  orderedSeats: ComputedRef<SeatInfo[]>
+  isFullCanvasSeat: (seat: SeatInfo) => boolean
+  seatLeft: (seat: SeatInfo) => number
+  seatTop: (seat: SeatInfo) => number
+  seatWidth: (seat: SeatInfo) => number
+  seatHeight: (seat: SeatInfo) => number
+  getSeatRect: (seat: SeatInfo) => Rect
+  seatAvatarSize: (seat: SeatInfo) => number
+}
+
+const FULLSCREEN_FLOAT_TEMPLATES: number[] = [601, 605]
+const GRID_TEMPLATE = 800
+const FLOAT_SEAT_MARGIN = 12
+const SEAT_AVATAR_MIN = 42
+const SEAT_AVATAR_MAX = 67
+const SEAT_AVATAR_RATIO = 0.44
+
+// 从 base 里减去所有 holes，返回剩下的矩形（每减一个洞，一块最多被切成上下左右 4 块）
+export function cutRects(base: RectLTRB[], holes: RectLTRB[]): RectLTRB[] {
+  let rects = base
+  holes.forEach((hole: RectLTRB) => {
+    const next: RectLTRB[] = []
+    rects.forEach((rect: RectLTRB) => {
+      if (hole.right <= rect.left || hole.left >= rect.right || hole.bottom <= rect.top || hole.top >= rect.bottom) {
+        next.push(rect)
+        return
+      }
+      const top = Math.max(rect.top, hole.top)
+      const bottom = Math.min(rect.bottom, hole.bottom)
+      if (hole.top > rect.top) next.push({ left: rect.left, top: rect.top, right: rect.right, bottom: hole.top } as RectLTRB)
+      if (hole.bottom < rect.bottom) next.push({ left: rect.left, top: hole.bottom, right: rect.right, bottom: rect.bottom } as RectLTRB)
+      if (hole.left > rect.left) next.push({ left: rect.left, top: top, right: hole.left, bottom: bottom } as RectLTRB)
+      if (hole.right < rect.right) next.push({ left: hole.right, top: top, right: rect.right, bottom: bottom } as RectLTRB)
+    })
+    rects = next.filter((r: RectLTRB): boolean => r.right - r.left > 0 && r.bottom - r.top > 0)
+  })
+  return rects
+}
+
+// 把 SDK 给的画布坐标换算成屏幕坐标：缩放、居中偏移、浮窗贴边、宫格对齐
+export function useSeatLayoutCalc(
+  seatList: Ref<SeatInfo[]>,
+  canvasSize: Ref<CanvasSize | null>,
+  getTemplateID: () => number,
+  getViewWidth: () => number,
+  getStreamHeight: () => number,
+  getSelfID: () => string
+): SeatLayoutCalc {
+  const isFullscreenFloat = computed<boolean>((): boolean => FULLSCREEN_FLOAT_TEMPLATES.some((id: number): boolean => id == getTemplateID()))
+  const isGridLayout = computed<boolean>((): boolean => getTemplateID() == GRID_TEMPLATE)
+
+  const isFullCanvasSeat = (seat: SeatInfo): boolean => {
+    const size = canvasSize.value
+    if (size == null) return false
+    return seat.region.w == size!.w && seat.region.h == size!.h
+  }
+
+  const isSelfOnSeat = computed<boolean>((): boolean => {
+    const selfID = getSelfID()
+    if (selfID.length == 0) return false
+    return seatList.value.some((seat: SeatInfo): boolean => (seat.userInfo.userID ?? '') == selfID)
+  })
+
+  const isFillMode = computed<boolean>((): boolean => {
+    const size = canvasSize.value
+    if (size == null || size!.w > size!.h) return false
+    const seats = seatList.value
+    if (seats.length <= 1 || isFullscreenFloat.value) return true
+    return seats.some((seat: SeatInfo): boolean => isFullCanvasSeat(seat))
+  })
+
+  const renderScale = computed<number>((): number => {
+    const size = canvasSize.value
+    if (size == null) return 1
+    const scaleX = getViewWidth() / size!.w
+    const scaleY = getStreamHeight() / size!.h
+    return isFillMode.value ? Math.max(scaleX, scaleY) : Math.min(scaleX, scaleY)
+  })
+
+  const videoLeftOffset = computed<number>((): number => {
+    const size = canvasSize.value
+    const renderWidth = size != null ? size!.w * renderScale.value : getViewWidth()
+    return (getViewWidth() - renderWidth) / 2
+  })
+
+  const videoTopOffset = computed<number>((): number => {
+    const size = canvasSize.value
+    if (size == null || !isFillMode.value) return 0
+    return (getStreamHeight() - size!.h * renderScale.value) / 2
+  })
+
+  // 先画铺满画布的席位，再画其余席位，避免全屏席位盖住浮窗
+  const orderedSeats = computed<SeatInfo[]>((): SeatInfo[] => {
+    const seats = seatList.value
+    if (!isFullscreenFloat.value || seats.length <= 1) return seats
+    const full: SeatInfo[] = seats.filter((s: SeatInfo): boolean => isFullCanvasSeat(s))
+    const rest: SeatInfo[] = seats.filter((s: SeatInfo): boolean => !isFullCanvasSeat(s))
+    return full.concat(rest)
+  })
+
+  const isFloatingSeat = (seat: SeatInfo): boolean => isFullscreenFloat.value && isSelfOnSeat.value && !isFullCanvasSeat(seat)
+
+  const toScreenX = (x: number): number => Math.round(x * renderScale.value + videoLeftOffset.value)
+  const toScreenY = (y: number): number => Math.round(y * renderScale.value + videoTopOffset.value)
+
+  const seatTop = (seat: SeatInfo): number => toScreenY(seat.region.y)
+
+  const seatLeft = (seat: SeatInfo): number => {
+    if (isFloatingSeat(seat)) {
+      return Math.round(getViewWidth() - Math.round(seat.region.w * renderScale.value) - FLOAT_SEAT_MARGIN)
+    }
+    return toScreenX(seat.region.x)
+  }
+
+  const gridColumnEdges = computed<ColumnEdges>((): ColumnEdges => {
+    const lefts: number[] = []
+    let maxRight = 0
+    seatList.value.forEach((seat: SeatInfo) => {
+      const region = seat.region
+      const left = toScreenX(region.x)
+      if (lefts.indexOf(left) == -1) lefts.push(left)
+      maxRight = Math.max(maxRight, toScreenX(region.x + region.w))
+    })
+    lefts.sort((a: number, b: number): number => a - b)
+    return { lefts, maxRight } as ColumnEdges
+  })
+
+  const gridRowEdges = computed<RowEdges>((): RowEdges => {
+    const tops: number[] = []
+    let maxBottom = 0
+    seatList.value.forEach((seat: SeatInfo) => {
+      const region = seat.region
+      const top = toScreenY(region.y)
+      if (tops.indexOf(top) == -1) tops.push(top)
+      maxBottom = Math.max(maxBottom, toScreenY(region.y + region.h))
+    })
+    tops.sort((a: number, b: number): number => a - b)
+    return { tops, maxBottom } as RowEdges
+  })
+
+  const seatWidth = (seat: SeatInfo): number => {
+    const x = seat.region.x
+    const w = seat.region.w
+    const left = toScreenX(x)
+    if (isGridLayout.value) {
+      const edges = gridColumnEdges.value
+      const nextLeft = edges.lefts.find((v: number): boolean => v > left)
+      return (nextLeft == null ? edges.maxRight : nextLeft!) - left
+    }
+    if (isFloatingSeat(seat)) return Math.round(w * renderScale.value)
+    return toScreenX(x + w) - left
+  }
+
+  // 浮窗只在水平方向贴右边距，高度不受影响，所以这里没有 isFloatingSeat 分支
+  const seatHeight = (seat: SeatInfo): number => {
+    const y = seat.region.y
+    const h = seat.region.h
+    const top = toScreenY(y)
+    if (isGridLayout.value) {
+      const edges = gridRowEdges.value
+      const nextTop = edges.tops.find((v: number): boolean => v > top)
+      return (nextTop == null ? edges.maxBottom : nextTop!) - top
+    }
+    return toScreenY(y + h) - top
+  }
+
+  const getSeatRect = (seat: SeatInfo): Rect => {
+    return {
+      left: seatLeft(seat),
+      top: seatTop(seat),
+      width: seatWidth(seat),
+      height: seatHeight(seat),
+    } as Rect
+  }
+
+  const seatAvatarSize = (seat: SeatInfo): number => {
+    const width = seatWidth(seat)
+    const height = seatHeight(seat)
+    const target = Math.min(SEAT_AVATAR_MAX, Math.max(SEAT_AVATAR_MIN, Math.min(width, height) * SEAT_AVATAR_RATIO))
+    const waveSpace = Math.max(0, Math.min(width - 16, height - 32))
+    const fitting = Math.max(0, waveSpace / 1.38 - 6)
+    return Math.floor(Math.min(target, fitting))
+  }
+
+  return {
+    orderedSeats,
+    isFullCanvasSeat,
+    seatLeft,
+    seatTop,
+    seatWidth,
+    seatHeight,
+    getSeatRect,
+    seatAvatarSize,
+  } as SeatLayoutCalc
+}
+
+export default useSeatLayoutCalc

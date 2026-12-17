@@ -1,0 +1,316 @@
+<template>
+  <Drawer
+    v-model="isVisible"
+    :height="DRAWER_HEIGHT"
+    :overlayOpacity="0.4"
+    bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+    :bgImageHeight="DRAWER_HEIGHT + 78"
+    padding="0 32rpx 0 32rpx"
+    :showHandle="true"
+    :useSafeBottom="true"
+  >
+    <text class="host-viewer-manage-title">{{ userName }}</text>
+    <view class="host-viewer-manage-row">
+      <view class="host-viewer-manage-item" :style="itemStateStyle('follow')" @tap="handleFollowTap">
+        <view class="host-viewer-manage-icon">
+          <image
+            class="host-viewer-manage-icon-image"
+            :src="isFollowed ? followedIcon : followIcon"
+            mode="aspectFit"
+          />
+        </view>
+        <text class="host-viewer-manage-item-title">{{ isFollowed ? tt('al.followed') : tt('al.follow') }}</text>
+      </view>
+      <view class="host-viewer-manage-item" :style="itemStateStyle('mute')" @tap="handleMuteTap">
+        <view class="host-viewer-manage-icon">
+          <image class="host-viewer-manage-icon-image" :src="muteIcon" mode="aspectFit" />
+        </view>
+        <text class="host-viewer-manage-item-title">{{ isMuted ? tt('al.unmute') : tt('al.mute') }}</text>
+      </view>
+      <view class="host-viewer-manage-item" :style="itemStateStyle('remove')" @tap="handleKickTap">
+        <view class="host-viewer-manage-icon">
+          <image
+            class="host-viewer-manage-icon-image is-remove"
+            :src="removeIcon"
+            mode="aspectFit"
+          />
+        </view>
+        <text class="host-viewer-manage-item-title">{{ tt('al.block') }}</text>
+      </view>
+    </view>
+  </Drawer>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onUnmounted, Ref } from 'vue'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import { t, tt, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useLiveAudienceState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveAudienceState'
+import { DisableSendMessageOptions, KickUserOutOfRoomOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveAudience'
+import { LiveUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { safeParseObject, getStringOr } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import { isUserFollowed, toggleUserFollowed } from '@/uni_modules/livekit-uvue/utils/followStore'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import { zhCN, en } from '../locales/index'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+    userInfo?: LiveUserInfoParam | null
+    liveID?: string
+  }>(),
+  {
+    modelValue: false,
+    userInfo: null,
+    liveID: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+}>()
+
+const audienceState = useLiveAudienceState(props.liveID)
+const audienceList = audienceState.audienceList
+const messageBannedUserList = audienceState.messageBannedUserList
+const kickUserOutOfRoom = audienceState.kickUserOutOfRoom
+const disableSendMessage = audienceState.disableSendMessage
+const addAudienceListener = audienceState.addAudienceListener
+const removeAudienceListener = audienceState.removeAudienceListener
+
+const DRAWER_HEIGHT = 382
+const followIcon = '/uni_modules/livekit-uvue/static/pusher-audience-follow.png'
+const followedIcon = '/uni_modules/livekit-uvue/static/pusher-audience-followed.png'
+const muteIcon = '/uni_modules/livekit-uvue/static/pusher-audience-mute.png'
+const removeIcon = '/uni_modules/livekit-uvue/static/pusher-audience-remove.png'
+
+const isFollowed: Ref<boolean> = ref<boolean>(false)
+const pendingMute: Ref<boolean | null> = ref<boolean | null>(null)
+const pendingAction: Ref<string | null> = ref<string | null>(null)
+let hasSeenAudience = false
+
+const isVisible = computed<boolean>({
+  get: (): boolean => props.modelValue,
+  set: (val: boolean) => {
+    emit('update:modelValue', val)
+  },
+} as WritableComputedOptions<boolean>)
+
+const isBusy = computed<boolean>((): boolean => pendingAction.value != null)
+
+const currentUserID = (): string | null => {
+  const u = props.userInfo
+  if (u == null) return null
+  const id = (u as LiveUserInfoParam).userID ?? ''
+  return id.length > 0 ? id : null
+}
+
+const userName = computed<string>((): string => {
+  const u = props.userInfo
+  if (u == null) return ''
+  const user = u as LiveUserInfoParam
+  const name = user.userName ?? ''
+  if (name.length > 0) return name
+  return user.userID ?? ''
+})
+
+const mutedByList = computed<boolean>((): boolean => {
+  const uid = currentUserID()
+  if (uid == null) return false
+  const list = messageBannedUserList.value
+  for (let i = 0; i < list.length; i++) {
+    if ((list[i].userID ?? '') == uid) return true
+  }
+  return false
+})
+
+const isMuted = computed<boolean>((): boolean => {
+  return pendingMute.value == null ? mutedByList.value : pendingMute.value!
+})
+
+const itemStateStyle = (key: string): string => {
+  if (key == 'follow') return isBusy.value ? 'opacity: 0.46;' : ''
+  return pendingAction.value == key ? 'opacity: 0.46;' : ''
+}
+
+const resetPending = (): void => {
+  pendingMute.value = null
+  pendingAction.value = null
+}
+
+watch((): string | null => currentUserID(), () => {
+  resetPending()
+})
+
+watch((): boolean => props.modelValue, (val: boolean) => {
+  if (val) {
+    isFollowed.value = isUserFollowed(currentUserID())
+    resetPending()
+  } else {
+    hasSeenAudience = false
+  }
+})
+
+watch(mutedByList, () => {
+  resetPending()
+})
+
+const checkPresence = (): void => {
+  if (!props.modelValue) return
+  const uid = currentUserID()
+  if (uid == null || uid.length == 0) return
+  const list = audienceList.value
+  if (list.length > 0) {
+    hasSeenAudience = true
+    let found = false
+    for (let i = 0; i < list.length; i++) {
+      if ((list[i].userID ?? '') == uid) {
+        found = true
+        break
+      }
+    }
+    if (!found) isVisible.value = false
+    return
+  }
+  if (hasSeenAudience) isVisible.value = false
+}
+
+watch(audienceList, () => {
+  checkPresence()
+}, { deep: true })
+
+const parseNested = (obj: UTSJSONObject, key: string): UTSJSONObject | null => {
+  const v = obj.get(key)
+  if (v == null) return null
+  if (v instanceof UTSJSONObject) return v as UTSJSONObject
+  if (typeof v == 'string') return safeParseObject(v as string)
+  return null
+}
+
+const parseLeftUserID = (eventData: string): string => {
+  const root = safeParseObject(eventData)
+  let user = parseNested(root, 'audience')
+  if (user == null) user = parseNested(root, 'userInfo')
+  if (user == null) user = root
+  const id = getStringOr(user!, 'userID', '')
+  if (id.length > 0) return id
+  return getStringOr(user!, 'userId', '')
+}
+
+const handleAudienceLeft = (eventData: string): void => {
+  const uid = currentUserID()
+  if (uid == null || !props.modelValue) return
+  if (parseLeftUserID(eventData) == uid) {
+    isVisible.value = false
+  }
+}
+
+onMounted(() => {
+  addAudienceListener(props.liveID, 'handleAudienceLeft', handleAudienceLeft)
+})
+
+onUnmounted(() => {
+  removeAudienceListener(props.liveID, 'handleAudienceLeft', handleAudienceLeft)
+})
+
+const handleFollowTap = (): void => {
+  const uid = currentUserID()
+  if (uid == null || uid.length == 0 || isBusy.value) return
+  isFollowed.value = toggleUserFollowed(uid)
+}
+
+const handleMuteTap = (): void => {
+  const uid = currentUserID()
+  if (uid == null || uid.length == 0 || isBusy.value) return
+  const next = !isMuted.value
+  pendingMute.value = next
+  pendingAction.value = 'mute'
+  disableSendMessage({
+    liveID: props.liveID,
+    userID: uid,
+    isDisable: next,
+    success: () => {
+      showLiveToast(t(next ? 'al.mutedToast' : 'al.unmutedToast', { name: userName.value }))
+      isVisible.value = false
+    },
+    fail: (_code: number, _msg: string) => {
+      resetPending()
+    },
+  } as DisableSendMessageOptions)
+}
+
+const handleKickTap = (): void => {
+  const uid = currentUserID()
+  if (uid == null || uid.length == 0 || isBusy.value) return
+  const name = userName.value
+  pendingAction.value = 'remove'
+  kickUserOutOfRoom({
+    liveID: props.liveID,
+    userID: uid,
+    success: () => {
+      isVisible.value = false
+      showLiveToast(t('al.kickedOut', { name: name }))
+    },
+    fail: (errCode: number, errMsg: string) => {
+      resetPending()
+      console.error('kickUserOutOfRoom fail errCode: ' + errCode.toString() + ', errMsg: ' + errMsg)
+    },
+  } as KickUserOutOfRoomOptions)
+}
+</script>
+
+<style>
+.host-viewer-manage-title {
+  width: 686rpx;
+  margin-top: 20rpx;
+  font-size: 30rpx;
+  font-weight: 600;
+  color: rgba(255, 255, 255, 0.94);
+  text-align: center;
+  lines: 1;
+  overflow: hidden;
+}
+
+.host-viewer-manage-row {
+  width: 686rpx;
+  flex-direction: row;
+  margin-top: 62rpx;
+}
+
+.host-viewer-manage-item {
+  width: 228rpx;
+  flex-direction: column;
+  align-items: center;
+}
+
+.host-viewer-manage-icon {
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 44rpx;
+  background-color: rgba(255, 255, 255, 0.08);
+  align-items: center;
+  justify-content: center;
+}
+
+.host-viewer-manage-icon-image {
+  width: 44rpx;
+  height: 44rpx;
+}
+
+.host-viewer-manage-icon-image.is-remove {
+  width: 42rpx;
+  height: 42rpx;
+}
+
+.host-viewer-manage-item-title {
+  margin-top: 16rpx;
+  width: 228rpx;
+  font-size: 24rpx;
+  color: rgba(255, 255, 255, 0.66);
+  text-align: center;
+  lines: 2;
+  overflow: hidden;
+}
+</style>
