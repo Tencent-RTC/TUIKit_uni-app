@@ -1,0 +1,255 @@
+<template>
+  <view
+    v-if="enabled"
+    class="btn-bg"
+    :style="{ transform: 'scale(' + scaleOf('coguest').toString() + ')' }"
+    @touchstart="onPressStart"
+    @touchend="onPressEnd"
+    @touchcancel="onPressCancel"
+  >
+    <MicWave v-if="isOnSeat" />
+    <image
+      v-else
+      :key="iconKey"
+      class="btn-icon co-mic-icon"
+      src="/uni_modules/livekit-uvue/static/icon/co-guest-manage.png"
+      mode="aspectFit"
+    />
+  </view>
+  <CoGuestingPanel
+    :visible="coGuestingPanelVisible"
+    @update:visible="setCoGuestingPanelVisible"
+    :liveID="liveID"
+    @requestSettings="openConnectedSettings"
+    @end="handleDisconnected"
+    @tip="handleTip"
+  />
+  <RequestingPanel
+    ref="requestingPanelRef"
+    :visible="requestingPanelVisible"
+    @update:visible="setRequestingPanelVisible"
+    :liveID="liveID"
+    @requestSettings="openPreviewSettings"
+    @accepted="handleApplicationAccepted"
+  />
+  <SettingsPanel
+    :visible="settingsPanelVisible"
+    @update:visible="setSettingsPanelVisible"
+    :mode="settingsMode"
+    @apply="handleSettingsApply"
+    @back="handleSettingsBack"
+    @dismiss="handleSettingsDismiss"
+  />
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onUnmounted, Ref } from 'vue'
+import CoGuestingPanel from '../CoGuestingPanel/index.uvue'
+import RequestingPanel from '../RequestingPanel/index.uvue'
+import SettingsPanel from '../SettingsPanel/index.uvue'
+import { useCoGuestPanelFlow } from '../useCoGuestPanelFlow'
+import MicWave from './MicWave/index.uvue'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import { useLiveSeatState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSeatState'
+import { useCoGuestState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/CoGuestState'
+import { useCoHostState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/CoHostState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { SeatUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+import { t, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { localGuest, resetLocalGuest, GuestStatus } from '@/uni_modules/livekit-uvue/utils/localGuest'
+import { usePressScale } from '@/uni_modules/livekit-uvue/utils/usePressScale'
+import { ADMIN_DEVICE_EVENT_KEYS } from '@/uni_modules/livekit-uvue/components/Player/constants/index'
+import { zhCN, en } from '@/uni_modules/livekit-uvue/components/Common/Coguest/locales/index'
+
+type AdminListener = {
+  event: string
+  handler: (eventData: string) => void
+}
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    liveID?: string
+    enabled?: boolean
+  }>(),
+  {
+    liveID: '',
+    enabled: true,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'busy', value: boolean): void
+}>()
+
+const ps = usePressScale()
+const scaleOf = ps.scaleOf
+
+const COGUEST_ICON_KEY = 0
+const iconKey: Ref<number> = ref<number>(COGUEST_ICON_KEY)
+onMounted(() => {
+  // #ifdef APP-HARMONY
+  iconKey.value++
+  // #endif
+})
+
+let handleTap: () => void = (): void => {}
+const idOfUser = (id: string | null): string => (id != null ? (id as string) : '')
+
+const onPressStart = (): void => {
+  ps.pressStart('coguest')
+}
+const onPressEnd = (): void => {
+  ps.tapEnd('coguest', (): void => {
+    handleTap()
+  })
+}
+const onPressCancel = (): void => {
+  ps.pressEnd('coguest')
+}
+
+const loginState = useLoginState()
+const loginUserInfo = loginState.loginUserInfo
+const seatState = useLiveSeatState(props.liveID)
+const addLiveSeatEventListener = seatState.addLiveSeatEventListener
+const removeLiveSeatEventListener = seatState.removeLiveSeatEventListener
+const coGuestState = useCoGuestState(props.liveID)
+const connected = coGuestState.connected
+const coHostState = useCoHostState(props.liveID)
+const hostConnected = coHostState.connected
+
+// 非 easycom 组件无法用具体类型做 ref，统一用 ComponentPublicInstance + $callMethod 调用 defineExpose 的方法
+const requestingPanelRef = ref<ComponentPublicInstance | null>(null)
+
+const selfID = computed<string>((): string => {
+  const u = loginUserInfo.value
+  if (u == null) return ''
+  const id = u!.userID
+  return id != null ? (id as string) : ''
+})
+
+const isOnSeat = computed<boolean>((): boolean => localGuest.status == GuestStatus.CONNECTED)
+const isCoHosting = computed<boolean>((): boolean => hostConnected.value.length > 0)
+
+resetLocalGuest()
+
+const panelFlow = useCoGuestPanelFlow({
+  canRequest: (): boolean => props.enabled && !isCoHosting.value && !isOnSeat.value,
+  canControl: (): boolean => props.enabled && isOnSeat.value,
+  enabled: (): boolean => props.enabled,
+  liveID: (): string => props.liveID,
+  onSeat: (): boolean => isOnSeat.value,
+})
+const requestingPanelVisible = panelFlow.requestingVisible
+const coGuestingPanelVisible = panelFlow.coGuestingVisible
+const settingsPanelVisible = panelFlow.settingsVisible
+const setRequestingPanelVisible = panelFlow.setRequestingVisible
+const setCoGuestingPanelVisible = panelFlow.setCoGuestingVisible
+const setSettingsPanelVisible = panelFlow.setSettingsVisible
+const settingsMode = panelFlow.settingsMode
+const isPanelBusy = panelFlow.busy
+const openRequestingPanel = panelFlow.showRequesting
+const openCoGuestingPanel = panelFlow.showCoGuesting
+const openPreviewSettings = panelFlow.showPreviewSettings
+const handleSettingsBack = panelFlow.backFromSettings
+const handleSettingsDismiss = panelFlow.dismissSettings
+
+const handleTip = (message: string): void => {
+  showLiveToast(message)
+}
+
+handleTap = (): void => {
+  if (isOnSeat.value) openCoGuestingPanel()
+  else openRequestingPanel()
+}
+
+const openConnectedSettings = (): void => {
+  if (!props.enabled || !isOnSeat.value) return
+  panelFlow.showConnectedSettings()
+}
+
+const handleSettingsApply = (): void => {
+  if (!props.enabled || isOnSeat.value || settingsMode.value != 'preview') return
+  const panel = requestingPanelRef.value
+  if (panel == null || !panelFlow.confirmPreviewSettings()) return
+  panel!.$callMethod('applyForSeat', true)
+}
+
+const handleApplicationAccepted = (): void => {
+  panelFlow.closeAll()
+}
+
+const handleDisconnected = (): void => {
+  localGuest.status = GuestStatus.IDLE
+  panelFlow.closeConnected()
+}
+
+watch(
+  connected,
+  (list: SeatUserInfoParam[]) => {
+    let isSelfOnSeat = false
+    for (let i = 0; i < list.length; i++) {
+      if (idOfUser(list[i].userID) == selfID.value && selfID.value.length > 0) {
+        isSelfOnSeat = true
+        break
+      }
+    }
+    if (!isSelfOnSeat) {
+      if (localGuest.status == GuestStatus.CONNECTED) handleDisconnected()
+    } else if (localGuest.status == GuestStatus.IDLE) localGuest.status = GuestStatus.CONNECTED
+  },
+  { deep: true, immediate: true } as WatchOptions
+)
+
+watch(isPanelBusy, (busy: boolean) => {
+  emit('busy', busy)
+})
+
+const adminEventListeners: AdminListener[] = []
+ADMIN_DEVICE_EVENT_KEYS.forEach((pair: string[]) => {
+  const event = pair[0]
+  const key = pair[1]
+  const handler = (_eventData: string): void => {
+    showLiveToast(t(key))
+  }
+  adminEventListeners.push({ event: event, handler: handler } as AdminListener)
+})
+
+onMounted(() => {
+  adminEventListeners.forEach((l: AdminListener) => {
+    addLiveSeatEventListener(props.liveID, l.event, l.handler)
+  })
+})
+
+onUnmounted(() => {
+  adminEventListeners.forEach((l: AdminListener) => {
+    removeLiveSeatEventListener(props.liveID, l.event, l.handler)
+  })
+  emit('busy', false)
+})
+</script>
+
+<style>
+/* 对齐 iOS LivingView 底栏按钮与设计稿：填充 #0A0A0F @ 18% */
+.btn-bg {
+  width: 72rpx;
+  height: 72rpx;
+  background-color: rgba(10, 10, 15, 0.18);
+  border-radius: 36rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.055);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition-property: transform;
+  transition-duration: 120ms;
+  transition-timing-function: ease;
+}
+
+.btn-icon {
+  width: 72rpx;
+  height: 72rpx;
+}
+</style>

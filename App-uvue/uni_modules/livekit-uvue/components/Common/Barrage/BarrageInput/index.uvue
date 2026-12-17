@@ -1,0 +1,405 @@
+<template>
+  <view v-show="isVisible">
+    <view class="comment-bar" :style="barStyle" @click.stop="onBarClick">
+      <view class="comment-cancel" @click.stop="close">
+        <text class="comment-cancel-text">×</text>
+      </view>
+      <input
+        ref="inputRef"
+        class="comment-input"
+        v-model="draft"
+        :maxlength="MAX_LENGTH"
+        :placeholder="placeholderText"
+        placeholder-class="comment-input-placeholder"
+        :adjust-position="false"
+        :focus="shouldFocus"
+        :cursor-spacing="0"
+        confirm-type="send"
+        @touchstart="handleTouchStart"
+        @touchend="handleTouchEnd"
+        @touchcancel="handleTouchEnd"
+        @click.stop="onBarClick"
+        @focus="handleFocus"
+        @blur="handleBlur"
+        @confirm="handleSubmit"
+      />
+      <view class="comment-send" @touchstart="handleSendTouchStart" @click.stop="handleSubmit">
+        <text class="comment-send-text">{{ sendText }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, onMounted, onUnmounted, watch, nextTick, Ref } from 'vue'
+import { t, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useBarrageState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/BarrageState'
+import { SendTextMessageOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/barrage'
+import { getCommentSendErrorMessage } from '@/uni_modules/livekit-uvue/utils/liveErrorHandler/index'
+import { getSafeBottomPx } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import {
+  clearBarrageInputTouched,
+  isBarrageInputTouchedRecently,
+  markBarrageInputTouched,
+  useBarrageInputCloseSignal,
+} from '../barrageLayout'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+    liveID?: string
+    hidden?: boolean
+  }>(),
+  {
+    modelValue: false,
+    liveID: '',
+    hidden: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+  (e: 'inputTopChange', topFromBottomPx: number): void
+}>()
+
+const MAX_LENGTH = 120
+const KEYBOARD_GAP_RPX = 24
+const KEYBOARD_GAP_PX = uni.rpx2px(KEYBOARD_GAP_RPX)
+// iOS 回调的键盘高度已覆盖底部安全区，再叠加会多出一段间距；Android 回调不含安全区，仍需补偿
+// #ifdef APP-IOS
+const KEYBOARD_SAFE_BOTTOM_PX: number = 0
+// #endif
+// #ifndef APP-IOS
+const KEYBOARD_SAFE_BOTTOM_PX: number = getSafeBottomPx()
+// #endif
+const BLUR_CLOSE_DELAY_MS = 300
+const FOCUS_RETRY_DELAYS_MS: number[] = [120, 300]
+const HIDE_KEYBOARD_RETRY_MS = 120
+
+const barrageState = useBarrageState(props.liveID)
+const sendTextMessage = barrageState.sendTextMessage
+const closeSignal = useBarrageInputCloseSignal()
+
+const isVisible = computed<boolean>({
+  get: (): boolean => props.modelValue,
+  set: (value: boolean) => {
+    emit('update:modelValue', value)
+  },
+} as WritableComputedOptions<boolean>)
+
+const inputRef = ref<UniInputElement | null>(null)
+const draft: Ref<string> = ref<string>('')
+const shouldFocus: Ref<boolean> = ref<boolean>(false)
+const isReady: Ref<boolean> = ref<boolean>(false)
+const isKeyboardShown: Ref<boolean> = ref<boolean>(false)
+const isInputFocused: Ref<boolean> = ref<boolean>(false)
+const isTouchingInput: Ref<boolean> = ref<boolean>(false)
+const liftPx: Ref<number> = ref<number>(0)
+let blurCloseTimer: number | null = null
+let focusTimers: number[] = []
+let keyboardListenerID: number | null = null
+let hideKeyboardTimer: number | null = null
+
+// 用 bottom 抬升而不是 transform：transform 只改绘制位置，命中区域仍留在屏幕底部的键盘遮挡区，
+// 会出现“点视觉上的输入框，实际点在面板外”从而失焦收键盘
+const HIDDEN_BAR_STYLE = 'left: -9999rpx; top: -9999rpx; width: 0rpx; height: 0rpx; opacity: 0; visibility: hidden;'
+
+const barStyle = computed<string>((): string => {
+  if (props.hidden) return HIDDEN_BAR_STYLE
+  return 'opacity: ' + (isReady.value ? '1' : '0') + '; bottom: ' + liftPx.value.toString() + 'px;'
+})
+
+const clearBlurCloseTimer = (): void => {
+  if (blurCloseTimer != null) {
+    clearTimeout(blurCloseTimer!)
+    blurCloseTimer = null
+  }
+}
+
+const clearFocusTimers = (): void => {
+  focusTimers.forEach((id: number) => {
+    clearTimeout(id)
+  })
+  focusTimers = []
+}
+
+// 仅用于面板打开时首次唤起键盘。输入框已经聚焦时绝不能调用：
+// :focus 由 true 置回 false 会让原生输入框失焦，表现为键盘收起再弹出
+const focusInput = (): void => {
+  clearFocusTimers()
+  if (isInputFocused.value) return
+  shouldFocus.value = false
+  nextTick(() => {
+    focusTimers.push(setTimeout(() => {
+      if (!isVisible.value) return
+      shouldFocus.value = true
+      const el = inputRef.value
+      if (el != null) el!.focus()
+      FOCUS_RETRY_DELAYS_MS.forEach((delay: number) => {
+        focusTimers.push(setTimeout(() => {
+          // 已经拿到焦点就不再补焦，避免对活跃输入框重复 focus 引起输入法闪烁
+          if (!isVisible.value || isInputFocused.value) return
+          const e2 = inputRef.value
+          if (e2 != null) e2!.focus()
+        }, delay))
+      })
+    }, 0))
+  })
+}
+
+const BAR_HEIGHT_RPX = 72
+const BAR_HEIGHT_PX = uni.rpx2px(BAR_HEIGHT_RPX)
+
+const notifyInputTop = (): void => {
+  if (!isVisible.value || !isReady.value) {
+    emit('inputTopChange', 0)
+    return
+  }
+  emit('inputTopChange', Math.round(liftPx.value + BAR_HEIGHT_PX))
+}
+
+const close = (): void => {
+  clearBlurCloseTimer()
+  clearFocusTimers()
+  isKeyboardShown.value = false
+  isInputFocused.value = false
+  isTouchingInput.value = false
+  clearBarrageInputTouched()
+  shouldFocus.value = false
+  isReady.value = false
+  liftPx.value = 0
+  isVisible.value = false
+  notifyInputTop()
+  const el = inputRef.value
+  if (el != null) el!.blur()
+  uni.hideKeyboard()
+  if (hideKeyboardTimer != null) clearTimeout(hideKeyboardTimer!)
+  hideKeyboardTimer = setTimeout(() => {
+    hideKeyboardTimer = null
+    if (isVisible.value) return
+    uni.hideKeyboard()
+  }, HIDE_KEYBOARD_RETRY_MS)
+}
+
+const isTouchingInputRecently = (): boolean => {
+  return isTouchingInput.value || isBarrageInputTouchedRecently()
+}
+
+// 长按唤出文本菜单、点击输入框或切换输入法时，焦点与键盘高度会短暂抖动，
+// 这里统一延迟确认：到期仍然没有键盘、手指也离开了输入框才真正收起面板。
+// 不看 isInputFocused：根容器的 uni.hideKeyboard() 只关键盘不触发 blur，
+// 焦点会一直保持 true，用它做条件会让面板卡在屏幕上收不掉
+const scheduleClose = (delayMs: number): void => {
+  clearBlurCloseTimer()
+  blurCloseTimer = setTimeout(() => {
+    blurCloseTimer = null
+    if (!isVisible.value) return
+    if (isKeyboardShown.value) return
+    if (isTouchingInputRecently()) {
+      if (liftPx.value != 0) {
+        liftPx.value = 0
+        notifyInputTop()
+      }
+      return
+    }
+    close()
+  }, delayMs)
+}
+
+const handleFocus = (): void => {
+  isInputFocused.value = true
+  isReady.value = true
+  clearBlurCloseTimer()
+}
+
+const handleBlur = (): void => {
+  isInputFocused.value = false
+  // 点输入条自身引发的失焦交给原生恢复，不做程序化 focus；其余失焦延迟复查后收起
+  if (isTouchingInputRecently()) return
+  scheduleClose(BLUR_CLOSE_DELAY_MS)
+}
+
+const handleTouchStart = (): void => {
+  isTouchingInput.value = true
+  markBarrageInputTouched()
+  clearBlurCloseTimer()
+}
+
+const handleTouchEnd = (): void => {
+  isTouchingInput.value = false
+  markBarrageInputTouched()
+  clearBlurCloseTimer()
+}
+
+// 发送按钮同样属于输入过程：标记后根容器不会收键盘，发送失败时面板和草稿都能留下
+const handleSendTouchStart = (): void => {
+  markBarrageInputTouched()
+  clearBlurCloseTimer()
+}
+
+// 输入条自行消费 click，避免冒泡到 Player / Pusher 根容器触发 uni.hideKeyboard 打断输入。
+// 根容器那层“点空白收键盘”的行为对本面板不适用：面板内的点击都属于输入过程
+const onBarClick = (): void => {}
+
+const applyKeyboardHeight = (height: number): void => {
+  if (height > 0) {
+    clearBlurCloseTimer()
+    isKeyboardShown.value = true
+    isReady.value = true
+    liftPx.value = height + KEYBOARD_SAFE_BOTTOM_PX + KEYBOARD_GAP_PX
+    notifyInputTop()
+    return
+  }
+  if (!isKeyboardShown.value) return
+  isKeyboardShown.value = false
+  if (!isVisible.value) return
+  // 点输入条引起的键盘抖动不收面板
+  if (isTouchingInputRecently()) return
+  // 其余情况（点视频区域、系统收起键盘）立即收起，与键盘同步消失，不留延迟
+  close()
+}
+
+const placeholderText = computed<string>((): string => t('morePanel.commentPlaceholder'))
+const sendText = computed<string>((): string => t('morePanel.send'))
+
+const handleSubmit = (): void => {
+  const content = draft.value.trim()
+  if (content.length == 0) return
+  sendTextMessage({
+    liveID: props.liveID,
+    text: content,
+    success: () => {
+      draft.value = ''
+      close()
+    },
+    fail: (code: number, msg: string) => {
+      console.error('sendTextMessage fail code: ' + code.toString() + ', msg: ' + msg)
+      showLiveToast(getCommentSendErrorMessage(code))
+      close()
+    },
+  } as SendTextMessageOptions)
+}
+
+watch(
+  (): boolean => props.modelValue,
+  (visible: boolean) => {
+    isReady.value = false
+    clearBlurCloseTimer()
+    if (visible) {
+      // 打开时焦点一定还没建立，先归零再唤起，否则 focusInput 的已聚焦守卫会挡掉首次聚焦
+      isInputFocused.value = false
+      isKeyboardShown.value = false
+      isTouchingInput.value = false
+      clearBarrageInputTouched()
+      nextTick(() => { focusInput() })
+    } else {
+      clearFocusTimers()
+      shouldFocus.value = false
+      isInputFocused.value = false
+      isKeyboardShown.value = false
+      isTouchingInput.value = false
+      clearBarrageInputTouched()
+      liftPx.value = 0
+    }
+  }
+)
+
+// 根容器点空白处时同步收起：不等键盘高度回调，避免 iOS 上输入条比键盘晚一个收起动画
+watch(
+  (): number => closeSignal.value,
+  () => {
+    if (isVisible.value) close()
+  }
+)
+
+const onKeyboardHeightChange = (res: OnKeyboardHeightChangeCallbackResult): void => {
+  applyKeyboardHeight(res.height)
+}
+
+onMounted(() => {
+  keyboardListenerID = uni.onKeyboardHeightChange(onKeyboardHeightChange)
+})
+
+onUnmounted(() => {
+  // 必须传监听器 id：不传参会移除包括父组件在内的所有键盘监听
+  uni.offKeyboardHeightChange(keyboardListenerID)
+  keyboardListenerID = null
+  clearBlurCloseTimer()
+  clearFocusTimers()
+  if (hideKeyboardTimer != null) {
+    clearTimeout(hideKeyboardTimer!)
+    hideKeyboardTimer = null
+  }
+  uni.hideKeyboard()
+})
+</script>
+
+<style>
+
+.comment-bar {
+  position: fixed;
+  left: 24rpx;
+  right: 24rpx;
+  bottom: 0;
+  height: 72rpx;
+  flex-direction: row;
+  align-items: center;
+  padding: 0 12rpx;
+  border-width: 1rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.08);
+  border-radius: 36rpx;
+  background-color: rgba(12, 13, 18, 0.88);
+  z-index: 900;
+  transition-property: bottom;
+  transition-duration: 160ms;
+  transition-timing-function: ease-out;
+}
+
+.comment-cancel {
+  width: 48rpx;
+  height: 48rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.comment-cancel-text {
+  color: rgba(255, 255, 255, 0.58);
+  font-size: 40rpx;
+  line-height: 44rpx;
+}
+
+.comment-input {
+  flex: 1;
+  height: 70rpx;
+  color: #FFFFFF;
+  font-size: 26rpx;
+  font-weight: 600;
+  padding-left: 8rpx;
+  padding-right: 8rpx;
+}
+
+.comment-input-placeholder {
+  font-size: 26rpx;
+  color: rgba(255, 255, 255, 0.4);
+}
+
+.comment-send {
+  height: 56rpx;
+  padding: 0 28rpx;
+  border-radius: 28rpx;
+  background-image: linear-gradient(135deg, #4A9EFF, #1C66E5);
+  justify-content: center;
+  align-items: center;
+}
+
+.comment-send-text {
+  color: #FFFFFF;
+  font-size: 24rpx;
+  font-weight: 600;
+}
+</style>

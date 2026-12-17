@@ -1,0 +1,158 @@
+<template>
+  <Drawer
+    v-model="isVisible"
+    :height="DRAWER_HEIGHT"
+    :overlayOpacity="0.4"
+    bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+    :bgImageHeight="DRAWER_HEIGHT"
+    padding="0 40rpx 60rpx 40rpx"
+    :showHandle="true"
+  >
+    <view class="profile-body">
+      <view class="profile-avatar-wrap">
+        <image class="profile-avatar" :src="avatarSrc" mode="aspectFill" @error="handleAvatarError" />
+      </view>
+      <text class="profile-name" :numberOfLines="1">{{ displayName }}</text>
+      <view :class="['profile-follow', isFollowing ? 'is-following' : '']" @tap="handleFollowTap">
+        <text :class="['profile-follow-text', isFollowing ? 'is-following-text' : '']">{{ isFollowing ? tt('al.followed') : tt('al.follow') }}</text>
+      </view>
+    </view>
+  </Drawer>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, Ref } from 'vue'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import { t, tt, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { DEFAULT_AVATAR } from '@/uni_modules/livekit-uvue/constants/index'
+import { isUserFollowed, toggleUserFollowed } from '@/uni_modules/livekit-uvue/utils/followStore'
+import { LiveUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { zhCN, en } from '../locales/index'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+    userInfo?: LiveUserInfoParam | null
+  }>(),
+  {
+    modelValue: false,
+    userInfo: null,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+}>()
+
+const DRAWER_HEIGHT = 460
+const isAvatarFailed: Ref<boolean> = ref<boolean>(false)
+const isFollowing: Ref<boolean> = ref<boolean>(false)
+
+const isVisible = computed<boolean>({
+  get: (): boolean => props.modelValue,
+  set: (val: boolean) => {
+    emit('update:modelValue', val)
+  },
+} as WritableComputedOptions<boolean>)
+
+const currentUserID = (): string | null => {
+  const u = props.userInfo
+  if (u == null) return null
+  const id = (u as LiveUserInfoParam).userID ?? ''
+  return id.length > 0 ? id : null
+}
+
+const displayName = computed<string>((): string => {
+  const u = props.userInfo
+  if (u == null) return ''
+  const user = u as LiveUserInfoParam
+  const name = user.userName ?? ''
+  if (name.length > 0) return name
+  return user.userID ?? ''
+})
+
+const avatarSrc = computed<string>((): string => {
+  if (isAvatarFailed.value) return DEFAULT_AVATAR
+  const u = props.userInfo
+  if (u == null) return DEFAULT_AVATAR
+  const url = (u as LiveUserInfoParam).avatarURL ?? ''
+  return url.length > 0 ? url : DEFAULT_AVATAR
+})
+
+watch((): string | null => currentUserID(), () => {
+  isAvatarFailed.value = false
+})
+
+watch((): boolean => props.modelValue, (val: boolean) => {
+  if (val) isFollowing.value = isUserFollowed(currentUserID())
+})
+
+const handleAvatarError = (): void => {
+  isAvatarFailed.value = true
+}
+
+const handleFollowTap = (): void => {
+  const uid = currentUserID()
+  if (uid == null || uid.length == 0) return
+  isFollowing.value = toggleUserFollowed(uid)
+}
+</script>
+
+<style>
+.profile-body {
+  flex-direction: column;
+  align-items: center;
+  padding-top: 20rpx;
+}
+
+.profile-avatar-wrap {
+  width: 128rpx;
+  height: 128rpx;
+  border-radius: 64rpx;
+  overflow: hidden;
+  margin-bottom: 24rpx;
+}
+
+.profile-avatar {
+  width: 128rpx;
+  height: 128rpx;
+  border-radius: 64rpx;
+}
+
+.profile-name {
+  color: #FFFFFF;
+  font-size: 34rpx;
+  font-weight: 600;
+  lines: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-bottom: 48rpx;
+  max-width: 560rpx;
+  text-align: center;
+}
+
+.profile-follow {
+  width: 560rpx;
+  height: 88rpx;
+  border-radius: 44rpx;
+  background-color: #396cff;
+  justify-content: center;
+  align-items: center;
+}
+
+.profile-follow.is-following {
+  background-color: rgba(255, 255, 255, 0.12);
+}
+
+.profile-follow-text {
+  color: #FFFFFF;
+  font-size: 30rpx;
+  font-weight: 600;
+}
+
+.profile-follow-text.is-following-text {
+  color: rgba(255, 255, 255, 0.7);
+}
+</style>

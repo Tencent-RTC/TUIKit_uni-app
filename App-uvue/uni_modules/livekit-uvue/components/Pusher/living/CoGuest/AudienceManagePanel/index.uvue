@@ -1,0 +1,262 @@
+<template>
+  <Drawer
+    v-model="isVisible"
+    :height="300"
+    :overlayOpacity="0.4"
+    :zIndex="3200"
+    :showHandle="true"
+    bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+    :bgImageHeight="400"
+    padding="0 40rpx 0 40rpx"
+    :useSafeBottom="true"
+  >
+    <text class="manage-title">{{ panelTitle }}</text>
+    <view class="manage-actions">
+      <view class="manage-action" @tap="onMicToggleTap">
+        <image class="manage-action-icon" :src="isGuestMicOn ? MIC_ON_ICON : MIC_OFF_ICON" mode="aspectFit" />
+        <text class="manage-action-label">{{ isGuestMicOn ? tt('anchor.muteGuestMic') : tt('anchor.unmuteGuestMic') }}</text>
+      </view>
+      <view class="manage-action" @tap="onDisconnectGuestTap">
+        <image class="manage-action-icon" :src="DISCONNECT_ICON" mode="aspectFit" />
+        <text class="manage-action-label is-danger">{{ tt('anchor.disconnectGuest') }}</text>
+      </view>
+    </view>
+  </Drawer>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch, Ref } from 'vue'
+import { t, registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import { DeviceStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { useLiveSeatState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSeatState'
+import { SeatInfo, DeviceControlPolicy, OpenRemoteMicrophoneOptions, CloseRemoteMicrophoneOptions, KickUserOutOfSeatOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+import { StageManageUser } from '@/uni_modules/livekit-uvue/components/Pusher/types'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const MIC_ON_ICON = '/uni_modules/livekit-uvue/static/coguest-action-mic.png'
+const MIC_OFF_ICON = '/uni_modules/livekit-uvue/static/coguest-action-mic-off.png'
+const DISCONNECT_ICON = '/uni_modules/livekit-uvue/static/coguest-action-disconnect.png'
+
+const TOAST_NAME_MAX_CHARS = 8
+
+const props = withDefaults(
+  defineProps<{
+    liveID?: string
+    modelValue?: boolean
+    userInfo?: StageManageUser | null
+  }>(),
+  {
+    liveID: '',
+    modelValue: false,
+    userInfo: null,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+}>()
+
+const seatState = useLiveSeatState(props.liveID)
+const seatList = seatState.seatList
+const openRemoteMicrophone = seatState.openRemoteMicrophone
+const closeRemoteMicrophone = seatState.closeRemoteMicrophone
+const kickUserOutOfSeat = seatState.kickUserOutOfSeat
+
+const isRequesting: Ref<boolean> = ref<boolean>(false)
+
+const isVisible = computed<boolean>({
+  get: (): boolean => props.modelValue,
+  set: (visible: boolean) => {
+    emit('update:modelValue', visible)
+  },
+} as WritableComputedOptions<boolean>)
+
+const targetUser = computed<StageManageUser | null>((): StageManageUser | null => {
+  return props.userInfo == null ? null : (props.userInfo as StageManageUser)
+})
+
+const targetUserID = computed<string>((): string => {
+  const user = targetUser.value
+  return user != null ? user!.userID : ''
+})
+
+const targetDisplayName = computed<string>((): string => {
+  const user = targetUser.value
+  if (user == null) return ''
+  const userName = user!.userName
+  return userName.length > 0 ? userName : user!.userID
+})
+
+const panelTitle = computed<string>((): string => {
+  const params: UTSJSONObject = { name: targetDisplayName.value }
+  return t('anchor.manageUserTitle', params)
+})
+
+const targetSeat = computed<SeatInfo | null>((): SeatInfo | null => {
+  const seats = seatList.value
+  const userID = targetUserID.value
+  for (let i = 0; i < seats.length; i++) {
+    if ((seats[i].userInfo.userID ?? '') == userID) return seats[i]
+  }
+  return null
+})
+
+const isMicUnlocked = computed<boolean>((): boolean => {
+  const seat = targetSeat.value
+  if (seat == null) return true
+  return seat!.userInfo.allowOpenMicrophone ?? true
+})
+
+const isGuestMicOn = computed<boolean>((): boolean => {
+  const seat = targetSeat.value
+  if (seat == null) return false
+  return isMicUnlocked.value && seat!.userInfo.microphoneStatus == DeviceStatusValue.ON
+})
+
+const toastDisplayName = computed<string>((): string => {
+  const nameParts = targetDisplayName.value.split(' ')
+  const validParts: string[] = []
+  for (let i = 0; i < nameParts.length; i++) {
+    if (nameParts[i].length > 0) validParts.push(nameParts[i])
+  }
+  let shortName = validParts.join(' ')
+  if (shortName.length > TOAST_NAME_MAX_CHARS) shortName = shortName.slice(0, TOAST_NAME_MAX_CHARS) + '…'
+  return shortName
+})
+
+const closePanelIfTargetLeftSeat = (): void => {
+  if (!isVisible.value || targetUserID.value.length == 0) return
+  if (targetSeat.value == null) isVisible.value = false
+}
+
+watch(seatList, () => {
+  closePanelIfTargetLeftSeat()
+})
+
+watch(isVisible, (visible: boolean) => {
+  if (visible) isRequesting.value = false
+  else closePanelIfTargetLeftSeat()
+})
+
+const onMicToggleTap = (): void => {
+  const userID = targetUserID.value
+  if (userID.length == 0 || isRequesting.value) return
+  isRequesting.value = true
+
+  if (isMicUnlocked.value && !isGuestMicOn.value) {
+    isRequesting.value = false
+    showLiveToast(t('anchor.guestMicManualOpen'))
+    return
+  }
+
+  const nameParams: UTSJSONObject = { name: toastDisplayName.value }
+  const toastMessage = isMicUnlocked.value
+    ? t('anchor.guestMicClosed', nameParams)
+    : t('anchor.guestMicUnlocked', nameParams)
+
+  const onSuccess = () => {
+    isVisible.value = false
+    isRequesting.value = false
+    showLiveToast(toastMessage)
+  }
+  const onFail = () => {
+    isRequesting.value = false
+  }
+
+  if (isMicUnlocked.value) {
+    closeRemoteMicrophone({
+      liveID: props.liveID,
+      userID: userID,
+      success: onSuccess,
+      fail: (_errCode: number, _errMsg: string) => {
+        onFail()
+      },
+    } as CloseRemoteMicrophoneOptions)
+  } else {
+    openRemoteMicrophone({
+      liveID: props.liveID,
+      userID: userID,
+      policy: DeviceControlPolicy.UNLOCK_ONLY,
+      success: onSuccess,
+      fail: (_errCode: number, _errMsg: string) => {
+        onFail()
+      },
+    } as OpenRemoteMicrophoneOptions)
+  }
+}
+
+const onDisconnectGuestTap = (): void => {
+  const userID = targetUserID.value
+  if (userID.length == 0 || isRequesting.value) return
+  isRequesting.value = true
+  kickUserOutOfSeat({
+    liveID: props.liveID,
+    userID: userID,
+    success: () => {
+      isVisible.value = false
+      isRequesting.value = false
+    },
+    fail: (_errCode: number, _errMsg: string) => {
+      isRequesting.value = false
+    },
+  } as KickUserOutOfSeatOptions)
+}
+</script>
+
+<style>
+.manage-title {
+  width: 670rpx;
+  height: 44rpx;
+  line-height: 44rpx;
+  text-align: center;
+  color: #FFFFFF;
+  font-size: 32rpx;
+  font-weight: 600;
+  lines: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.manage-actions {
+  width: 400rpx;
+  height: 144rpx;
+  margin-top: 42rpx;
+  align-self: center;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: flex-start;
+}
+
+.manage-action {
+  width: 160rpx;
+  flex-direction: column;
+  align-items: center;
+}
+
+.manage-action-icon {
+  width: 88rpx;
+  height: 88rpx;
+  align-self: center;
+}
+
+.manage-action-label {
+  margin-top: 14rpx;
+  height: 32rpx;
+  line-height: 32rpx;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 22rpx;
+  font-weight: 400;
+  lines: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.manage-action-label.is-danger {
+  color: #ff9095;
+}
+</style>

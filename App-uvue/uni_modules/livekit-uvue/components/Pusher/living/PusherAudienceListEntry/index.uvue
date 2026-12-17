@@ -1,0 +1,273 @@
+<template>
+  <view>
+    <view class="audience-list-entry" @tap="onAudienceListTap">
+      <view class="participant-avatars" :style="avatarsStyle">
+        <view
+          class="participant-avatar-wrap"
+          v-for="item in avatarItems"
+          :key="getAudienceKey(item.audience, item.index)"
+          :style="avatarWrapStyle(item.index)"
+        >
+          <image class="participant-avatar" :src="getAvatarURL(item.audience.user)" mode="aspectFill" @error="onAvatarLoadError(item.audience.user)" />
+        </view>
+      </view>
+      <view class="participant-count">
+        <text class="count-text">{{ audienceCountText }}</text>
+      </view>
+    </view>
+    <LiveAudienceList v-model="isAudienceListVisible" :liveID="currentLiveID" @overlayActiveChange="onSubPanelActiveChange" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onUnmounted, Ref } from 'vue'
+import { t, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useGiftState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/GiftState'
+import { useLiveAudienceState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveAudienceState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { LiveUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { FetchAudienceListOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveAudience'
+import { DEFAULT_AVATAR } from '@/uni_modules/livekit-uvue/constants/index'
+import LiveAudienceList from '@/uni_modules/livekit-uvue/components/Common/Audience/LiveAudienceList/index.uvue'
+import { ScoredAudience } from '@/uni_modules/livekit-uvue/components/Pusher/types'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    liveID?: string
+  }>(),
+  {
+    liveID: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'overlayActiveChange', value: boolean): void
+}>()
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+
+const currentLiveID = computed<string>((): string => {
+  if (props.liveID.length > 0) return props.liveID
+  const live = currentLive.value
+  return live != null ? live!.liveID : ''
+})
+
+const audienceState = useLiveAudienceState(currentLiveID.value)
+const audienceList = audienceState.audienceList
+const audienceCount = audienceState.audienceCount
+const fetchAudienceList = audienceState.fetchAudienceList
+
+const giftState = useGiftState(currentLiveID.value)
+const addGiftListener = giftState.addGiftListener
+const removeGiftListener = giftState.removeGiftListener
+
+const TOP_AUDIENCE_COUNT = 3
+const failedAvatarUserIDs: Ref<Map<string, boolean>> = ref<Map<string, boolean>>(new Map<string, boolean>())
+const giftCoinsByUserID: Ref<Map<string, number>> = ref<Map<string, number>>(new Map<string, number>())
+
+const normalizeAvatarURL = (url: string): string => {
+  const trimmedURL = url.trim()
+  if (trimmedURL.length == 0 || trimmedURL == 'null' || trimmedURL == 'undefined') return DEFAULT_AVATAR
+  return trimmedURL
+}
+
+const getAvatarURL = (user: LiveUserInfoParam): string => {
+  const userID = user.userID ?? ''
+  if (userID.length > 0 && (failedAvatarUserIDs.value.get(userID) ?? false)) return DEFAULT_AVATAR
+  return normalizeAvatarURL(user.avatarURL ?? '')
+}
+
+const formatAudienceCount = (count: number): string => {
+  const safeCount = Math.max(0, Math.floor(count))
+  if (safeCount >= 100000) return '10' + t('common.wanUnit') + '+'
+  if (safeCount >= 10000) return Math.floor(safeCount / 10000).toString() + t('common.wanUnit') + '+'
+  return safeCount.toString()
+}
+
+const getAudienceKey = (audience: ScoredAudience, index: number): string => {
+  const userID = audience.user.userID ?? ''
+  return userID.length > 0 ? userID : index.toString()
+}
+
+const onAvatarLoadError = (user: LiveUserInfoParam): void => {
+  const userID = user.userID ?? ''
+  if (userID.length == 0 || (failedAvatarUserIDs.value.get(userID) ?? false)) return
+  const nextFailedUserIDs = new Map<string, boolean>(failedAvatarUserIDs.value)
+  nextFailedUserIDs.set(userID, true)
+  failedAvatarUserIDs.value = nextFailedUserIDs
+}
+
+const onReceiveGift = (event: string): void => {
+  let payload: UTSJSONObject | null = null
+  try {
+    payload = JSON.parse<UTSJSONObject>(event)
+  } catch (e) {
+    payload = null
+  }
+  if (payload == null) return
+
+  let gift = payload!.getJSON('gift')
+  if (gift == null) {
+    const giftText = payload!.getString('gift')
+    if (giftText != null && giftText!.length > 0) {
+      try {
+        gift = JSON.parse<UTSJSONObject>(giftText!)
+      } catch (e) {}
+    }
+  }
+  let sender = payload!.getJSON('sender')
+  if (sender == null) {
+    const senderText = payload!.getString('sender')
+    if (senderText != null && senderText!.length > 0) {
+      try {
+        sender = JSON.parse<UTSJSONObject>(senderText!)
+      } catch (e) {}
+    }
+  }
+  if (sender == null) return
+  const senderUserID = sender!.getString('userID') ?? ''
+  if (senderUserID.length == 0) return
+  const coins = gift != null ? (gift!.getNumber('coins') ?? 0) : 0
+  const giftCount = payload!.getNumber('count') ?? 1
+  const nextGiftCoins = new Map<string, number>(giftCoinsByUserID.value)
+  nextGiftCoins.set(senderUserID, (nextGiftCoins.get(senderUserID) ?? 0) + coins * giftCount)
+  giftCoinsByUserID.value = nextGiftCoins
+}
+
+const topAudienceList = computed<ScoredAudience[]>((): ScoredAudience[] => {
+  const scoredAudiences: ScoredAudience[] = []
+  const audiences = audienceList.value
+  for (let i = 0; i < audiences.length; i++) {
+    const user = audiences[i]
+    const userID = user.userID ?? ''
+    scoredAudiences.push({
+      user: user,
+      giftCoins: giftCoinsByUserID.value.get(userID) ?? 0,
+      joinOrder: i,
+    } as ScoredAudience)
+  }
+  scoredAudiences.sort((a: ScoredAudience, b: ScoredAudience): number => {
+    const coinsDiff = b.giftCoins - a.giftCoins
+    return coinsDiff != 0 ? coinsDiff : (a.joinOrder - b.joinOrder)
+  })
+  return scoredAudiences.slice(0, TOP_AUDIENCE_COUNT)
+})
+
+const audienceCountText = computed<string>((): string => formatAudienceCount(audienceCount.value))
+
+type AvatarItem = {
+  audience: ScoredAudience
+  index: number
+}
+
+// 头像交叉排布：头像直径 48rpx，相邻重叠 18rpx（对齐原生观众端 AudienceView：26dp 头像重叠 9dp）。
+// 用绝对定位按下标算 left，不依赖负 margin。
+const AVATAR_SLOT_RPX = 52
+const AVATAR_START_RPX = 4
+const AVATAR_DIAMETER_RPX = 48
+const AVATAR_OVERLAP_RPX = 18
+const AVATAR_STEP_RPX = AVATAR_DIAMETER_RPX - AVATAR_OVERLAP_RPX
+
+// 倒序渲染：后渲染的盖在先渲染的上面，让榜单靠前（靠左）的头像压在右侧头像之上，不依赖 z-index
+const avatarItems = computed<AvatarItem[]>((): AvatarItem[] => {
+  const list = topAudienceList.value
+  const items: AvatarItem[] = []
+  for (let i = list.length - 1; i >= 0; i--) {
+    items.push({ audience: list[i], index: i } as AvatarItem)
+  }
+  return items
+})
+
+const avatarsStyle = computed<string>((): string => {
+  const count = topAudienceList.value.length
+  const width = count > 0 ? AVATAR_START_RPX + (count - 1) * AVATAR_STEP_RPX + AVATAR_SLOT_RPX : 0
+  return 'width: ' + width.toString() + 'rpx;'
+})
+
+const avatarWrapStyle = (index: number): string => {
+  return 'left: ' + (AVATAR_START_RPX + index * AVATAR_STEP_RPX).toString() + 'rpx;'
+}
+
+const isAudienceListVisible: Ref<boolean> = ref<boolean>(false)
+const isSubPanelVisible: Ref<boolean> = ref<boolean>(false)
+
+const onAudienceListTap = (): void => {
+  isAudienceListVisible.value = true
+}
+
+const onSubPanelActiveChange = (active: boolean): void => {
+  isSubPanelVisible.value = active
+}
+
+watch((): boolean => isAudienceListVisible.value || isSubPanelVisible.value, (visible: boolean) => {
+  emit('overlayActiveChange', visible)
+})
+
+let listeningLiveID = ''
+
+onMounted(() => {
+  const liveID = currentLiveID.value
+  if (liveID.length == 0) return
+  fetchAudienceList({ liveID: liveID } as FetchAudienceListOptions)
+  addGiftListener(liveID, 'onReceiveGift', onReceiveGift)
+  listeningLiveID = liveID
+})
+
+// 必须移除：缺这段时每次进出直播间都会累积一个礼物监听，同一事件触发 N 次状态更新、N 倍 re-render，
+// 表现为进出几次后本组件的 tap 越来越难成立（与 BarrageList 的清理方式一致）。
+onUnmounted(() => {
+  if (listeningLiveID.length == 0) return
+  removeGiftListener(listeningLiveID, 'onReceiveGift', onReceiveGift)
+  listeningLiveID = ''
+})
+</script>
+
+<style>
+.audience-list-entry {
+  flex-direction: row;
+  align-items: center;
+}
+
+.participant-avatars {
+  position: relative;
+  height: 52rpx;
+}
+
+.participant-avatar-wrap {
+  position: absolute;
+  top: 0;
+  width: 52rpx;
+  height: 52rpx;
+  border-radius: 26rpx;
+  overflow: hidden;
+}
+
+.participant-avatar {
+  width: 48rpx;
+  height: 48rpx;
+  border-radius: 24rpx;
+}
+
+.participant-count {
+  height: 52rpx;
+  min-width: 52rpx;
+  border-radius: 26rpx;
+  background-color: rgba(10, 12, 18, 0.22);
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+  margin-left: 8rpx;
+}
+
+.count-text {
+  color: #FFFFFF;
+  font-size: 24rpx;
+  font-weight: 500;
+}
+</style>

@@ -1,0 +1,435 @@
+<template>
+  <view class="floating-combo-host" :style="hostStyle">
+    <view class="gift-combo" @touchstart="handlePressStart" @touchend="handlePressEnd" @touchcancel="handlePressEnd">
+      <view class="combo-ripple-layer">
+        <view
+          v-for="ripple in ripples"
+          :key="ripple.id"
+          class="combo-ripple"
+          :style="rippleStyle(ripple)"
+        ></view>
+      </view>
+      <view class="combo-ring">
+        <view class="combo-ring-track"></view>
+        <image class="combo-ring-img" src="/uni_modules/livekit-uvue/static/combo-ring.png" mode="scaleToFill" />
+        <view class="combo-ring-mask-right">
+          <view class="combo-ring-mask-fill combo-ring-mask-fill-right" :style="rightMaskStyle"></view>
+        </view>
+        <view class="combo-ring-mask-left">
+          <view class="combo-ring-mask-fill combo-ring-mask-fill-left" :style="leftMaskStyle"></view>
+        </view>
+        <view class="combo-core-ring"></view>
+        <view class="combo-face" :style="faceStyle">
+          <text class="combo-label">{{ tt('gift.comboPress') }}</text>
+          <text class="combo-label">{{ tt('gift.comboLabel') }}</text>
+        </view>
+      </view>
+      <view class="combo-count">
+        <text class="combo-count-text">{{ comboCount }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, Ref } from 'vue'
+import { useGiftState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/GiftState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { t, registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { GiftParam, SendGiftOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/gift'
+import { zhCN, en } from '../locales/index'
+import { GiftActionPayload } from '../interface'
+
+registerLocale(zhCN, en)
+
+type RippleItem = {
+  id: number
+  animate: boolean
+}
+
+const emit = defineEmits<{
+  (e: 'comboSend', payload: GiftActionPayload): void
+}>()
+
+const COMBO_DURATION_MS = 2000
+const HOLD_REPEAT_DELAY_MS = 300
+const HOLD_REPEAT_INTERVAL_MS = 300
+const COMBO_SEND_DEDUPE_MS = 100
+const SEND_FLUSH_INTERVAL_MS = 300
+const FRAME_INTERVAL_MS = 16
+const RING_EMPTY_DEG = -180
+const RIPPLE_START_DELAY_MS = 32
+const RIPPLE_DURATION_MS = 1200
+const RIPPLE_CLEAR_MS = 1300
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+const liveID = computed<string>((): string => {
+  const c = currentLive.value
+  return c != null ? c!.liveID : ''
+})
+const giftState = useGiftState(liveID.value)
+const sendGift = giftState.sendGift
+
+const isVisible: Ref<boolean> = ref<boolean>(false)
+const isPressing: Ref<boolean> = ref<boolean>(false)
+const currentGift: Ref<GiftParam | null> = ref<GiftParam | null>(null)
+const comboCount: Ref<number> = ref<number>(0)
+const ringRightDeg: Ref<number> = ref<number>(RING_EMPTY_DEG)
+const ringLeftDeg: Ref<number> = ref<number>(RING_EMPTY_DEG)
+const ripples: Ref<RippleItem[]> = ref<RippleItem[]>([] as RippleItem[])
+
+let rippleSeq = 0
+let comboExpireTimer = -1
+let comboTickTimer = -1
+let comboStartAt = 0
+let holdDelayTimer = -1
+let holdRepeatTimer = -1
+let lastComboSendAt = 0
+let queuedGiftID = ''
+let queuedCount = 0
+let flushTimer = -1
+let lastFlushAt = 0
+
+const hostStyle = computed<string>((): string => {
+  return 'visibility: ' + (isVisible.value ? 'visible' : 'hidden') + ';'
+})
+
+const rightMaskStyle = computed<string>((): string => 'transform: rotate(' + ringRightDeg.value.toString() + 'deg);')
+const leftMaskStyle = computed<string>((): string => 'transform: rotate(' + ringLeftDeg.value.toString() + 'deg);')
+const faceStyle = computed<string>((): string => {
+  return 'transform: scale(' + (isPressing.value ? '0.92' : '1') + '); transition-property: transform; transition-duration: 120ms; transition-timing-function: ease;'
+})
+
+const rippleStyle = (ripple: RippleItem): string => {
+  if (ripple.animate) {
+    return 'transform: scale(1.40); opacity: 0;'
+      + ' transition-property: transform, opacity;'
+      + ' transition-duration: ' + RIPPLE_DURATION_MS.toString() + 'ms;'
+      + ' transition-timing-function: cubic-bezier(0.16, 0.58, 0.3, 1);'
+  }
+  return 'transform: scale(0.96); opacity: 0.7;'
+}
+
+const spawnRipple = (): void => {
+  rippleSeq += 1
+  const id = rippleSeq
+  const list = ripples.value.slice()
+  list.push({ id, animate: false } as RippleItem)
+  ripples.value = list
+  setTimeout(() => {
+    const arr = ripples.value
+    for (let i = 0; i < arr.length; i++) {
+      if (arr[i].id == id) arr[i].animate = true
+    }
+    ripples.value = arr.slice()
+  }, RIPPLE_START_DELAY_MS)
+  setTimeout(() => {
+    ripples.value = ripples.value.filter((r: RippleItem): boolean => r.id != id)
+  }, RIPPLE_CLEAR_MS)
+}
+
+const flushQueuedGifts = (): void => {
+  if (flushTimer != -1) {
+    clearTimeout(flushTimer)
+    flushTimer = -1
+  }
+  const giftID = queuedGiftID
+  const count = queuedCount
+  queuedGiftID = ''
+  queuedCount = 0
+  if (count <= 0 || giftID.length == 0) return
+  lastFlushAt = Date.now()
+  sendGift({
+    liveID: liveID.value,
+    giftID: giftID,
+    count: count,
+    fail: (errCode: number, errMsg: string) => {
+      console.error('[FloatingGiftCombo] flush send fail giftID=' + giftID + ', count=' + count.toString() + ', code=' + errCode.toString() + ', msg=' + errMsg)
+    },
+  } as SendGiftOptions)
+}
+
+const queueGift = (gift: GiftParam): void => {
+  if (queuedGiftID.length > 0 && queuedGiftID != gift.giftID) flushQueuedGifts()
+  queuedGiftID = gift.giftID
+  queuedCount += 1
+  if (Date.now() - lastFlushAt >= SEND_FLUSH_INTERVAL_MS) {
+    flushQueuedGifts()
+  } else if (flushTimer == -1) {
+    flushTimer = setTimeout(flushQueuedGifts, SEND_FLUSH_INTERVAL_MS)
+  }
+}
+
+const stopHold = (): void => {
+  if (holdDelayTimer != -1) {
+    clearTimeout(holdDelayTimer)
+    holdDelayTimer = -1
+  }
+  if (holdRepeatTimer != -1) {
+    clearInterval(holdRepeatTimer)
+    holdRepeatTimer = -1
+  }
+}
+
+const stopCombo = (): void => {
+  flushQueuedGifts()
+  stopHold()
+  if (comboExpireTimer != -1) {
+    clearTimeout(comboExpireTimer)
+    comboExpireTimer = -1
+  }
+  if (comboTickTimer != -1) {
+    clearInterval(comboTickTimer)
+    comboTickTimer = -1
+  }
+  ringRightDeg.value = RING_EMPTY_DEG
+  ringLeftDeg.value = RING_EMPTY_DEG
+  isPressing.value = false
+  comboCount.value = 0
+  currentGift.value = null
+  ripples.value = [] as RippleItem[]
+  isVisible.value = false
+}
+
+const tickRing = (): void => {
+  if (!isVisible.value) {
+    if (comboTickTimer != -1) {
+      clearInterval(comboTickTimer)
+      comboTickTimer = -1
+    }
+    return
+  }
+  const progress = Math.min(1, (Date.now() - comboStartAt) / COMBO_DURATION_MS)
+  if (progress <= 0.5) {
+    ringRightDeg.value = RING_EMPTY_DEG * (1 - progress * 2)
+    ringLeftDeg.value = RING_EMPTY_DEG
+  } else {
+    ringRightDeg.value = 0
+    ringLeftDeg.value = RING_EMPTY_DEG * (1 - (progress - 0.5) * 2)
+  }
+  if (progress >= 1) {
+    if (comboTickTimer != -1) {
+      clearInterval(comboTickTimer)
+      comboTickTimer = -1
+    }
+  }
+}
+
+const restartComboTimer = (): void => {
+  ringRightDeg.value = RING_EMPTY_DEG
+  ringLeftDeg.value = RING_EMPTY_DEG
+  comboStartAt = Date.now()
+  if (comboExpireTimer != -1) clearTimeout(comboExpireTimer)
+  if (comboTickTimer != -1) clearInterval(comboTickTimer)
+  comboTickTimer = setInterval(tickRing, FRAME_INTERVAL_MS)
+  comboExpireTimer = setTimeout(() => {
+    if (isVisible.value) stopCombo()
+  }, COMBO_DURATION_MS + 40)
+}
+
+const sendCombo = (): boolean => {
+  if (!isVisible.value) return false
+  const now = Date.now()
+  if (now - lastComboSendAt < COMBO_SEND_DEDUPE_MS) return false
+  lastComboSendAt = now
+  const gift = currentGift.value
+  if (gift == null) return false
+  comboCount.value += 1
+  restartComboTimer()
+  spawnRipple()
+  queueGift(gift!)
+  emit('comboSend', { gift: gift!, count: comboCount.value } as GiftActionPayload)
+  return true
+}
+
+const handlePressStart = (): void => {
+  if (!isVisible.value) return
+  isPressing.value = true
+  sendCombo()
+  if (holdDelayTimer != -1) clearTimeout(holdDelayTimer)
+  holdDelayTimer = setTimeout(() => {
+    if (holdRepeatTimer != -1) clearInterval(holdRepeatTimer)
+    holdRepeatTimer = setInterval(() => {
+      if (!sendCombo()) stopHold()
+    }, HOLD_REPEAT_INTERVAL_MS)
+  }, HOLD_REPEAT_DELAY_MS)
+}
+
+const handlePressEnd = (): void => {
+  isPressing.value = false
+  stopHold()
+}
+
+const activate = (gift: GiftParam | null, initialCount: number): void => {
+  if (gift == null) return
+  currentGift.value = gift
+  comboCount.value = Math.max(1, Math.floor(initialCount > 0 ? initialCount : 1))
+  ripples.value = [] as RippleItem[]
+  isPressing.value = false
+  isVisible.value = true
+  spawnRipple()
+  restartComboTimer()
+}
+
+defineExpose({ activate })
+</script>
+
+<style>
+.floating-combo-host {
+  position: fixed;
+  right: 20rpx;
+  bottom: 160rpx;
+  width: 240rpx;
+  height: 236rpx;
+  align-items: flex-end;
+}
+
+.gift-combo {
+  width: 179rpx;
+  height: 236rpx;
+  align-items: center;
+  justify-content: flex-start;
+  position: relative;
+}
+
+.combo-ring {
+  width: 124rpx;
+  height: 124rpx;
+  position: relative;
+  margin-top: 32rpx;
+}
+
+.combo-ripple-layer {
+  position: absolute;
+  left: 2rpx;
+  top: 6rpx;
+  width: 176rpx;
+  height: 176rpx;
+}
+
+.combo-ripple {
+  position: absolute;
+  left: 26rpx;
+  top: 26rpx;
+  width: 124rpx;
+  height: 124rpx;
+  border-radius: 62rpx;
+  border-width: 2rpx;
+  border-color: rgba(74, 158, 255, 0.6);
+  background-color: rgba(74, 158, 255, 0.14);
+  opacity: 0.7;
+  transform: scale(0.96);
+}
+
+.combo-ring-track {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 124rpx;
+  height: 124rpx;
+  border-radius: 62rpx;
+  background-color: #050812;
+}
+
+.combo-ring-img {
+  position: absolute;
+  left: 2rpx;
+  top: 2rpx;
+  width: 120rpx;
+  height: 120rpx;
+}
+
+.combo-ring-mask-right {
+  position: absolute;
+  left: 62rpx;
+  top: 0;
+  width: 62rpx;
+  height: 124rpx;
+  overflow: hidden;
+  border-top-right-radius: 62rpx;
+  border-bottom-right-radius: 62rpx;
+}
+
+.combo-ring-mask-left {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 62rpx;
+  height: 124rpx;
+  overflow: hidden;
+  border-top-left-radius: 62rpx;
+  border-bottom-left-radius: 62rpx;
+}
+
+.combo-ring-mask-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 62rpx;
+  height: 124rpx;
+  background-color: #050812;
+}
+
+.combo-ring-mask-fill-right {
+  border-top-right-radius: 62rpx;
+  border-bottom-right-radius: 62rpx;
+  transform-origin: 0% 50%;
+  transform: rotate(-180deg);
+}
+
+.combo-ring-mask-fill-left {
+  border-top-left-radius: 62rpx;
+  border-bottom-left-radius: 62rpx;
+  transform-origin: 100% 50%;
+  transform: rotate(-180deg);
+}
+
+.combo-core-ring {
+  position: absolute;
+  left: 16rpx;
+  top: 16rpx;
+  width: 92rpx;
+  height: 92rpx;
+  border-radius: 46rpx;
+  background-color: #050812;
+}
+
+.combo-face {
+  position: absolute;
+  left: 17rpx;
+  top: 17rpx;
+  width: 90rpx;
+  height: 90rpx;
+  border-radius: 45rpx;
+  background-image: linear-gradient(to bottom right, #4A9EFF, #0052D9);
+  justify-content: center;
+  align-items: center;
+}
+
+.combo-label {
+  color: #FFFFFF;
+  font-size: 22rpx;
+  font-weight: 800;
+  line-height: 26rpx;
+  text-align: center;
+}
+
+.combo-count {
+  min-width: 44rpx;
+  height: 32rpx;
+  padding: 0 8rpx;
+  margin-top: 8rpx;
+  border-radius: 8rpx;
+  background-image: linear-gradient(to bottom, #4A9EFF, #0052D9);
+  justify-content: center;
+  align-items: center;
+}
+
+.combo-count-text {
+  color: #FFFFFF;
+  font-size: 22rpx;
+  font-weight: 800;
+  line-height: 32rpx;
+}
+</style>

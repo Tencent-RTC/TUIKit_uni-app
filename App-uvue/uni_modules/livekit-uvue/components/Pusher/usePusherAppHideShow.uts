@@ -1,0 +1,143 @@
+import { ComputedRef } from 'vue'
+import { onAppShow, onAppHide } from '@dcloudio/uni-app'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useLiveSeatState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSeatState'
+import { useBaseBeautyState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/BaseBeautyState'
+import { DeviceStatus, OpenLocalCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { MuteMicrophoneOptions, UnmuteMicrophoneOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+import { SetSmoothLevelOptions, SetWhitenessLevelOptions, SetRuddyLevelOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/baseBeauty'
+import { isPermissionPrompting, isMediaPermissionDenied } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { usePusherSelfMuted } from '@/uni_modules/livekit-uvue/utils/pusherMicState'
+import { usePusherPause } from '@/uni_modules/livekit-uvue/components/Pusher/living/pauseStore'
+
+export function usePusherAppHideShow(
+  liveID: ComputedRef<string>,
+  isLiving: ComputedRef<boolean>,
+  isLiveEnded: ComputedRef<boolean>
+): void {
+  const deviceState = useDeviceState()
+  const openLocalCamera = deviceState.openLocalCamera
+  const openLocalMicrophone = deviceState.openLocalMicrophone
+  const closeLocalMicrophone = deviceState.closeLocalMicrophone
+  const closeLocalCamera = deviceState.closeLocalCamera
+  const cameraStatus = deviceState.cameraStatus
+  const microphoneStatus = deviceState.microphoneStatus
+  const isFrontCamera = deviceState.isFrontCamera
+
+  const seatState = useLiveSeatState(liveID.value)
+  const muteMicrophone = seatState.muteMicrophone
+  const unmuteMicrophone = seatState.unmuteMicrophone
+
+  const baseBeautyState = useBaseBeautyState()
+  const setSmoothLevel = baseBeautyState.setSmoothLevel
+  const setWhitenessLevel = baseBeautyState.setWhitenessLevel
+  const setRuddyLevel = baseBeautyState.setRuddyLevel
+  const smoothLevel = baseBeautyState.smoothLevel
+  const whitenessLevel = baseBeautyState.whitenessLevel
+  const ruddyLevel = baseBeautyState.ruddyLevel
+
+  const isSelfMuted = usePusherSelfMuted()
+  const { isPaused } = usePusherPause()
+
+  let isAppActive = true
+  let cameraClosedOnHide = false
+  let wasFrontCameraOnHide = true
+  let prepareMicClosedOnHide = false
+  let livingMicMutedOnHide = false
+
+  const restoreBeautyLevels = (): void => {
+    setSmoothLevel({ smoothLevel: smoothLevel.value } as SetSmoothLevelOptions)
+    setWhitenessLevel({ whitenessLevel: whitenessLevel.value } as SetWhitenessLevelOptions)
+    setRuddyLevel({ ruddyLevel: ruddyLevel.value } as SetRuddyLevelOptions)
+  }
+
+  const handleAppHide = (): void => {
+    if (isPermissionPrompting()) return
+    isAppActive = false
+    if (isLiveEnded.value) return
+    if (!isLiving.value) {
+      if (cameraStatus.value == DeviceStatus.ON) {
+        cameraClosedOnHide = true
+        wasFrontCameraOnHide = isFrontCamera.value != false
+        closeLocalCamera()
+      }
+      if (microphoneStatus.value == DeviceStatus.ON) {
+        prepareMicClosedOnHide = true
+        closeLocalMicrophone()
+      }
+      return
+    }
+    if (cameraStatus.value == DeviceStatus.ON) {
+      cameraClosedOnHide = true
+      wasFrontCameraOnHide = isFrontCamera.value != false
+      closeLocalCamera()
+    }
+    if (isSelfMuted.value) return
+    livingMicMutedOnHide = true
+    muteMicrophone({ liveID: liveID.value } as MuteMicrophoneOptions)
+  }
+
+  const resumeCameraOnShow = (): void => {
+    if (isLiveEnded.value) {
+      cameraClosedOnHide = false
+      return
+    }
+    if (cameraClosedOnHide) {
+      cameraClosedOnHide = false
+      openLocalCamera({ isFront: wasFrontCameraOnHide } as OpenLocalCameraOptions)
+      restoreBeautyLevels()
+      return
+    }
+    if (isPaused.value) return
+    if (cameraStatus.value != DeviceStatus.ON && !isMediaPermissionDenied('camera')) {
+      openLocalCamera({ isFront: isFrontCamera.value != false } as OpenLocalCameraOptions)
+      restoreBeautyLevels()
+    }
+  }
+
+
+  const resumeMicrophoneOnShow = (): void => {
+    if (isLiveEnded.value) {
+      livingMicMutedOnHide = false
+      prepareMicClosedOnHide = false
+      return
+    }
+    if (isPaused.value) {
+      prepareMicClosedOnHide = false
+      livingMicMutedOnHide = false
+      return
+    }
+    if (!isLiving.value) {
+      prepareMicClosedOnHide = false
+      if (microphoneStatus.value != DeviceStatus.ON && !isMediaPermissionDenied('microphone')) {
+        openLocalMicrophone(null)
+      }
+      return
+    }
+    const wasMutedOnHide = livingMicMutedOnHide
+    livingMicMutedOnHide = false
+    if (isSelfMuted.value) {
+      if (wasMutedOnHide) muteMicrophone({ liveID: liveID.value } as MuteMicrophoneOptions)
+      return
+    }
+    if (microphoneStatus.value != DeviceStatus.ON && !isMediaPermissionDenied('microphone')) {
+      openLocalMicrophone(null)
+      return
+    }
+    if (wasMutedOnHide) {
+      unmuteMicrophone({ liveID: liveID.value } as UnmuteMicrophoneOptions)
+      if (!isAppActive || isPaused.value) {
+        muteMicrophone({ liveID: liveID.value } as MuteMicrophoneOptions)
+      }
+    }
+  }
+
+  const handleAppShow = (): void => {
+    isAppActive = true
+    resumeCameraOnShow()
+    resumeMicrophoneOnShow()
+  }
+
+  onAppHide(() => { handleAppHide() })
+  onAppShow((_res) => { handleAppShow() })
+}

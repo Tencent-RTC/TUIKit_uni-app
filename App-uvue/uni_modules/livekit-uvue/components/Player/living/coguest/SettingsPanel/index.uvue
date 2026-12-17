@@ -1,0 +1,424 @@
+<template>
+  <Drawer
+    :modelValue="visible"
+    :height="settingsHeight"
+    :zIndex="3200"
+    :overlayOpacity="0"
+    :showHandle="true"
+    bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+    :bgImageHeight="settingsHeight + 80"
+    padding="0 40rpx 48rpx 40rpx"
+    @update:modelValue="handleDrawerVisibleChange"
+    @overlayTap="handleOverlayTap"
+  >
+    <view class="settings-back" @click="handleBack">
+      <image class="settings-back-icon" src="/uni_modules/livekit-uvue/static/co-mic-back.png" mode="aspectFit" />
+    </view>
+    <view class="settings-content">
+    <view class="settings-heading">
+      <text class="settings-title">{{ tt('adjust_title') }}</text>
+      <text class="settings-subtitle">{{ tt('adjust_subtitle') }}</text>
+    </view>
+    <view v-if="isPreviewShown" class="local-preview">
+      <!-- #ifndef APP-HARMONY -->
+      <camera-test-view v-if="isPreviewReady" class="local-preview-camera" :viewID="PREVIEW_VIEW_ID" :cornerRadius="20" />
+      <!-- #endif -->
+      <!-- #ifdef APP-HARMONY -->
+      <view v-if="isPreviewReady" class="local-preview-camera"></view>
+      <!-- #endif -->
+    </view>
+    <view class="settings-actions">
+      <view class="settings-action" @click="handleOpenBeauty">
+        <view class="cap-icon">
+          <image class="cap-icon-img" src="/uni_modules/livekit-uvue/static/co-mic-beauty.png" mode="aspectFit" />
+        </view>
+        <text class="cap-label">{{ tt('beautify') }}</text>
+      </view>
+      <view class="settings-action" :style="isFrontCamera ? '' : 'opacity: 0.4;'" @click="handleToggleMirror">
+        <view class="cap-icon">
+          <image
+            class="cap-icon-img"
+            :style="{ transform: isMirrorOn ? 'scaleX(1)' : 'scaleX(-1)' }"
+            :src="MIRROR_ICON"
+            mode="aspectFit"
+          />
+        </view>
+        <text class="cap-label">{{ tt('mirror') }}</text>
+      </view>
+      <view class="settings-action" @click="handleFlipCamera">
+        <view class="cap-icon">
+          <image class="cap-icon-img" src="/uni_modules/livekit-uvue/static/co-mic-flip.png" mode="aspectFit" />
+        </view>
+        <text class="cap-label">{{ tt('flip_camera') }}</text>
+      </view>
+    </view>
+    <view v-if="isPreviewShown" class="settings-apply" @click="handleApply">
+      <text class="settings-apply-text">{{ tt('apply_co_guest') }}</text>
+    </view>
+    </view>
+  </Drawer>
+  <BeautyPanel
+    :modelValue="isBeautyVisible"
+    :zIndex="3300"
+    :overlayOpacity="0"
+    @update:modelValue="handleBeautyVisibleChange"
+  />
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, nextTick, onUnmounted, Ref } from 'vue'
+import { localGuest, GuestStatus } from '@/uni_modules/livekit-uvue/utils/localGuest'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import BeautyPanel from '@/uni_modules/livekit-uvue/components/Common/Beauty/BeautyPanel/index.uvue'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import { tt, registerComponentLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { MirrorType, OpenLocalCameraOptions, StartCameraTestOptions, SwitchCameraOptions, SwitchMirrorOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { ensureMediaPermission } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { zhCN, en } from '@/uni_modules/livekit-uvue/components/Common/Coguest/locales/index'
+
+const localeMessages: Map<string, Map<string, string>> = new Map<string, Map<string, string>>()
+localeMessages.set('zh-CN', zhCN)
+localeMessages.set('zh-Hans', zhCN)
+localeMessages.set('zh', zhCN)
+localeMessages.set('en', en)
+registerComponentLocale(localeMessages)
+
+const props = withDefaults(
+  defineProps<{
+    visible?: boolean
+    mode?: string
+  }>(),
+  {
+    visible: false,
+    mode: 'preview',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:visible', value: boolean): void
+  (e: 'apply'): void
+  (e: 'back'): void
+  (e: 'dismiss'): void
+}>()
+
+const MIRROR_ICON = '/uni_modules/livekit-uvue/static/co-mic-mirror.png'
+const PREVIEW_VIEW_ID = 'co-guest-camera-test'
+const PREVIEW_START_DELAY_MS = 350
+const PREVIEW_RETRY_DELAY_MS = 100
+const PREVIEW_MAX_RETRIES = 10
+const BACK_CAMERA_FOLLOW_MS = 200
+const RELAYOUT_REBUILD_MS = 1000
+const BEAUTY_CLOSE_GUARD_MS = 400
+const PERMISSION_TIP_INTERVAL_MS = 3000
+const MIC_PERMISSION_ERROR_CODE = -1105
+const PREVIEW_BUSY_ERROR_CODE = -1
+const PREVIEW_HEIGHT = 1054
+const ADJUST_HEIGHT = 380
+
+const deviceState = useDeviceState()
+const isFrontCamera = deviceState.isFrontCamera
+const localMirrorType = deviceState.localMirrorType
+const openLocalCamera = deviceState.openLocalCamera
+const switchCamera = deviceState.switchCamera
+const switchMirror = deviceState.switchMirror
+const startCameraTest = deviceState.startCameraTest
+const stopCameraTest = deviceState.stopCameraTest
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+
+const isVisible = computed<boolean>((): boolean => props.visible)
+const isMirrorOn = computed<boolean>((): boolean => localMirrorType.value == MirrorType.AUTO || localMirrorType.value == MirrorType.ENABLE)
+const isPreviewShown: Ref<boolean> = ref<boolean>(true)
+const isPreviewReady: Ref<boolean> = ref<boolean>(true)
+const isBeautyVisible: Ref<boolean> = ref<boolean>(false)
+const settingsHeight = computed<number>((): number => (isPreviewShown.value ? PREVIEW_HEIGHT : ADJUST_HEIGHT))
+
+let startTimer: number | null = null
+let retryTimer: number | null = null
+let followTimer: number | null = null
+let relayoutTimer: number | null = null
+let previewRetryCount = 0
+let isFollowingBackCamera = false
+let beautyClosedAt = 0
+let lastPermissionTipAt = 0
+let isOverlayDismissal = false
+
+const clearPreviewTimers = (): void => {
+  if (startTimer != null) clearTimeout(startTimer!)
+  if (retryTimer != null) clearTimeout(retryTimer!)
+  if (followTimer != null) clearTimeout(followTimer!)
+  if (relayoutTimer != null) clearTimeout(relayoutTimer!)
+}
+
+const showMicPermissionTip = (errCode: number, errMsg: string): void => {
+  if (errCode != MIC_PERMISSION_ERROR_CODE && errMsg.indexOf('Microphone') < 0) return
+  const now = Date.now()
+  if (now - lastPermissionTipAt < PERMISSION_TIP_INTERVAL_MS) return
+  lastPermissionTipAt = now
+  showLiveToast(tt('micPermissionDenied'))
+}
+
+const requestCameraPermission = async (): Promise<boolean> => {
+  const result = await ensureMediaPermission('camera')
+  if (result == 1) return true
+  if (result == -1) showLiveToast(tt('camera_permission_denied'))
+  return false
+}
+
+async function startPreview(): Promise<void> {
+  const wantFront = isFrontCamera.value
+  const granted = await requestCameraPermission()
+  if (!granted) return
+  startCameraTest({
+    cameraView: PREVIEW_VIEW_ID,
+    success: () => {
+      previewRetryCount = 0
+      if (wantFront) return
+      isFollowingBackCamera = true
+      if (followTimer != null) clearTimeout(followTimer!)
+      followTimer = setTimeout(() => {
+        isFollowingBackCamera = false
+        if (!isVisible.value) return
+        switchCamera({ isFront: false } as SwitchCameraOptions)
+        isFrontCamera.value = false
+      }, BACK_CAMERA_FOLLOW_MS)
+    },
+    fail: (errCode: number, errMsg: string) => {
+      if (errCode == PREVIEW_BUSY_ERROR_CODE && previewRetryCount < PREVIEW_MAX_RETRIES && isVisible.value) {
+        previewRetryCount += 1
+        if (retryTimer != null) clearTimeout(retryTimer!)
+        retryTimer = setTimeout(() => {
+          startPreview()
+        }, PREVIEW_RETRY_DELAY_MS)
+        return
+      }
+      console.error('startCameraTest fail errCode: ' + errCode.toString() + ', errMsg: ' + errMsg)
+      showMicPermissionTip(errCode, errMsg)
+    },
+  } as StartCameraTestOptions)
+}
+
+const openSettings = (): void => {
+  clearPreviewTimers()
+  previewRetryCount = 0
+  isPreviewShown.value = props.mode != 'connected'
+  if (!isPreviewShown.value) return
+  switchCamera({ isFront: true } as SwitchCameraOptions)
+  switchMirror({ mirrorType: MirrorType.ENABLE } as SwitchMirrorOptions)
+  startTimer = setTimeout(() => {
+    if (isVisible.value) startPreview()
+  }, PREVIEW_START_DELAY_MS)
+}
+
+const closeSettings = (): void => {
+  if (retryTimer != null) clearTimeout(retryTimer!)
+  if (followTimer != null) clearTimeout(followTimer!)
+  if (relayoutTimer != null) clearTimeout(relayoutTimer!)
+  isPreviewReady.value = true
+  if (isFollowingBackCamera) {
+    isFollowingBackCamera = false
+    isFrontCamera.value = false
+  }
+  previewRetryCount = 0
+  isBeautyVisible.value = false
+  if (isPreviewShown.value) stopCameraTest()
+}
+
+const rebuildPreview = (): void => {
+  stopCameraTest()
+  if (retryTimer != null) clearTimeout(retryTimer!)
+  if (followTimer != null) clearTimeout(followTimer!)
+  isFollowingBackCamera = false
+  previewRetryCount = 0
+  isPreviewReady.value = false
+  if (props.mode == 'connected') {
+    openLocalCamera({
+      isFront: isFrontCamera.value,
+      fail: (errCode: number, errMsg: string) => {
+        console.error('[CoGuest] relayout recover openLocalCamera fail: ' + errCode.toString() + ', ' + errMsg)
+      },
+    } as OpenLocalCameraOptions)
+  }
+  if (relayoutTimer != null) clearTimeout(relayoutTimer!)
+  relayoutTimer = setTimeout(() => {
+    if (!isVisible.value) return
+    isPreviewReady.value = true
+    nextTick(() => {
+      startPreview()
+    })
+  }, RELAYOUT_REBUILD_MS)
+}
+
+const handleBeautyVisibleChange = (visible: boolean): void => {
+  if (!visible) beautyClosedAt = Date.now()
+  isBeautyVisible.value = visible
+}
+
+const handleOpenBeauty = (): void => {
+  isBeautyVisible.value = true
+}
+
+const handleToggleMirror = (): void => {
+  if (!isFrontCamera.value) return
+  switchMirror({ mirrorType: isMirrorOn.value ? MirrorType.DISABLE : MirrorType.ENABLE } as SwitchMirrorOptions)
+}
+
+const handleFlipCamera = (): void => {
+  switchCamera({ isFront: !isFrontCamera.value } as SwitchCameraOptions)
+}
+
+const handleBack = (): void => {
+  emit('update:visible', false)
+  emit('back')
+}
+
+const handleOverlayTap = (): void => {
+  isOverlayDismissal = true
+}
+
+const handleDrawerVisibleChange = (visible: boolean): void => {
+  const guarded = isOverlayDismissal && (isBeautyVisible.value || Date.now() - beautyClosedAt < BEAUTY_CLOSE_GUARD_MS)
+  isOverlayDismissal = false
+  if (guarded || visible || !props.visible) return
+  emit('update:visible', false)
+  emit('dismiss')
+}
+
+const handleApply = (): void => {
+  if (!props.visible || props.mode != 'preview') return
+  emit('apply')
+}
+
+watch(isVisible, (visible: boolean) => {
+  if (visible) openSettings()
+  else closeSettings()
+})
+
+watch(
+  (): number => {
+    const c = currentLive.value
+    return c != null ? (c!.seatLayoutTemplateID ?? -1) : -1
+  },
+  (next: number, prev: number) => {
+    if (next == prev || !isVisible.value) return
+    if (localGuest.status != GuestStatus.CONNECTED) return
+    showLiveToast(tt('layout_adjusted'))
+    rebuildPreview()
+  }
+)
+
+onUnmounted(() => {
+  clearPreviewTimers()
+  if (isVisible.value) stopCameraTest()
+})
+</script>
+
+<style>
+.settings-back {
+  position: absolute;
+  left: 32rpx;
+  width: 72rpx;
+  height: 72rpx;
+  border-radius: 36rpx;
+  background-color: rgba(255, 255, 255, 0.09);
+  align-items: center;
+  justify-content: center;
+  z-index: 3;
+}
+
+.settings-back-icon {
+  width: 36rpx;
+  height: 36rpx;
+}
+
+.settings-content {
+  width: 100%;
+  flex-direction: column;
+  align-items: center;
+}
+
+.settings-heading {
+  flex-direction: column;
+  align-items: center;
+}
+
+.settings-title {
+  color: #FFFFFF;
+  font-size: 32rpx;
+  font-weight: 600;
+}
+
+.settings-subtitle {
+  margin-top: 8rpx;
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 24rpx;
+}
+
+.local-preview {
+  width: 494rpx;
+  height: 494rpx;
+  margin-top: 40rpx;
+  border-radius: 40rpx;
+  overflow: hidden;
+  background-color: #0e1932;
+  align-items: center;
+  justify-content: center;
+}
+
+.local-preview-camera {
+  width: 494rpx;
+  height: 494rpx;
+}
+
+.settings-actions {
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+  width: 526rpx;
+  height: 152rpx;
+  margin-top: 40rpx;
+}
+
+.settings-action {
+  flex-direction: column;
+  align-items: center;
+}
+
+.cap-icon {
+  width: 96rpx;
+  height: 96rpx;
+  border-radius: 48rpx;
+  background-color: rgba(255, 255, 255, 0.08);
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 16rpx;
+}
+
+.cap-icon-img {
+  width: 48rpx;
+  height: 48rpx;
+}
+
+.cap-label {
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 22rpx;
+}
+
+.settings-apply {
+  width: 670rpx;
+  height: 88rpx;
+  margin-top: 48rpx;
+  border-radius: 44rpx;
+  background-color: #3b7bff;
+  align-items: center;
+  justify-content: center;
+}
+
+.settings-apply-text {
+  color: #FFFFFF;
+  font-size: 30rpx;
+  font-weight: 600;
+}
+</style>

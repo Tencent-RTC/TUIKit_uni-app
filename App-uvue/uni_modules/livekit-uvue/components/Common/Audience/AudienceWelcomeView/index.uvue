@@ -1,0 +1,419 @@
+<template>
+  <view
+    v-if="hasWelcome"
+    ref="layerRef"
+    class="audience-welcome-layer"
+    :style="layerStyle"
+  >
+    <view
+      :class="['audience-welcome', levelClass]"
+      :style="welcomeStyle"
+    >
+      <image v-if="welcomeBackgroundSrc.length > 0" class="entry-bg" :src="welcomeBackgroundSrc" mode="scaleToFill" />
+      <view :class="['live-level-badge', levelBadgeClass]">
+        <image class="badge-bg" :src="badgeGradientSrc" mode="scaleToFill" />
+        <image class="badge-icon" :src="badgeIconSrc" mode="aspectFit" />
+        <text :class="['live-level-num', levelNumClass]">{{ welcomeLevel }}</text>
+      </view>
+      <text class="audience-welcome-name" :numberOfLines="1">{{ welcomeName }}</text>
+      <text :class="['audience-welcome-action', actionModClass]">{{ tt('audience.enteredRoom') }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, Ref } from 'vue'
+import { t, tt, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useLiveAudienceState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveAudienceState'
+import { LiveUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { getBarrageRect, getBarrageTopEdgeFromBottomPx } from '../../Barrage/barrageLayout'
+import { getLevelTier, toPositiveLevel } from '@/uni_modules/livekit-uvue/utils/levelBadge'
+import { tryParseJSON, extractJSONObject } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { toRpx, toPxText } from '@/uni_modules/livekit-uvue/utils/unit'
+import { getStatusBarHeight, getWindowHeight, getWindowWidth } from '@/uni_modules/livekit-uvue/utils/systemInfo'
+import { usePusherPause } from '@/uni_modules/livekit-uvue/components/Pusher/living/pauseStore'
+import { zhCN, en } from '../locales/index'
+import { AudienceWelcomeUser } from './interface'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    hidden?: boolean
+    autoWelcome?: boolean
+    liveID?: string
+    bottomPx?: number
+  }>(),
+  {
+    hidden: false,
+    autoWelcome: false,
+    liveID: '',
+    bottomPx: 0,
+  }
+)
+
+const { isPaused } = usePusherPause()
+
+const WELCOME_GAP_RPX = 64
+const WELCOME_HEIGHT_RPX = 56
+const HOLD_MS = 1500
+const EXIT_MS = 240
+const ENTER_MS = 400
+const ENTER_DELAY_MS = 16
+const QUEUE_MAX = 10
+const QUEUE_TRIM_KEEP = 2
+
+// 位置校准：首次布局完成后才能量到有效位置，bottom 模式下滑入前等待的时间（实测 100ms 时已可量取）
+const CALIBRATE_DELAY_MS = 100
+// 校准偏移的合理上限（px），超出视为量取异常，不采纳
+const MAX_FRAME_SHIFT_PX = 160
+// 误差小于该值视为已对齐，不再修正，避免亚像素抖动
+const CALIBRATE_TOLERANCE_PX = 1
+
+const defaultTopRpx = toRpx(getBarrageRect().top) - WELCOME_GAP_RPX
+const windowWidthPx = getWindowWidth()
+
+const currentWelcome: Ref<AudienceWelcomeUser | null> = ref<AudienceWelcomeUser | null>(null)
+const tx: Ref<string> = ref<string>('-750rpx')
+const durationMs: Ref<number> = ref<number>(0)
+const timingFn: Ref<string> = ref<string>('ease-out')
+// banner 实测底边与 bottom 公式推算值的差（px，正值 = 需要再上移）。
+// 实测同为 fixed + bottom，banner 比弹幕列表低约 37px，原因未查明，所以每次显示前量取并补偿
+const frameShiftPx: Ref<number> = ref<number>(0)
+
+let welcomeQueue: AudienceWelcomeUser[] = [] as AudienceWelcomeUser[]
+let isProcessing = false
+const timers: number[] = [] as number[]
+
+const addTimer = (fn: () => void, ms: number): void => {
+  const id = setTimeout(fn, ms)
+  timers.push(id)
+}
+
+const clearTimers = (): void => {
+  for (let i = 0; i < timers.length; i++) clearTimeout(timers[i])
+  timers.length = 0
+}
+
+const hasWelcome = computed<boolean>((): boolean => currentWelcome.value != null)
+const layerRef = ref<UniElement | null>(null)
+// [BANNER-DIAG] 临时诊断，定位完成后删除
+watch(hasWelcome, (shown: boolean) => {
+  if (!shown) return
+  setTimeout(() => {
+    const el = layerRef.value
+    if (el == null) return
+    const r = el!.getBoundingClientRect()
+    console.log('[BANNER-DIAG] banner(calibrated) top=' + r.top.toString() + ' bottom=' + r.bottom.toString() + ' height=' + r.height.toString() + ' bottomPx=' + props.bottomPx.toString() + ' windowHeight=' + getWindowHeight().toString() + ' statusBarHeight=' + getStatusBarHeight().toString() + ' frameShift=' + frameShiftPx.value.toString())
+  }, CALIBRATE_DELAY_MS + 300)
+})
+const welcomeName = computed<string>((): string => {
+  const c = currentWelcome.value
+  return c != null ? c!.userName : ''
+})
+// 等级 0 也展示 basic 徽章（与 iOS 模版 LevelBadgeView 一致），负值归零避免显示异常数字
+const welcomeLevel = computed<number>((): number => {
+  const c = currentWelcome.value
+  return toPositiveLevel(c != null ? c!.level : 0)
+})
+
+// 弹幕列表是 fixed + bottom 锚定。banner 用同一个 bottom 基准摆在其顶边上方
+const baseBottomPx = (): number => {
+  return getBarrageTopEdgeFromBottomPx(props.bottomPx) + uni.rpx2px(WELCOME_GAP_RPX - WELCOME_HEIGHT_RPX)
+}
+
+const layerStyle = computed<string>((): string => {
+  const visibility = 'visibility: ' + (props.hidden ? 'hidden' : 'visible') + ';'
+  if (props.bottomPx > 0) {
+    return 'bottom: ' + toPxText(baseBottomPx() + frameShiftPx.value) + '; ' + visibility
+  }
+  return 'top: ' + defaultTopRpx.toString() + 'rpx; ' + visibility
+})
+
+// 量取 layer 的真实底边，与「不含补偿」的公式目标位置比较，差值就是需要补偿的总量。
+// 目标固定、补偿量 = 当前补偿 + 剩余误差，所以重复执行会收敛到同一个值，不会越补越多
+const calibrateFrameShift = (): void => {
+  if (props.bottomPx <= 0) return
+  const el = layerRef.value
+  if (el == null) return
+  const r = el!.getBoundingClientRect()
+  if (r.height <= 0) return
+  const winH = getWindowHeight()
+  if (winH <= 0) return
+  const targetBottomEdge = winH - baseBottomPx()
+  const error = r.bottom - targetBottomEdge
+  if (Math.abs(error) < CALIBRATE_TOLERANCE_PX) return
+  const next = frameShiftPx.value + error
+  if (Math.abs(next) > MAX_FRAME_SHIFT_PX) return
+  frameShiftPx.value = Math.round(next * 100) / 100
+}
+
+const welcomeStyle = computed<string>((): string => {
+  return 'transform: translateX(' + tx.value + ');'
+    + ' transition-property: transform;'
+    + ' transition-duration: ' + durationMs.value.toString() + 'ms;'
+    + ' transition-timing-function: ' + timingFn.value + ';'
+})
+
+const levelClass = computed<string>((): string => {
+  const tier = getLevelTier(welcomeLevel.value)
+  if (tier == 'elite') return 'audience-welcome-elite'
+  if (tier == 'premium') return 'audience-welcome-premium'
+  return ''
+})
+
+const badgeTier = computed<string>((): string => getLevelTier(welcomeLevel.value))
+const levelBadgeClass = computed<string>((): string => 'live-level-badge-' + badgeTier.value)
+const levelNumClass = computed<string>((): string => 'level-num-' + badgeTier.value)
+const badgeGradientSrc = computed<string>((): string => '/uni_modules/livekit-uvue/static/badge/badge-gradient-' + badgeTier.value + '.png')
+const badgeIconSrc = computed<string>((): string => '/uni_modules/livekit-uvue/static/badge/badge-icon-' + badgeTier.value + '.png')
+
+const actionModClass = computed<string>((): string => {
+  if (levelClass.value == 'audience-welcome-premium') return 'audience-welcome-action-premium'
+  if (levelClass.value == 'audience-welcome-elite') return 'audience-welcome-action-elite'
+  return ''
+})
+
+const welcomeBackgroundSrc = computed<string>((): string => {
+  if (levelClass.value == 'audience-welcome-premium') return '/uni_modules/livekit-uvue/static/badge/tip-bg-premium.png'
+  if (levelClass.value == 'audience-welcome-elite') return '/uni_modules/livekit-uvue/static/badge/tip-bg-elite.png'
+  return ''
+})
+
+function processNext(): void {
+  if (isProcessing || welcomeQueue.length == 0) return
+  isProcessing = true
+  const entry = welcomeQueue.shift()!
+  currentWelcome.value = entry
+  tx.value = '-750rpx'
+  durationMs.value = 0
+  nextTick(() => {
+    addTimer(() => {
+      // 此时 banner 内容还在屏幕左侧之外，layer 上移不会被看到
+      calibrateFrameShift()
+      durationMs.value = ENTER_MS
+      timingFn.value = 'ease-out'
+      tx.value = '0rpx'
+      addTimer(() => {
+        durationMs.value = EXIT_MS
+        timingFn.value = 'ease-in'
+        tx.value = '-' + windowWidthPx.toString() + 'px'
+        addTimer(() => {
+          currentWelcome.value = null
+          isProcessing = false
+          processNext()
+        }, EXIT_MS)
+      }, HOLD_MS)
+    }, props.bottomPx > 0 ? CALIBRATE_DELAY_MS : ENTER_DELAY_MS)
+  })
+}
+
+const push = (user: AudienceWelcomeUser): void => {
+  if (isPaused.value) return
+  if (user.userName.length == 0) return
+  const cur = currentWelcome.value
+  if (cur != null && cur!.userID == user.userID) return
+  for (let i = 0; i < welcomeQueue.length; i++) {
+    if (welcomeQueue[i].userID == user.userID) return
+  }
+  welcomeQueue.push(user)
+  if (welcomeQueue.length > QUEUE_MAX) {
+    welcomeQueue = welcomeQueue.slice(welcomeQueue.length - QUEUE_TRIM_KEEP)
+  }
+  processNext()
+}
+
+const audienceState = useLiveAudienceState(props.liveID)
+const audienceList = audienceState.audienceList
+const addAudienceListener = audienceState.addAudienceListener
+const removeAudienceListener = audienceState.removeAudienceListener
+
+let knownAudienceIDs = new Set<string>()
+let hasAudienceBaseline = false
+
+const parseJoinedAudience = (eventData: string): AudienceWelcomeUser => {
+  const root = tryParseJSON(eventData)
+  let user: UTSJSONObject | null = null
+  if (root != null) {
+    user = extractJSONObject(root!, 'audience')
+    if (user == null) user = extractJSONObject(root!, 'userInfo')
+    if (user == null) user = root
+  }
+  if (user == null) return { userID: '', userName: '', level: 0 } as AudienceWelcomeUser
+  const userID = (user!.getString('userID') ?? user!.getString('userId')) ?? ''
+  const nameRaw = (user!.getString('userName') ?? user!.getString('nameCard')) ?? ''
+  const name = nameRaw.length > 0 ? nameRaw : userID
+  const level = Math.floor(user!.getNumber('level') ?? 0)
+  return { userID: userID, userName: name, level: level } as AudienceWelcomeUser
+}
+
+const handleAudienceJoined = (eventData: string): void => {
+  push(parseJoinedAudience(eventData))
+}
+
+watch(audienceList, (list: LiveUserInfoParam[]) => {
+  if (!props.autoWelcome) return
+  const ids = new Set<string>()
+  for (let i = 0; i < list.length; i++) {
+    const id = list[i].userID ?? ''
+    if (id.length > 0) ids.add(id)
+  }
+  if (ids.size == 0) {
+    knownAudienceIDs = new Set<string>()
+    hasAudienceBaseline = false
+    return
+  }
+  if (!hasAudienceBaseline) {
+    knownAudienceIDs = ids
+    hasAudienceBaseline = true
+    return
+  }
+  for (let i = 0; i < list.length; i++) {
+    const id = list[i].userID ?? ''
+    if (id.length == 0 || knownAudienceIDs.has(id)) continue
+    const nameRaw = list[i].userName ?? ''
+    push({ userID: id, userName: nameRaw.length > 0 ? nameRaw : id, level: Math.floor(list[i].level ?? 0) } as AudienceWelcomeUser)
+  }
+  knownAudienceIDs = ids
+}, { deep: true })
+
+defineExpose({ push })
+
+onMounted(() => {
+  if (props.autoWelcome) addAudienceListener(props.liveID, 'onAudienceJoined', handleAudienceJoined)
+})
+
+onUnmounted(() => {
+  clearTimers()
+  if (props.autoWelcome) removeAudienceListener(props.liveID, 'onAudienceJoined', handleAudienceJoined)
+})
+</script>
+
+<style>
+.audience-welcome-layer {
+  position: fixed;
+  left: 24rpx;
+  width: 702rpx;
+  height: 56rpx;
+  flex-direction: row;
+  overflow: hidden;
+  z-index: 1000;
+}
+
+.audience-welcome {
+  position: relative;
+  max-width: 560rpx;
+  height: 56rpx;
+  padding-left: 18rpx;
+  padding-right: 18rpx;
+  border-radius: 24rpx;
+  background-color: rgba(10, 10, 15, 0.34);
+  flex-direction: row;
+  align-items: center;
+  overflow: hidden;
+  z-index: 1000;
+  transform: translateX(-750rpx);
+}
+
+.entry-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: 22rpx;
+}
+
+.live-level-badge {
+  position: relative;
+  width: 68rpx;
+  height: 30rpx;
+  padding-left: 6rpx;
+  padding-right: 6rpx;
+  margin-right: 8rpx;
+  border-radius: 15rpx;
+  overflow: hidden;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.badge-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 68rpx;
+  height: 30rpx;
+}
+
+.badge-icon {
+  width: 20rpx;
+  height: 20rpx;
+  margin-right: 2rpx;
+  flex-shrink: 0;
+}
+
+.live-level-num {
+  position: relative;
+  font-size: 17rpx;
+  font-weight: 800;
+  line-height: 24rpx;
+  text-align: center;
+}
+
+.level-num-basic {
+  color: #DBE7FF;
+}
+
+.level-num-advanced {
+  color: #E9FBFF;
+}
+
+.live-level-badge-premium {
+  border-color: rgba(255, 255, 255, 0.42);
+}
+
+.level-num-premium {
+  color: #FFF3FF;
+}
+
+.level-num-elite {
+  color: #FFF9DD;
+}
+
+.audience-welcome-name {
+  color: #78D8FF;
+  font-size: 26rpx;
+  font-weight: 600;
+  lines: 1;
+  max-width: 240rpx;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.audience-welcome-action {
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 26rpx;
+  font-weight: 600;
+  margin-left: 12rpx;
+}
+
+.audience-welcome-action-premium {
+  color: rgba(255, 255, 255, 0.94);
+}
+
+.audience-welcome-action-elite {
+  color: #FFF8DD;
+}
+
+.audience-welcome-premium {
+  border-width: 2rpx;
+  border-color: rgba(211, 174, 255, 0.2);
+}
+
+.audience-welcome-elite {
+  border-width: 2rpx;
+  border-color: rgba(255, 230, 157, 0.3);
+}
+</style>

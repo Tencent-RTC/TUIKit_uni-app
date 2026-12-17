@@ -1,0 +1,76 @@
+import { ref, Ref } from 'vue'
+
+const PRESS_SCALE = 0.92
+const PRESS_MS = 120
+const TAP_LOCK_MS = 400
+
+export type PressScaleApi = {
+  scaleOf: (id: string) => number
+  pressStart: (id: string) => void
+  pressEnd: (id: string) => void
+  tapEnd: (id: string, action: () => void) => void
+}
+
+export function usePressScale(): PressScaleApi {
+  const pressed: Map<string, boolean> = new Map<string, boolean>()
+  const pressedAt: Map<string, number> = new Map<string, number>()
+  const releaseTimers: Map<string, number> = new Map<string, number>()
+  const tick: Ref<number> = ref<number>(0)
+  let lastTapAt: number = 0
+
+  const setPressed = (id: string, value: boolean): void => {
+    pressed.set(id, value)
+    tick.value++
+  }
+
+  const scaleOf = (id: string): number => {
+    const _t = tick.value
+    return pressed.get(id) == true ? PRESS_SCALE : 1
+  }
+
+  const clearRelease = (id: string): void => {
+    const timer = releaseTimers.get(id)
+    if (timer != null) {
+      clearTimeout(timer!)
+      releaseTimers.delete(id)
+    }
+  }
+
+  const pressStart = (id: string): void => {
+    clearRelease(id)
+    pressedAt.set(id, Date.now())
+    setPressed(id, true)
+  }
+
+  const pressEnd = (id: string): void => {
+    clearRelease(id)
+    const start = pressedAt.get(id)
+    const startMs = start != null ? start! : 0
+    let wait = PRESS_MS - (Date.now() - startMs)
+    if (wait < 0) wait = 0
+    if (wait == 0) {
+      setPressed(id, false)
+      return
+    }
+    const timer = setTimeout((): void => {
+      setPressed(id, false)
+      releaseTimers.delete(id)
+    }, wait)
+    releaseTimers.set(id, timer)
+  }
+
+  const tapEnd = (id: string, action: () => void): void => {
+    pressEnd(id)
+    const now = Date.now()
+    if (now - lastTapAt < TAP_LOCK_MS) return
+    lastTapAt = now
+    action()
+  }
+
+  return {
+    scaleOf,
+    pressStart,
+    pressEnd,
+    tapEnd,
+  }
+}

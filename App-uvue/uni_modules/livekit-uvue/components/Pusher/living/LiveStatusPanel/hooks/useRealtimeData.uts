@@ -1,0 +1,141 @@
+import { ref, computed, watch, onMounted, onUnmounted, Ref, ComputedRef } from 'vue'
+import { useLiveAudienceState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveAudienceState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { useLiveSummaryState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSummaryState'
+import { LiveSummaryDataParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSummary'
+import { t } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { toMsTimestamp } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { formatClock } from '@/uni_modules/livekit-uvue/utils/timeUtils'
+import { usePusherPause } from '../../pauseStore'
+import { MetricItem, RealtimeDataExports } from '@/uni_modules/livekit-uvue/components/Pusher/types'
+
+const formatWithUnit = (value: number, divisor: number, unit: string): string => {
+  const scaled = value / divisor
+  if (scaled >= 10) return Math.floor(scaled).toString() + unit + '+'
+  return (Math.round(scaled * 10) / 10).toString() + unit
+}
+
+const formatCompactCount = (value: number): string => {
+  const count = Math.max(0, Math.floor(isNaN(value) ? 0 : value))
+  if (count >= 100000000) return formatWithUnit(count, 100000000, t('common.yiUnit'))
+  if (count >= 10000) return formatWithUnit(count, 10000, t('common.wanUnit'))
+  return count.toString()
+}
+
+const countChineseChars = (text: string): number => {
+  let n = 0
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i) ?? 0
+    if (code >= 0x4e00 && code <= 0x9fa5) n += 1
+  }
+  return n
+}
+
+const getAdaptiveFontStyle = (text: string): string => {
+  const base = 40
+  const maxWidth = 170
+  const chineseCharCount = countChineseChars(text)
+  const estimated = chineseCharCount * base + (text.length - chineseCharCount) * base * 0.6
+  if (estimated <= maxWidth) return 'font-size: ' + base.toString() + 'rpx;'
+  return 'font-size: ' + Math.max(24, Math.floor(base * maxWidth / estimated)).toString() + 'rpx;'
+}
+
+function useLiveDuration(getLiveCreateTime: () => number): ComputedRef<string> {
+  const elapsedSeconds: Ref<number> = ref<number>(0)
+  let liveStartAt = 0
+  let pauseStartAt = 0
+  let durationTimer = -1
+
+  const updateElapsedSeconds = (): void => {
+    elapsedSeconds.value = Math.floor(Math.max(0, (Date.now() - liveStartAt) / 1000))
+  }
+  const startDurationTimer = (): void => {
+    if (durationTimer == -1) durationTimer = setInterval(updateElapsedSeconds, 1000)
+  }
+  const stopDurationTimer = (): void => {
+    if (durationTimer != -1) {
+      clearInterval(durationTimer)
+      durationTimer = -1
+    }
+  }
+  const { isPaused: pusherPaused } = usePusherPause()
+  watch(pusherPaused, (paused: boolean) => {
+    if (paused) {
+      pauseStartAt = Date.now()
+      stopDurationTimer()
+      return
+    }
+    if (pauseStartAt > 0) {
+      liveStartAt += Date.now() - pauseStartAt
+      pauseStartAt = 0
+    }
+    startDurationTimer()
+  })
+
+  watch(getLiveCreateTime, (createTime: number) => {
+    if (liveStartAt > 0) return
+    liveStartAt = toMsTimestamp(createTime)
+  }, { immediate: true })
+
+  onMounted(() => {
+    startDurationTimer()
+  })
+  onUnmounted(() => {
+    stopDurationTimer()
+  })
+
+  return computed<string>((): string => formatClock(elapsedSeconds.value, true))
+}
+
+export function useRealtimeData(liveID: string): RealtimeDataExports {
+  const audienceState = useLiveAudienceState(liveID)
+  const audienceCount = audienceState.audienceCount
+  const liveListState = useLiveListState(liveID)
+  const currentLive = liveListState.currentLive
+  const summaryState = useLiveSummaryState(liveID)
+  const summaryData = summaryState.summaryData
+
+  const liveDurationText = useLiveDuration((): number => {
+    const c = currentLive.value
+    return c != null ? (c!.createTime ?? 0) : 0
+  })
+
+  const buildMetric = (key: string, labelKey: string, rawValue: number, unitKey: string, hasDivider: boolean): MetricItem => {
+    const value = formatCompactCount(rawValue)
+    const unit = t(unitKey)
+    return {
+      key: key,
+      renderKey: key + '|' + value + '|' + unit,
+      label: t(labelKey),
+      value: value,
+      unit: unit,
+      style: getAdaptiveFontStyle(value),
+      hasDivider: hasDivider,
+    } as MetricItem
+  }
+
+  // 扁平 6 项：前 3 项为首行（带分隔线），后 3 项为次行。
+  // 不返回二维数组，配合模板单层 v-for + 唯一 key，避免嵌套列表复用节点造成数值/单位错位。
+  const metrics = computed<MetricItem[]>((): MetricItem[] => {
+    const summary: LiveSummaryDataParam | null = summaryData.value
+    const onlineCount = audienceCount.value
+    const giftCoins = summary != null ? summary!.totalGiftCoins : 0
+    const gifters = summary != null ? summary!.totalGiftUniqueSenders : 0
+    const gifts = summary != null ? summary!.totalGiftsSent : 0
+    const likes = summary != null ? summary!.totalLikesReceived : 0
+    const messages = summary != null ? summary!.totalMessageSent : 0
+    return [
+      buildMetric('giftCoins', 'liveStatus.giftScore', giftCoins, 'common.pointUnit', true),
+      buildMetric('gifters', 'liveStatus.gifters', gifters, 'common.personUnit', true),
+      buildMetric('gifts', 'liveStatus.giftCount', gifts, 'common.countUnit', true),
+      buildMetric('online', 'liveStatus.onlineCount', onlineCount, 'common.personUnit', false),
+      buildMetric('likes', 'liveStatus.likeCount', likes, 'common.timeUnit', false),
+      buildMetric('messages', 'liveStatus.commenterCount', messages, 'common.messageUnit', false),
+    ]
+  })
+
+  return {
+    liveDurationText: liveDurationText,
+    metrics: metrics,
+  } as RealtimeDataExports
+}

@@ -1,0 +1,235 @@
+<template>
+  <view class="audience-bar" :style="barStyle">
+    <view class="audience-list-entry" @click="openList">
+      <view class="participant-avatars">
+        <view
+          v-for="(user, index) in previewAudiences"
+          :key="avatarKey(user, index)"
+          class="participant-avatar-wrap"
+          :class="index > 0 ? 'participant-avatar-overlap' : ''"
+        >
+          <image :key="avatarImageKeyOf(user, index)" class="participant-avatar" :src="avatarOf(user)" mode="aspectFill" />
+        </view>
+      </view>
+      <view class="participant-count">
+        <text class="count-text">{{ audienceCountText }}</text>
+      </view>
+    </view>
+  </view>
+  <AudienceWelcomeView ref="welcomeViewRef" />
+  <LiveAudienceList v-model="isListVisible" :liveID="liveID" @overlayActiveChange="onOverlayActiveChange" />
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onUnmounted, Ref } from 'vue'
+import { t, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useLiveAudienceState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveAudienceState'
+import { LiveUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { FetchAudienceListOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveAudience'
+import { DEFAULT_AVATAR } from '@/uni_modules/livekit-uvue/constants/index'
+import { getSafeTopRpx } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { AUDIENCE_COUNT_UNIT, MAX_AUDIENCE_COUNT_UNITS, MAX_PREVIEW_AVATARS } from '@/uni_modules/livekit-uvue/components/Player/constants/index'
+import AudienceWelcomeView from '@/uni_modules/livekit-uvue/components/Common/Audience/AudienceWelcomeView/index.uvue'
+import { AudienceWelcomeUser } from '@/uni_modules/livekit-uvue/components/Common/Audience/AudienceWelcomeView/interface'
+import LiveAudienceList from '@/uni_modules/livekit-uvue/components/Common/Audience/LiveAudienceList/index.uvue'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    liveID?: string
+  }>(),
+  {
+    liveID: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'busy', value: boolean): void
+}>()
+
+const safeTopRpx = getSafeTopRpx()
+const barStyle = 'top: ' + safeTopRpx.toString() + 'rpx;'
+
+const audienceState = useLiveAudienceState(props.liveID)
+const audienceList = audienceState.audienceList
+const audienceCount = audienceState.audienceCount
+
+const welcomeViewRef = ref<ComponentPublicInstance | null>(null)
+const isListVisible: Ref<boolean> = ref<boolean>(false)
+const isProfileVisible: Ref<boolean> = ref<boolean>(false)
+
+const avatarRenderKey: Ref<number> = ref<number>(0)
+
+const openList = (): void => {
+  isListVisible.value = true
+}
+
+const onOverlayActiveChange = (active: boolean): void => {
+  isProfileVisible.value = active
+}
+
+const previewAudiences = computed<LiveUserInfoParam[]>((): LiveUserInfoParam[] => {
+  const sliced = audienceList.value.slice(0, MAX_PREVIEW_AVATARS)
+  return sliced.reverse()
+})
+
+const audienceCountText = computed<string>((): string => {
+  const count = Math.max(0, Math.floor(audienceCount.value))
+  if (count >= AUDIENCE_COUNT_UNIT) {
+    const units = Math.min(MAX_AUDIENCE_COUNT_UNITS, Math.floor(count / AUDIENCE_COUNT_UNIT))
+    return units.toString() + t('common.wanUnit') + '+'
+  }
+  return count.toString()
+})
+
+const avatarKey = (user: LiveUserInfoParam, index: number): string => {
+  const id = user.userID ?? ''
+  return id.length > 0 ? id : index.toString()
+}
+
+// #ifndef APP-HARMONY
+const AUDIENCE_AVATAR_KEY = 'participant-avatar'
+// #endif
+const avatarImageKeyOf = (user: LiveUserInfoParam, index: number): string => {
+  // #ifdef APP-HARMONY
+  return avatarRenderKey.value.toString() + '-' + avatarKey(user, index)
+  // #endif
+  // #ifndef APP-HARMONY
+  return AUDIENCE_AVATAR_KEY
+  // #endif
+}
+
+const avatarOf = (user: LiveUserInfoParam): string => {
+  const u = user.avatarURL ?? ''
+  return u.length > 0 ? u : DEFAULT_AVATAR
+}
+
+function extractUser(obj: UTSJSONObject, key: string): UTSJSONObject | null {
+  const sub = obj.getJSON(key)
+  if (sub != null) return sub
+  const str = obj.getString(key)
+  if (str != null && str!.length > 0) {
+    try {
+      return JSON.parse<UTSJSONObject>(str!)
+    } catch (e) {
+      return null
+    }
+  }
+  return null
+}
+
+const onAudienceJoined = (raw: string): void => {
+  let data: UTSJSONObject | null = null
+  try {
+    data = JSON.parse<UTSJSONObject>(raw)
+  } catch (e) {
+    data = null
+  }
+  if (data == null) return
+
+  let user = extractUser(data!, 'audience')
+  if (user == null) user = extractUser(data!, 'userInfo')
+  if (user == null) user = data
+
+  let userID = user!.getString('userID') ?? ''
+  if (userID.length == 0) userID = user!.getString('userId') ?? ''
+  if (userID.length == 0) return
+
+  let userName = user!.getString('userName') ?? ''
+  if (userName.length == 0) userName = user!.getString('nameCard') ?? ''
+  if (userName.length == 0) userName = userID
+
+  const level = user!.getNumber('level') ?? 0
+
+  const target = welcomeViewRef.value
+  if (target != null) {
+    target!.$callMethod('push', {
+      userID: userID,
+      userName: userName,
+      level: level,
+    } as AudienceWelcomeUser)
+  }
+}
+
+const fetchAudienceList = audienceState.fetchAudienceList
+
+watch((): string => props.liveID, (id: string) => {
+  if (id.length > 0) fetchAudienceList({ liveID: id } as FetchAudienceListOptions)
+}, { immediate: true })
+
+watch((): boolean => isListVisible.value || isProfileVisible.value, (isOpen: boolean) => {
+  emit('busy', isOpen)
+})
+
+onMounted(() => {
+  uni.$on('liveAudienceJoined', onAudienceJoined)
+  // #ifdef APP-HARMONY
+  avatarRenderKey.value++
+  // #endif
+})
+
+onUnmounted(() => {
+  uni.$off('liveAudienceJoined', onAudienceJoined)
+})
+</script>
+
+<style>
+
+.audience-bar {
+  position: absolute;
+  right: 116rpx;
+  padding-top: 37rpx;
+  z-index: 1000;
+}
+
+.audience-list-entry {
+  flex-direction: row;
+  align-items: center;
+}
+
+.participant-avatars {
+  flex-direction: row-reverse;
+  align-items: center;
+}
+
+.participant-avatar-wrap {
+  width: 54rpx;
+  height: 54rpx;
+  border-radius: 26rpx;
+  overflow: hidden;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.participant-avatar-overlap {
+  margin-right: -18rpx;
+}
+
+.participant-avatar {
+  width: 48rpx;
+  height: 48rpx;
+  border-radius: 24rpx;
+}
+
+.participant-count {
+  height: 52rpx;
+  min-width: 52rpx;
+  border-radius: 26rpx;
+  background-color: rgba(10, 12, 18, 0.22);
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+  margin-left: 8rpx;
+}
+
+.count-text {
+  color: #FFFFFF;
+  font-size: 24rpx;
+  font-weight: 500;
+}
+</style>

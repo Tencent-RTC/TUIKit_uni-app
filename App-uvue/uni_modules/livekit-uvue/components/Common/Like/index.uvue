@@ -1,0 +1,434 @@
+<template>
+  <view class="like-container">
+    <view
+      v-if="role != 'anchor'"
+      class="like-btn-bg"
+      :style="{ transform: 'scale(' + scaleOf('like').toString() + ')' }"
+      @touchstart="onPressStart"
+      @touchend="onPressEnd"
+      @touchcancel="onPressEnd"
+      @click="handleLikeTap"
+    >
+      <image class="like-btn-icon" src="/uni_modules/livekit-uvue/static/live-like.png" mode="aspectFit" />
+    </view>
+
+    <view v-if="floats.length > 0" :key="layerKey" class="like-float-layer" :style="floatLayerStyle">
+      <view
+        v-for="item in floats"
+        :key="item.id"
+        class="like-float"
+        :style="floatStyle(item)"
+      >
+        <image :key="iconKeyOf(item)" class="like-float-icon" :src="item.iconSrc" mode="aspectFit" />
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onUnmounted, Ref, WatchStopHandle } from 'vue'
+import { useLikeState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LikeState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { SendLikeOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/like'
+import { usePressScale } from '@/uni_modules/livekit-uvue/utils/usePressScale'
+
+import { getBottomBarHeightPx } from '@/uni_modules/livekit-uvue/constants/index'
+import { getSafeBottomPx } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { toPxText } from '@/uni_modules/livekit-uvue/utils/unit'
+
+// 飘心层必须用 position: fixed，锚点是屏幕而不是本组件。
+// 曾被改成 absolute（锚到 .like-container 底边）以绕开退出残留，结果飘心被 .action-buttons
+// 这一行裁掉——本组件只有 88rpx 宽，而层要往左铺 380rpx，超出部分随祖先的裁剪范围一起消失。
+// 同层级的 BarrageInput 也正因为此才用 fixed（见 BarrageView）。
+// 坐标 = 底栏内容高 + 安全区：写死 116rpx 漏算安全区，在 iPhone 13 上会压进底栏 34px、
+// 盖住「更多」按钮；该层 pointer-events: none 在 iOS uvue 上挡不住命中，
+// 表现为有爱心飘过时按钮要点两下。
+// 相应地，退出残留不能靠 onUnmounted 收尾——fixed 节点已不属于组件子树，卸载时改数据不会重绘。
+// 由宿主在切换阶段前调用下方 defineExpose 的 stopFloats 提前清空。
+const floatLayerStyle = 'bottom: ' + toPxText(getBottomBarHeightPx() + getSafeBottomPx()) + ';'
+
+type FloatPoint = {
+  x: number
+  y: number
+}
+
+type FloatItem = {
+  id: number
+  iconSrc: string
+  startX: number
+  tx: number
+  ty: number
+  scale: number
+  opacity: number
+  bornAt: number
+  duration: number
+  path: FloatPoint[]
+}
+
+const props = withDefaults(
+  defineProps<{
+    role?: string
+    liveID?: string
+    paused?: boolean
+  }>(),
+  {
+    role: 'audience',
+    liveID: '',
+    paused: false,
+  }
+)
+
+const REACTION_ICONS: string[] = [
+  '/uni_modules/livekit-uvue/static/reaction-thumb.png',
+  '/uni_modules/livekit-uvue/static/reaction-heart.png',
+  '/uni_modules/livekit-uvue/static/reaction-double-heart.png',
+  '/uni_modules/livekit-uvue/static/reaction-fire.png',
+  '/uni_modules/livekit-uvue/static/reaction-sparkle.png',
+]
+const MAX_FLOATS = 8
+const RISE_Y = -100
+const LAYER_WIDTH = 380
+const BUTTON_CENTER_FROM_RIGHT = 156
+const FRAME_MS = 16
+const SPAWN_THROTTLE_MS = 80
+const OTHERS_SPAWN_GAP_MS = 120
+const MAX_OTHERS_SPAWN = 3
+const BATCH_DELAY_MS = 6000
+const STAGE_ENDS: number[] = [0.125, 0.4225, 0.7025, 0.8075, 1]
+const STAGE_OPACITIES: number[] = [1, 1, 0.66, 0.34, 0.22, 0]
+const START_SCALE = 0.2
+
+const ps = usePressScale()
+const scaleOf = ps.scaleOf
+
+const onPressStart = (): void => {
+  ps.pressStart('like')
+}
+const onPressEnd = (): void => {
+  ps.pressEnd('like')
+}
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+
+const roomID = computed<string>((): string => {
+  const propID = props.liveID
+  if (propID.length > 0) return propID
+  const c = currentLive.value
+  return c != null ? c!.liveID : ''
+})
+
+const likeState = useLikeState(roomID.value)
+const sendLike = likeState.sendLike
+const totalLikeCount = likeState.totalLikeCount
+
+const floats: Ref<FloatItem[]> = ref<FloatItem[]>([])
+const animTick: Ref<number> = ref<number>(0)
+const layerKey = computed<string>((): string => 'like-layer-' + floats.value.length.toString())
+let floatSeq: number = 0
+let tickTimer: number | null = null
+let lastSpawnAt: number = 0
+let disposed: boolean = false
+let burstTimers: number[] = []
+let stopTotalWatch: WatchStopHandle | null = null
+const LIKE_DEBUG = true
+let debugFrames: number = 0
+
+const likeLog = (tag: string, msg: string): void => {
+  if (!LIKE_DEBUG) return
+  console.log('[LikeDebug] ' + tag + ' | ' + msg)
+}
+
+const numText = (value: number, digits: number): string => {
+  const base = Math.pow(10, digits)
+  return (Math.round(value * base) / base).toString()
+}
+
+const pendingCount: Ref<number> = ref<number>(0)
+let batchTimer: number | null = null
+let lastSendAt: number = 0
+let selfPendingLikes: number = 0
+let lastTotalLikeCount: number = 0
+let stopRoomWatch: WatchStopHandle | null = null
+
+const lerp = (from: number, to: number, ratio: number): number => from + (to - from) * ratio
+const easeOutCubic = (ratio: number): number => 1 - Math.pow(1 - ratio, 3)
+
+const updateFloat = (item: FloatItem, progress: number): void => {
+  if (progress < STAGE_ENDS[0]) {
+    const ratio = easeOutCubic(progress / STAGE_ENDS[0])
+    item.tx = 0
+    item.ty = lerp(0, RISE_Y, ratio)
+    item.scale = lerp(START_SCALE, 1, ratio)
+    item.opacity = 1
+    return
+  }
+  const _found = STAGE_ENDS.findIndex((end: number, index: number): boolean => index > 0 && progress < end)
+  const stage: number = _found >= 1 ? _found : STAGE_ENDS.length - 1
+  const ratio = (progress - STAGE_ENDS[stage - 1]) / (STAGE_ENDS[stage] - STAGE_ENDS[stage - 1])
+  const from = item.path[stage - 1]
+  const to = item.path[stage]
+  item.tx = lerp(from.x, to.x, ratio)
+  item.ty = lerp(from.y, to.y, ratio)
+  item.scale = 1
+  item.opacity = lerp(STAGE_OPACITIES[stage], STAGE_OPACITIES[stage + 1], ratio)
+}
+
+const stopFloats = (): void => {
+  if (tickTimer != null) clearTimeout(tickTimer!)
+  tickTimer = null
+  const timers = burstTimers
+  burstTimers = []
+  for (let i = 0; i < timers.length; i++) clearTimeout(timers[i])
+  if (floats.value.length > 0) floats.value.splice(0, floats.value.length)
+}
+
+function tickFloats(): void {
+  if (disposed) {
+    tickTimer = null
+    return
+  }
+  if (floats.value.length == 0) {
+    tickTimer = null
+    return
+  }
+  const now = Date.now()
+  for (let i = floats.value.length - 1; i >= 0; i--) {
+    const item = floats.value[i]
+    const progress = (now - item.bornAt) / item.duration
+    if (progress >= 1) {
+      floats.value.splice(i, 1)
+    } else {
+      updateFloat(item, progress)
+    }
+  }
+  animTick.value++
+  tickTimer = setTimeout(() => { tickFloats() }, FRAME_MS)
+}
+
+const buildFloatPath = (): FloatPoint[] => {
+  const rise = 100 + Math.random() * 60
+  const drift = (min: number): number => -(min + Math.random() * 4)
+  const path: FloatPoint[] = [
+    { x: 0, y: RISE_Y } as FloatPoint,
+    { x: drift(8), y: RISE_Y - rise * 0.34 } as FloatPoint,
+    { x: drift(2), y: RISE_Y - rise * 0.66 } as FloatPoint,
+    { x: drift(10), y: RISE_Y - rise * 0.78 } as FloatPoint,
+    { x: drift(6), y: RISE_Y - rise } as FloatPoint,
+  ]
+  return path
+}
+
+// #ifndef APP-HARMONY
+const LIKE_FLOAT_ICON_KEY = 'like-float-icon'
+// #endif
+const iconKeyOf = (item: FloatItem): string => {
+  // #ifdef APP-HARMONY
+  return 'like-float-' + item.id.toString()
+  // #endif
+  // #ifndef APP-HARMONY
+  return LIKE_FLOAT_ICON_KEY
+  // #endif
+}
+
+const floatStyle = (item: FloatItem): UTSJSONObject => {
+  const _t = animTick.value
+  return {
+    left: (item.startX - 40).toString() + 'rpx',
+    transform: 'translate(' + item.tx.toString() + 'rpx, ' + item.ty.toString() + 'rpx) scale(' + item.scale.toString() + ')',
+    opacity: item.opacity,
+  } as UTSJSONObject
+}
+
+const spawnFloat = (): void => {
+  if (disposed) return
+  const now = Date.now()
+  const styleSample = (item: FloatItem): string => {
+    if (!LIKE_DEBUG) return ''
+    return 'style=' + JSON.stringify(floatStyle(item))
+  }
+  if (now - lastSpawnAt < SPAWN_THROTTLE_MS) {
+    likeLog('spawn', '跳过节流 gap=' + (now - lastSpawnAt).toString() + 'ms')
+    return
+  }
+  lastSpawnAt = now
+  const item: FloatItem = {
+    id: ++floatSeq,
+    iconSrc: REACTION_ICONS[Math.floor(Math.random() * REACTION_ICONS.length)],
+    startX: LAYER_WIDTH - BUTTON_CENTER_FROM_RIGHT + (Math.random() * 20 - 10),
+    tx: 0,
+    ty: 0,
+    scale: START_SCALE,
+    opacity: 1,
+    bornAt: now,
+    duration: 1500 + Math.round(Math.random() * 200),
+    path: buildFloatPath(),
+  } as FloatItem
+  if (floats.value.length >= MAX_FLOATS) floats.value.splice(0, 1)
+  floats.value.push(item)
+  if (tickTimer == null) tickTimer = setTimeout(tickFloats, FRAME_MS)
+}
+
+const spawnOthersFloats = (count: number): void => {
+  let total = count
+  if (total < 1) total = 1
+  if (total > MAX_OTHERS_SPAWN) total = MAX_OTHERS_SPAWN
+  for (let i = 0; i < total; i++) {
+    if (i == 0) {
+      spawnFloat()
+    } else {
+      const id = setTimeout((): void => {
+        spawnFloat()
+      }, i * OTHERS_SPAWN_GAP_MS)
+      burstTimers.push(id)
+    }
+  }
+}
+
+const clearBatchTimer = (): void => {
+  if (batchTimer != null) clearTimeout(batchTimer!)
+  batchTimer = null
+}
+
+const flushLikes = (): void => {
+  if (pendingCount.value <= 0) return
+  const count = pendingCount.value
+  pendingCount.value = 0
+  lastSendAt = Date.now()
+  clearBatchTimer()
+  sendLike({
+    liveID: roomID.value,
+    count: count,
+    fail: (code: number, msg: string): void => {
+      console.error('sendLike failed, code: ' + code.toString() + ', msg: ' + msg)
+    },
+  } as SendLikeOptions)
+}
+
+let lastVibrateAt: number = 0
+
+const vibrateLikeFeedback = (): void => {
+  const now = Date.now()
+  if (now - lastVibrateAt < SPAWN_THROTTLE_MS) return
+  lastVibrateAt = now
+  uni.vibrateShort({
+    type: 'light',
+    fail: (_res: VibrateShortFail): void => {
+      // 设备不支持或用户关闭了振动反馈时静默跳过，不影响点赞主流程
+    },
+  } as VibrateShortOptions)
+}
+
+const handleLikeTap = (): void => {
+  if (props.role == 'anchor' || props.paused) return
+  vibrateLikeFeedback()
+  spawnFloat()
+  pendingCount.value += 1
+  selfPendingLikes += 1
+  const sinceLastSend = Date.now() - lastSendAt
+  if (lastSendAt == 0 || sinceLastSend >= BATCH_DELAY_MS) {
+    flushLikes()
+    return
+  }
+  if (batchTimer == null) batchTimer = setTimeout(flushLikes, BATCH_DELAY_MS - sinceLastSend)
+}
+
+stopTotalWatch = watch(totalLikeCount, (next: number) => {
+  if (disposed) return
+  const total = next
+  const previous = lastTotalLikeCount
+  lastTotalLikeCount = total
+  if (previous == 0) return
+  const delta = total - previous
+  if (delta <= 0) return
+  let ownLikes = delta
+  if (selfPendingLikes < ownLikes) ownLikes = selfPendingLikes
+  selfPendingLikes -= ownLikes
+  const othersLikes = delta - ownLikes
+  if (othersLikes > 0 && !props.paused) spawnOthersFloats(othersLikes)
+})
+
+onMounted(() => {
+  disposed = false
+  stopRoomWatch = watch(
+    roomID,
+    (id: string) => {
+      if (id.length == 0) return
+      lastTotalLikeCount = 0
+      selfPendingLikes = 0
+      useLikeState(id)
+    },
+    { immediate: true } as WatchOptions
+  )
+})
+
+onUnmounted(() => {
+  if (stopRoomWatch != null) stopRoomWatch!()
+  stopRoomWatch = null
+  if (stopTotalWatch != null) stopTotalWatch!()
+  stopTotalWatch = null
+  stopFloats()
+  disposed = true
+  clearBatchTimer()
+})
+
+watch((): boolean => props.paused, (next: boolean) => {
+  if (next) stopFloats()
+})
+
+defineExpose({ registerLike: handleLikeTap, stopFloats: stopFloats })
+</script>
+
+<style>
+.like-container {
+  position: relative;
+  width: 88rpx;
+  height: 72rpx;
+  flex-direction: row;
+  align-items: center;
+}
+
+/* 对齐 iOS LivingView 底栏按钮与设计稿：填充 #0A0A0F @ 18% */
+.like-btn-bg {
+  width: 72rpx;
+  height: 72rpx;
+  background-color: rgba(10, 10, 15, 0.18);
+  border-radius: 36rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.055);
+  margin-left: 16rpx;
+  justify-content: center;
+  align-items: center;
+  transition-property: transform;
+  transition-duration: 120ms;
+  transition-timing-function: ease;
+}
+
+.like-btn-icon {
+  width: 72rpx;
+  height: 72rpx;
+}
+
+.like-float-layer {
+  position: fixed;
+  right: -80rpx;
+  width: 380rpx;
+  height: 520rpx;
+  z-index: 100;
+  pointer-events: none;
+}
+
+.like-float {
+  position: absolute;
+  bottom: -40rpx;
+  width: 80rpx;
+  height: 80rpx;
+  transform-origin: center center;
+}
+
+.like-float-icon {
+  width: 80rpx;
+  height: 80rpx;
+}
+</style>

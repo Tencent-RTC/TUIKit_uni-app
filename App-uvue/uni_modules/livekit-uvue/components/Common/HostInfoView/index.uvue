@@ -1,0 +1,267 @@
+<template>
+  <view class="host-capsule">
+    <image :key="avatarRenderKey" class="host-avatar" :src="avatarSrc" mode="aspectFill" @error="onAvatarError" />
+    <view class="host-details">
+      <text class="host-name" :numberOfLines="1">{{ ttp('audience.hostLive', { name: hostName }) }}</text>
+      <text class="host-meta" :numberOfLines="1">{{ ttp('audience.likeCount', { count: likeCountText }) }}</text>
+    </view>
+    <view v-if="role == 'anchor'" class="fan-club-button" @click.stop="onFanClubTap">
+      <image class="fan-club-icon" src="/uni_modules/livekit-uvue/static/icon/fan-club.png" mode="scaleToFill" />
+    </view>
+    <view
+      v-else
+      class="follow-button"
+      :class="{ 'follow-button-following': isFollowing }"
+      @click="handleFollowTap"
+    >
+      <text class="follow-text" :class="{ 'follow-text-following': isFollowing }">
+        {{ isFollowing ? tt('audience.followed') : tt('audience.follow') }}
+      </text>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, Ref, ComputedRef } from 'vue'
+import { t, registerLocale, tt, ttp } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { DEFAULT_AVATAR } from '@/uni_modules/livekit-uvue/constants/index'
+import { isUserFollowed, toggleUserFollowed } from '@/uni_modules/livekit-uvue/utils/followStore'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { useLikeState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LikeState'
+import { LiveInfoParam, LiveUserInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const props = defineProps<{
+  role?: string
+  liveID?: string
+}>()
+
+const emit = defineEmits<{
+  (e: 'fanClubTap'): void
+}>()
+
+const TEN_THOUSAND = 10000
+const HUNDRED_THOUSAND = 100000
+const MAX_HOST_NAME_LENGTH = 6
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+
+const roomID = computed<string>((): string => {
+  const propID = props.liveID
+  if (propID != null && (propID as string).length > 0) return propID as string
+  const c = currentLive.value
+  return c != null ? c!.liveID : ''
+})
+
+const likeState = useLikeState(roomID.value)
+const totalLikeCount = likeState.totalLikeCount
+
+const owner = computed<LiveUserInfoParam | null>((): LiveUserInfoParam | null => {
+  const c = currentLive.value
+  if (c == null) return null
+  const o = c!.liveOwner
+  return o != null ? o! : null
+})
+
+const isAvatarFailed = ref<boolean>(false)
+const isFollowing = ref<boolean>(false)
+
+const avatarKey: Ref<number> = ref<number>(0)
+onMounted(() => {
+  // #ifdef APP-HARMONY
+  avatarKey.value++
+  // #endif
+})
+
+const formatCount = (count: number): string => {
+  let value = Math.floor(count)
+  if (value < 0) value = 0
+  if (value >= HUNDRED_THOUSAND) {
+    return Math.floor(value / TEN_THOUSAND).toString() + t('common.wanUnit') + '+'
+  }
+  if (value < TEN_THOUSAND) return value.toString()
+  const units = (value as number) / TEN_THOUSAND
+  if (units >= 10) {
+    return Math.floor(units).toString() + t('common.wanUnit')
+  }
+  const rounded = Math.round(units * 10) / 10
+  return rounded.toString() + t('common.wanUnit')
+}
+
+const avatarSrc = computed<string>((): string => {
+  const o = owner.value
+  let url = ''
+  if (o != null) {
+    const a = o!.avatarURL
+    if (a != null) url = (a as string).trim()
+  }
+  if (isAvatarFailed.value || url.length == 0 || url == 'null' || url == 'undefined') {
+    return DEFAULT_AVATAR
+  }
+  return url
+})
+
+// #ifndef APP-HARMONY
+const HOST_AVATAR_KEY = 'host-avatar'
+// #endif
+const avatarRenderKey: ComputedRef<string> = computed<string>((): string => {
+  // #ifdef APP-HARMONY
+  return avatarKey.value.toString() + '-' + avatarSrc.value
+  // #endif
+  // #ifndef APP-HARMONY
+  return HOST_AVATAR_KEY
+  // #endif
+})
+
+const hostName = computed<string>((): string => {
+  const o = owner.value
+  if (o == null) return ''
+  let name = ''
+  const userName = o!.userName
+  if (userName != null && (userName as string).length > 0) {
+    name = userName as string
+  } else {
+    const id = o!.userID
+    if (id != null) name = id as string
+  }
+  if (name.length > MAX_HOST_NAME_LENGTH) {
+    return name.substring(0, MAX_HOST_NAME_LENGTH) + '…'
+  }
+  return name
+})
+
+const likeCountText = computed<string>((): string => {
+  return formatCount(totalLikeCount.value)
+})
+
+const onAvatarError = (): void => {
+  isAvatarFailed.value = true
+}
+
+const onFanClubTap = (): void => {
+  emit('fanClubTap')
+}
+
+const handleFollowTap = (): void => {
+  const o = owner.value
+  if (o == null) return
+  const ownerID = o!.userID
+  if (ownerID != null && (ownerID as string).length > 0) {
+    isFollowing.value = toggleUserFollowed(ownerID as string)
+  }
+}
+
+watch(
+  (): string | null => {
+    const o = owner.value
+    return o != null ? o!.userID : null
+  },
+  (ownerID: string | null) => {
+    if (ownerID != null && (ownerID as string).length > 0) {
+      isFollowing.value = isUserFollowed(ownerID as string)
+    }
+  },
+  { immediate: true } as WatchOptions
+)
+
+watch(
+  (): string | null => {
+    const o = owner.value
+    return o != null ? o!.avatarURL : null
+  },
+  () => {
+    isAvatarFailed.value = false
+  }
+)
+</script>
+
+<style>
+.host-capsule {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  max-width: 440rpx;
+  height: 72rpx;
+  padding: 4rpx;
+  border-radius: 36rpx;
+  border: 2rpx solid rgba(255, 255, 255, 0.06);
+  background-color: rgba(10, 12, 18, 0.3);
+  background-image: linear-gradient(to right, rgba(10, 12, 18, 0.3), rgba(255, 91, 122, 0.22));
+}
+
+.host-avatar {
+  width: 64rpx;
+  height: 64rpx;
+  border-radius: 32rpx;
+  margin-right: 12rpx;
+  flex-shrink: 0;
+}
+
+.host-details {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.host-name {
+  color: #FFFFFF;
+  font-size: 24rpx;
+  line-height: 28rpx;
+  font-weight: 500;
+  margin-bottom: 2rpx;
+  max-width: 240rpx;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-meta {
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 16rpx;
+  max-width: 240rpx;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.fan-club-button {
+  width: 84rpx;
+  height: 56rpx;
+  margin-left: 12rpx;
+  flex-shrink: 0;
+}
+
+.fan-club-icon {
+  width: 84rpx;
+  height: 56rpx;
+}
+
+.follow-button {
+  height: 54rpx;
+  width: 88rpx;
+  border-radius: 27rpx;
+  background-color: #FE2876;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  margin-left: 16rpx;
+  flex-shrink: 0;
+}
+
+.follow-button-following {
+  background-color: rgba(254, 40, 118, 0.25);
+}
+
+.follow-text {
+  color: #FFFFFF;
+  font-size: 26rpx;
+  font-weight: 600;
+}
+
+.follow-text-following {
+  color: rgba(255, 255, 255, 0.82);
+}
+</style>

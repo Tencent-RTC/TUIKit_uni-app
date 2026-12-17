@@ -1,0 +1,480 @@
+<template>
+  <view class="prepare-view">
+    <view class="navigate-back-arrow" @tap="onBackTap" :style="contentVisibilityStyle">
+      <image class="navigate-back-arrow-image" src="/uni_modules/livekit-uvue/static/icon/left-arrow.png"></image>
+    </view>
+    <view class="prepare-header" :style="contentVisibilityStyle" @click.stop="onHeaderClick">
+      <view class="cover-btn" @click="onEditCoverTap">
+        <image class="cover-thumb" :src="coverURL" mode="aspectFill" @error="onCoverLoadError" />
+        <view class="cover-label-bar" @click.stop="onEditCoverTap">
+          <text class="cover-label">{{ tt('anchor.editCover') }}</text>
+        </view>
+      </view>
+      <input
+        ref="liveTitleInputRef"
+        class="room-title"
+        v-model="liveTitle"
+        @input="onLiveTitleInput"
+        @focus="onLiveTitleFocus"
+        @blur="onLiveTitleBlur"
+        :focus="isLiveTitleFocused"
+        :adjust-position="false"
+        :placeholder="tt('anchor.defaultTitle')"
+        cursor-color="#FFFFFF"
+        :placeholder-style="TITLE_PLACEHOLDER_STYLE"
+      />
+      <text class="room-topic" @click.stop="onEditLiveTitleTap">{{ tt('anchor.editTopic') }}</text>
+    </view>
+    <view class="prepare-actions" :style="contentVisibilityStyle">
+      <view class="prepare-action" @tap="onBeautyTap">
+        <view class="pa-icon">
+          <image class="pa-img" src="/uni_modules/livekit-uvue/static/icon/prepare-beauty.png" mode="aspectFit" />
+        </view>
+        <text class="pa-label">{{ tt('anchor.beauty') }}</text>
+      </view>
+      <view class="prepare-action" @tap="onFlipCameraTap">
+        <view class="pa-icon">
+          <image class="pa-img" src="/uni_modules/livekit-uvue/static/icon/prepare-flip.png" mode="aspectFit" />
+        </view>
+        <text class="pa-label">{{ tt('anchor.flipCamera') }}</text>
+      </view>
+      <view class="prepare-action" @tap="onMoreTap">
+        <view class="pa-icon">
+          <image class="pa-img" src="/uni_modules/livekit-uvue/static/icon/prepare-grid4.png" mode="aspectFit" />
+        </view>
+        <text class="pa-label">{{ tt('anchor.more') }}</text>
+      </view>
+    </view>
+    <view class="start-btn" :style="startButtonStyle" @tap="onStartLiveTap">
+      <image class="start-btn-bg" src="/uni_modules/livekit-uvue/static/background/start-btn-bg.png" mode="scaleToFill" />
+      <view class="start-btn-ring" />
+      <image class="start-dot" src="/uni_modules/livekit-uvue/static/icon/start-dot.png" mode="aspectFit" />
+      <text class="start-btn-text">{{ tt('anchor.startLive') }}</text>
+    </view>
+    <BeautyPanel v-model="isBeautyPanelVisible" />
+    <CountdownOverlay v-model="isCountdownVisible" @finished="onCountdownFinished" />
+    <CoverPickerPanel v-model="isCoverPickerVisible" :selectedURL="coverURL" @select="onCoverSelect" />
+    <BeforeLiveMorePanel v-model="isMorePanelVisible" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, onMounted, Ref } from 'vue'
+import { t, registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useBaseBeautyState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/BaseBeautyState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { DeviceStatus, UpdateVideoQualityOptions, OpenLocalCameraOptions, OpenLocalMicrophoneOptions, SwitchCameraOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { VideoQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { TakeSeatMode, LiveInfoParam, CreateLiveOptions, FetchLiveListOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { SetSmoothLevelOptions, SetWhitenessLevelOptions, SetRuddyLevelOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/baseBeauty'
+import { getByteLength } from '@/uni_modules/tuikit-atomicx-uvue/utils/stringUtils'
+import { ensureMediaPermission, isMediaPermissionDenied } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { getBottomBarCenteredBottomPx } from '@/uni_modules/livekit-uvue/constants/index'
+import { LIVE_MUTE_PLACEHOLDER_IMAGE, preloadLiveImages } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { getLiveErrorMessage } from '@/uni_modules/livekit-uvue/utils/liveErrorHandler/index'
+import { setSdkLanguageFromSystem } from '@/uni_modules/livekit-uvue/utils/setSdkLanguageFromSystem'
+import BeautyPanel from '@/uni_modules/livekit-uvue/components/Common/Beauty/BeautyPanel/index.uvue'
+import CountdownOverlay from './CountdownOverlay/index.uvue'
+import CoverPickerPanel from './CoverPickerPanel/index.uvue'
+import BeforeLiveMorePanel from './BeforeLiveMorePanel/index.uvue'
+import { BeautySnapshot } from '@/uni_modules/livekit-uvue/components/Pusher/types'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const liveListState = useLiveListState()
+const createLive = liveListState.createLive
+const fetchLiveList = liveListState.fetchLiveList
+const callExperimentalAPI = liveListState.callExperimentalAPI
+
+const deviceState = useDeviceState()
+const openLocalCamera = deviceState.openLocalCamera
+const openLocalMicrophone = deviceState.openLocalMicrophone
+const isFrontCamera = deviceState.isFrontCamera
+const cameraStatus = deviceState.cameraStatus
+const microphoneStatus = deviceState.microphoneStatus
+const switchCamera = deviceState.switchCamera
+const updateVideoQuality = deviceState.updateVideoQuality
+
+const baseBeautyState = useBaseBeautyState()
+const smoothLevel = baseBeautyState.smoothLevel
+const whitenessLevel = baseBeautyState.whitenessLevel
+const ruddyLevel = baseBeautyState.ruddyLevel
+const setSmoothLevel = baseBeautyState.setSmoothLevel
+const setWhitenessLevel = baseBeautyState.setWhitenessLevel
+const setRuddyLevel = baseBeautyState.setRuddyLevel
+
+const props = withDefaults(
+  defineProps<{
+    templateLayout?: number
+    liveID?: string
+  }>(),
+  {
+    templateLayout: 600,
+    liveID: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:templateLayout', value: number): void
+  (e: 'back'): void
+  (e: 'started'): void
+}>()
+
+const DEFAULT_COVER_URL = 'https://liteav-test-1252463788.cos.ap-guangzhou.myqcloud.com/live/live_cover1.png'
+const TITLE_PLACEHOLDER_STYLE = 'color: rgba(255, 255, 255, 0.5);'
+
+const coverURL: Ref<string> = ref<string>(DEFAULT_COVER_URL)
+const liveTitle: Ref<string> = ref<string>(t('anchor.defaultTitle'))
+const liveMode: Ref<string> = ref<string>(t('anchor.defaultLiveMode'))
+const isCountdownVisible: Ref<boolean> = ref<boolean>(false)
+const isStartingLive: Ref<boolean> = ref<boolean>(false)
+const isMorePanelVisible: Ref<boolean> = ref<boolean>(false)
+const isCoverPickerVisible: Ref<boolean> = ref<boolean>(false)
+const isBeautyPanelVisible: Ref<boolean> = ref<boolean>(false)
+const isLiveTitleFocused: Ref<boolean> = ref<boolean>(false)
+const lastValidLiveTitle: Ref<string> = ref<string>(liveTitle.value)
+const liveTitleInputRef = ref<UniInputElement | null>(null)
+
+const START_BUTTON_HEIGHT_RPX = 104
+
+const startButtonBottomPx = getBottomBarCenteredBottomPx(uni.rpx2px(START_BUTTON_HEIGHT_RPX))
+
+// 进入准备页即申请预览所需权限，对应原生 iOS / Android PusherView 的 startPreviewIfNeeded。
+// 结果只决定能否开预览：权限被拒既不提示也不拦截开播（原生主播端同样不校验权限）。
+const requestMediaPermissions = async (): Promise<void> => {
+  await ensureMediaPermission('camera')
+  await ensureMediaPermission('microphone')
+}
+
+onMounted(() => {
+  setSdkLanguageFromSystem()
+  updateVideoQuality({ quality: VideoQualityValue.QUALITY_720P } as UpdateVideoQualityOptions)
+  requestMediaPermissions()
+  setTimeout(() => {
+    preloadLiveImages([LIVE_MUTE_PLACEHOLDER_IMAGE], 1)
+  }, 1500)
+})
+
+const isPublicVisible = computed<boolean>((): boolean => liveMode.value == t('anchor.defaultLiveMode'))
+const contentVisibilityStyle = computed<string>((): string => (isCountdownVisible.value || isStartingLive.value) ? 'visibility: hidden;' : 'visibility: visible;')
+const startButtonStyle = computed<string>((): string => {
+  const visibility = (isCountdownVisible.value || isStartingLive.value) ? 'visibility: hidden;' : 'visibility: visible;'
+  return visibility + ' bottom: ' + startButtonBottomPx.toString() + 'px;'
+})
+
+const onBackTap = (): void => {
+  emit('back')
+}
+
+// prepare-header 自行消费 click，避免冒泡到 Pusher 根容器触发 uni.hideKeyboard 打断标题编辑
+const onHeaderClick = (): void => {}
+
+const onEditCoverTap = (): void => {
+  const inputElement = liveTitleInputRef.value
+  if (inputElement != null) inputElement!.blur()
+  uni.hideKeyboard()
+  isCoverPickerVisible.value = true
+}
+
+const onCoverLoadError = (): void => {
+  coverURL.value = DEFAULT_COVER_URL
+}
+
+const onLiveTitleInput = (event: UniInputEvent): void => {
+  const inputValue = event.detail.value
+  liveTitle.value = inputValue
+  if (getByteLength(inputValue) <= 100) {
+    lastValidLiveTitle.value = inputValue
+    return
+  }
+  setTimeout(() => {
+    liveTitle.value = lastValidLiveTitle.value
+  }, 0)
+  uni.showToast({
+    title: t('voice.titleLimit'),
+    icon: 'none',
+    duration: 2000,
+  } as ShowToastOptions)
+}
+
+const onLiveTitleFocus = (): void => {
+  isLiveTitleFocused.value = true
+}
+
+const onLiveTitleBlur = (): void => {
+  isLiveTitleFocused.value = false
+}
+
+const onEditLiveTitleTap = (): void => {
+  if (isLiveTitleFocused.value) return
+  isLiveTitleFocused.value = true
+  const inputElement = liveTitleInputRef.value
+  if (inputElement != null) inputElement!.focus()
+}
+
+const onBeautyTap = (): void => {
+  isBeautyPanelVisible.value = true
+}
+
+const onFlipCameraTap = (): void => {
+  switchCamera({ isFront: !isFrontCamera.value } as SwitchCameraOptions)
+}
+
+const onMoreTap = (): void => {
+  isMorePanelVisible.value = true
+}
+
+// 权限已明确被拒时不再调用开设备接口，避免开播过程中再弹系统权限框；
+// 判断方式与 usePusherAppHideShow.resumeCaptureAfterPermissionGrant 一致。
+const ensureCaptureStarted = (): void => {
+  if (cameraStatus.value != DeviceStatus.ON && !isMediaPermissionDenied('camera')) {
+    openLocalCamera({ isFront: isFrontCamera.value } as OpenLocalCameraOptions)
+  }
+  if (microphoneStatus.value != DeviceStatus.ON && !isMediaPermissionDenied('microphone')) {
+    openLocalMicrophone(null)
+  }
+}
+
+// 与原生 iOS / Android 一致：开播不校验权限，权限只影响预览与采集。
+const onStartLiveTap = (): void => {
+  ensureCaptureStarted()
+  isCountdownVisible.value = true
+}
+
+const onCoverSelect = (selectedURL: string): void => {
+  coverURL.value = selectedURL
+}
+
+const setLocalVideoMuteImage = (): void => {
+  const params: UTSJSONObject = { image: LIVE_MUTE_PLACEHOLDER_IMAGE }
+  const data: UTSJSONObject = { api: 'setLocalVideoMuteImage', params: params }
+  const jsonData: string = JSON.stringify(data) ?? ''
+  callExperimentalAPI({ jsonData: jsonData })
+}
+
+const startLiveAfterCountdown = (): void => {
+  const beautySnapshot: BeautySnapshot = {
+    smoothLevel: smoothLevel.value,
+    whitenessLevel: whitenessLevel.value,
+    ruddyLevel: ruddyLevel.value,
+  }
+  const trimmedTitle = liveTitle.value.trim()
+  const liveName = trimmedTitle.length > 0 ? trimmedTitle : t('anchor.defaultTitle')
+
+  const liveInfo: LiveInfoParam = {
+    liveID: props.liveID,
+    liveName: liveName,
+    coverURL: coverURL.value,
+    isSeatEnabled: true,
+    seatMode: TakeSeatMode.APPLY,
+    maxSeatCount: 0,
+    isPublicVisible: isPublicVisible.value,
+    keepOwnerOnSeat: true,
+    seatLayoutTemplateID: props.templateLayout,
+  }
+
+  createLive({
+    liveInfo: liveInfo,
+    success: (_liveInfo: string) => {
+      emit('started')
+      fetchLiveList({ cursor: '', count: 20 } as FetchLiveListOptions)
+      ensureCaptureStarted()
+      setLocalVideoMuteImage()
+
+      smoothLevel.value = beautySnapshot.smoothLevel
+      whitenessLevel.value = beautySnapshot.whitenessLevel
+      ruddyLevel.value = beautySnapshot.ruddyLevel
+      if (beautySnapshot.smoothLevel > 0) {
+        setSmoothLevel({ smoothLevel: beautySnapshot.smoothLevel } as SetSmoothLevelOptions)
+      }
+      if (beautySnapshot.whitenessLevel > 0) {
+        setWhitenessLevel({ whitenessLevel: beautySnapshot.whitenessLevel } as SetWhitenessLevelOptions)
+      }
+      if (beautySnapshot.ruddyLevel > 0) {
+        setRuddyLevel({ ruddyLevel: beautySnapshot.ruddyLevel } as SetRuddyLevelOptions)
+      }
+    },
+    fail: (errCode: number, errMsg: string) => {
+      isStartingLive.value = false
+      console.error('createLive fail errCode: ' + errCode.toString() + ', errMsg: ' + errMsg)
+      showLiveToast(t('anchor.createFailed') + ': ' + getLiveErrorMessage(errCode))
+    },
+  } as CreateLiveOptions)
+}
+
+const onCountdownFinished = (): void => {
+  isStartingLive.value = true
+  startLiveAfterCountdown()
+}
+</script>
+
+<style>
+.prepare-view {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(0, 0, 0, 0.01);
+}
+
+.navigate-back-arrow {
+  position: absolute;
+  top: 130rpx;
+  left: 60rpx;
+  z-index: 1000;
+  width: 60rpx;
+  height: 60rpx;
+}
+
+.navigate-back-arrow-image {
+  width: 20rpx;
+  height: 35rpx;
+}
+
+.prepare-header {
+  position: fixed;
+  top: 264rpx;
+  left: 0;
+  right: 0;
+  flex-direction: column;
+  align-items: center;
+}
+
+.cover-btn {
+  position: relative;
+  width: 116rpx;
+  height: 116rpx;
+}
+
+.cover-thumb {
+  width: 116rpx;
+  height: 116rpx;
+  border-radius: 28rpx;
+}
+
+.cover-label-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding-top: 6rpx;
+  padding-bottom: 6rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  background-color: rgba(0, 0, 0, 0.5);
+  border-bottom-left-radius: 28rpx;
+  border-bottom-right-radius: 28rpx;
+}
+
+.cover-label {
+  font-size: 20rpx;
+  color: #BFBFBF;
+}
+
+.room-title {
+  margin-top: 64rpx;
+  width: 590rpx;
+  font-size: 40rpx;
+  font-weight: 600;
+  color: #FFFFFF;
+  text-align: center;
+  lines: 1;
+}
+
+.room-topic {
+  margin-top: 8rpx;
+  padding-left: 32rpx;
+  padding-right: 32rpx;
+  font-size: 24rpx;
+  color: rgba(255, 255, 255, 0.7);
+}
+
+.prepare-actions {
+  position: fixed;
+  bottom: 252rpx;
+  left: 0;
+  right: 0;
+  flex-direction: row;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.prepare-action {
+  width: 136rpx;
+  margin-left: 32rpx;
+  margin-right: 32rpx;
+  flex-direction: column;
+  align-items: center;
+}
+
+.pa-icon {
+  width: 104rpx;
+  height: 104rpx;
+  border-radius: 52rpx;
+  background-color: rgba(20, 20, 22, 0.5);
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.1);
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 14rpx;
+}
+
+.pa-img {
+  width: 58rpx;
+  height: 58rpx;
+}
+
+.pa-label {
+  font-size: 22rpx;
+  font-weight: 600;
+  color: #FFFFFF;
+}
+
+.start-btn {
+  position: fixed;
+  left: 40rpx;
+  width: 670rpx;
+  height: 104rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.start-btn-bg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 670rpx;
+  height: 104rpx;
+}
+
+.start-btn-ring {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 670rpx;
+  height: 102rpx;
+  border-radius: 52rpx;
+  border-width: 3rpx;
+  border-style: solid;
+  border-color: #4A9EFF;
+}
+
+.start-dot {
+  width: 48rpx;
+  height: 48rpx;
+  margin-right: 12rpx;
+}
+
+.start-btn-text {
+  font-size: 32rpx;
+  font-weight: 600;
+  color: #FFFFFF;
+}
+</style>
