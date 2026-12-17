@@ -1,0 +1,350 @@
+<template>
+  <view class="live-container" @click="handleHideInput" :style="containerStyle">
+    <LiveStreamView
+      ref="liveStreamRef"
+      v-if="liveID.length > 0 && !isLiveEnded"
+      :liveID="liveID"
+      :isAnchor="true"
+      :templateLayout="templateLayout"
+      :isInRoom="isStartLive"
+      @streamViewClick="showAnchorViewClickPanel"
+      @stageActiveChange="onStageActiveChange"
+    ></LiveStreamView>
+    <LiveSummaryView
+      v-if="isLiveEnded"
+      :summary="liveSummary"
+      @close="exitLive"
+    />
+    <LivingView
+      ref="livingRef"
+      v-else-if="isStartLive"
+      :liveID="liveID"
+      :safeArea="livingSafeArea"
+      :stageActive="isStageActive"
+      @ended="onLiveEnded"
+      @stageTap="onAnchorStageTap"
+    />
+    <PrepareView
+      v-else
+      v-model:templateLayout="templateLayout"
+      :liveID="liveID"
+      @back="exitLive"
+      @started="onStartLive"
+    />
+    <Toast :duration="2000" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onBeforeMount, onMounted, onUnmounted, Ref, ComputedRef } from 'vue'
+import { acquireKeepScreenOn, releaseKeepScreenOn } from '@/uni_modules/tuikit-atomicx-uvue'
+import { resetLocalGuest } from '@/uni_modules/livekit-uvue/utils/localGuest'
+import { useAudioEffectState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/AudioEffectState'
+import { SetAudioChangerTypeOptions, SetAudioReverbTypeOptions, SetVoiceEarMonitorEnableOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/audioEffect'
+import { AudioChangerTypeValue, AudioReverbTypeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { useBaseBeautyState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/BaseBeautyState'
+import { SetSmoothLevelOptions, SetWhitenessLevelOptions, SetRuddyLevelOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/baseBeauty'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { MirrorType, VolumeOptions, OpenLocalCameraOptions, SwitchMirrorOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { LiveStatisticsData, LeaveLiveOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { useLiveSummaryState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSummaryState'
+import { LiveSummaryDataParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSummary'
+import { t, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { isMediaPermissionDenied, isPermissionPrompting } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index.uts'
+import { toMsTimestamp } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { getSafeArea, getWindowHeight, getWindowWidth } from '@/uni_modules/livekit-uvue/utils/systemInfo'
+import { usePusherSelfMuted } from '@/uni_modules/livekit-uvue/utils/pusherMicState'
+import { usePusherAppHideShow } from '@/uni_modules/livekit-uvue/components/Pusher/usePusherAppHideShow'
+import { usePusherPause } from '@/uni_modules/livekit-uvue/components/Pusher/living/pauseStore'
+import PrepareView from '@/uni_modules/livekit-uvue/components/Pusher/prepare/index.uvue'
+import LiveSummaryView from '@/uni_modules/livekit-uvue/components/Pusher/summary/LiveSummaryView/index.uvue'
+import { LiveSummary, StageManageUser, StageSafeArea } from '@/uni_modules/livekit-uvue/components/Pusher/types'
+import { StreamViewClickPayload } from '@/uni_modules/livekit-uvue/components/Common/Video/LiveStreamView/interface'
+import { StagePoint } from '@/uni_modules/tuikit-atomicx-uvue/utils/stageGesture'
+import {
+  isBarrageInputTouchedRecently,
+  requestCloseBarrageInput,
+} from '@/uni_modules/livekit-uvue/components/Common/Barrage/barrageLayout'
+import LivingView from '@/uni_modules/livekit-uvue/components/Pusher/living/index.uvue'
+import LiveStreamView from '@/uni_modules/livekit-uvue/components/Common/Video/LiveStreamView/index.uvue'
+import Toast from '@/uni_modules/livekit-uvue/components/Common/Toast/index.uvue'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const PUSHER_STATUS_PREPARE = 'PREPARE'
+const PUSHER_STATUS_LIVING = 'LIVING'
+const PUSHER_STATUS_SUMMARY = 'SUMMARY'
+
+const props = withDefaults(
+  defineProps<{
+    options?: UTSJSONObject | null
+  }>(),
+  {
+    options: null,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'exit'): void
+}>()
+
+const loginState = useLoginState()
+const loginUserInfo = loginState.loginUserInfo
+const liveID: ComputedRef<string> = computed<string>((): string => {
+  const self = loginUserInfo.value
+  const uid = self != null ? (self!.userID ?? '') : ''
+  return uid.length > 0 ? ('live_' + uid) : ''
+})
+
+const audioEffectState = useAudioEffectState()
+const setVoiceEarMonitorEnable = audioEffectState.setVoiceEarMonitorEnable
+const setVoiceEarMonitorVolume = audioEffectState.setVoiceEarMonitorVolume
+const setAudioChangerType = audioEffectState.setAudioChangerType
+const setAudioReverbType = audioEffectState.setAudioReverbType
+
+const baseBeautyState = useBaseBeautyState()
+const setSmoothLevel = baseBeautyState.setSmoothLevel
+const setWhitenessLevel = baseBeautyState.setWhitenessLevel
+const setRuddyLevel = baseBeautyState.setRuddyLevel
+const resetRealUiValues = baseBeautyState.resetRealUiValues
+
+const deviceState = useDeviceState()
+const openLocalCamera = deviceState.openLocalCamera
+const openLocalMicrophone = deviceState.openLocalMicrophone
+const closeLocalMicrophone = deviceState.closeLocalMicrophone
+const closeLocalCamera = deviceState.closeLocalCamera
+const switchMirror = deviceState.switchMirror
+const setCaptureVolume = deviceState.setCaptureVolume
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+const leaveLive = liveListState.leaveLive
+
+const { summaryData } = useLiveSummaryState(liveID.value)
+
+const pusherSelfMuted = usePusherSelfMuted()
+const { totalPausedMs, settlePausedDuration } = usePusherPause()
+
+const permissionBaselineCamera = !isMediaPermissionDenied('camera')
+const permissionBaselineMic = !isMediaPermissionDenied('microphone')
+
+const liveStatus: Ref<string> = ref<string>(PUSHER_STATUS_PREPARE)
+const templateLayout: Ref<number> = ref<number>(600)
+const isStageActive: Ref<boolean> = ref<boolean>(false)
+const interruptionMessage: Ref<string> = ref<string>('')
+const liveStreamRef = ref<ComponentPublicInstance | null>(null)
+const livingRef = ref<ComponentPublicInstance | null>(null)
+
+const liveSummary: Ref<LiveSummary> = ref<LiveSummary>({
+  startAt: 0,
+  endAt: 0,
+  durationSeconds: 0,
+  pausedSeconds: 0,
+  interruptionMessage: '',
+  endViewers: -1,
+  stats: null,
+} as LiveSummary)
+
+const safeArea = getSafeArea()
+const livingSafeArea: StageSafeArea | null = safeArea != null
+  ? { top: safeArea!.top, height: safeArea!.height } as StageSafeArea
+  : null
+const containerWidthPx = getWindowWidth(0)
+const containerStyle = 'height: ' + getWindowHeight().toString() + 'px; width: ' + containerWidthPx.toString() + 'px;'
+
+const isStartLive: ComputedRef<boolean> = computed<boolean>((): boolean => liveStatus.value == PUSHER_STATUS_LIVING)
+const isLiveEnded: ComputedRef<boolean> = computed<boolean>((): boolean => liveStatus.value == PUSHER_STATUS_SUMMARY)
+
+usePusherAppHideShow(liveID, isStartLive, isLiveEnded)
+
+const onStageActiveChange = (active: boolean): void => {
+  isStageActive.value = active
+}
+
+const handleHideInput = (): void => {
+  // 点击弹幕输入条时不收键盘，输入条的显示与键盘由 BarrageInput 自行闭环
+  if (isBarrageInputTouchedRecently()) return
+  // 与收键盘同步请求关闭输入条，避免等键盘回调造成“键盘先收、输入条后收”
+  requestCloseBarrageInput()
+  uni.hideKeyboard()
+}
+
+const onAnchorStageTap = (point: StagePoint): void => {
+  const target = liveStreamRef.value
+  if (target != null) target!.$callMethod('handleStageTap', { x: point.x, y: point.y } as StagePoint)
+}
+
+const showAnchorViewClickPanel = (userInfo: StreamViewClickPayload): void => {
+  const uid = userInfo.userID
+  const self = loginUserInfo.value
+  const selfID = self != null ? (self!.userID ?? '') : ''
+  if (uid.length == 0 || uid == selfID) return
+  // Living 未挂载时（如 Prepare 阶段点击视频层）ref 为空，直接忽略
+  const living = livingRef.value
+  if (living == null) return
+  living!.$callMethod('openCoGuestManage', { userID: userInfo.userID, userName: userInfo.userName } as StageManageUser)
+}
+
+const resetAudioEffects = (): void => {
+  setCaptureVolume({ volume: 100 } as VolumeOptions)
+  setVoiceEarMonitorEnable({ enable: false } as SetVoiceEarMonitorEnableOptions)
+  setVoiceEarMonitorVolume({ volume: 100 } as VolumeOptions)
+  setAudioChangerType({ changerType: AudioChangerTypeValue.NONE as number } as SetAudioChangerTypeOptions)
+  setAudioReverbType({ reverbType: AudioReverbTypeValue.NONE as number } as SetAudioReverbTypeOptions)
+}
+
+const resetBeautyEffects = (): void => {
+  setSmoothLevel({ smoothLevel: 0 } as SetSmoothLevelOptions)
+  setWhitenessLevel({ whitenessLevel: 0 } as SetWhitenessLevelOptions)
+  setRuddyLevel({ ruddyLevel: 0 } as SetRuddyLevelOptions)
+  resetRealUiValues()
+}
+
+const onStartLive = (): void => {
+  pusherSelfMuted.value = false
+  liveSummary.value.endViewers = -1
+  liveSummary.value.interruptionMessage = ''
+  liveStatus.value = PUSHER_STATUS_LIVING
+}
+
+const updateSummaryStats = (incoming: LiveSummaryDataParam | null): void => {
+  if (incoming == null) return
+  const summary = liveSummary.value
+  if (summary.endViewers >= 0) {
+    summary.stats = {
+      totalDuration: incoming!.totalDuration,
+      totalViewers: summary.endViewers,
+      totalGiftsSent: incoming!.totalGiftsSent,
+      totalGiftUniqueSenders: incoming!.totalGiftUniqueSenders,
+      totalGiftCoins: incoming!.totalGiftCoins,
+      totalLikesReceived: incoming!.totalLikesReceived,
+      totalMessageSent: incoming!.totalMessageSent,
+    } as LiveSummaryDataParam
+  } else {
+    summary.stats = incoming
+  }
+}
+
+const onLiveEnded = (statisticsData: LiveStatisticsData | null, interruptionText: string): void => {
+  const summary = liveSummary.value
+  if (statisticsData != null && statisticsData!.totalViewers > 0) {
+    summary.endViewers = statisticsData!.totalViewers
+    updateSummaryStats(summary.stats)
+  }
+  if (liveStatus.value != PUSHER_STATUS_LIVING) return
+  settlePausedDuration()
+  const pausedMs = totalPausedMs.value
+  summary.interruptionMessage = interruptionText
+  resetBeautyEffects()
+  summary.endAt = Date.now()
+  summary.pausedSeconds = Math.floor(pausedMs / 1000)
+  summary.durationSeconds = summary.startAt > 0
+    ? Math.max(0, Math.round((Date.now() - summary.startAt - pausedMs) / 1000))
+    : 0
+  liveStatus.value = PUSHER_STATUS_SUMMARY
+}
+
+function applyKeepScreenOn(enabled: boolean, reason: string): void {
+  console.log(`[Pusher] keepScreenOn enabled=${enabled} reason=${reason}`)
+  // #ifdef APP-ANDROID
+  if (enabled) {
+    acquireKeepScreenOn('pusher')
+  } else {
+    releaseKeepScreenOn('pusher')
+  }
+  // #endif
+  // #ifndef APP-ANDROID
+  uni.setKeepScreenOn({ keepScreenOn: enabled } as SetKeepScreenOnOptions)
+  // #endif
+}
+
+function applySwipeBackLock(disabled: boolean): void {
+  // #ifdef APP-IOS
+  const pages = getCurrentPages()
+  if (pages.length == 0) return
+  const page = pages[pages.length - 1]
+  page.setPageStyle({ disableSwipeBack: disabled } as UTSJSONObject)
+  // #endif
+}
+
+const exitLive = (): void => {
+  applyKeepScreenOn(false, 'exitLive')
+  leaveLive(null)
+  resetBeautyEffects()
+  closeLocalMicrophone()
+  closeLocalCamera()
+  emit('exit')
+}
+
+watch((): number => {
+  const c = currentLive.value
+  if (c == null) return 0
+  return c!.createTime ?? 0
+}, (createTime: number) => {
+  if (liveSummary.value.startAt > 0) return
+  liveSummary.value.startAt = toMsTimestamp(createTime)
+}, { immediate: true })
+
+watch((): number => {
+  const c = currentLive.value
+  if (c == null) return 0
+  return c!.seatLayoutTemplateID ?? 0
+}, (templateID: number) => {
+  if (templateID > 0 && templateID != templateLayout.value) {
+    templateLayout.value = templateID
+  }
+}, { immediate: true })
+
+watch(summaryData, (val: LiveSummaryDataParam | null) => {
+  updateSummaryStats(val)
+}, { immediate: true, deep: true })
+
+watch(isLiveEnded, (ended: boolean) => {
+  applySwipeBackLock(!ended)
+})
+
+function handlePageShow(): void {
+  const cameraRevoked = permissionBaselineCamera && isMediaPermissionDenied('camera')
+  const micRevoked = permissionBaselineMic && isMediaPermissionDenied('microphone')
+  if (!cameraRevoked && !micRevoked) {
+    // 回前台补回常亮；applyKeepScreenOn 幂等，onShow 多次触发不会叠加计数
+    applyKeepScreenOn(true, 'pageShow')
+    return
+  }
+  showLiveToast(t('anchor.permissionRevoked'))
+  exitLive()
+}
+
+onBeforeMount(() => {
+  resetLocalGuest()
+  const options = props.options
+  if (options != null && (options!.getString('isLiving') ?? '') == 'true') {
+    liveStatus.value = PUSHER_STATUS_LIVING
+  }
+})
+onMounted(() => {
+  resetAudioEffects()
+  applyKeepScreenOn(true, 'onMounted')
+  applySwipeBackLock(true)
+  openLocalCamera({ isFront: true } as OpenLocalCameraOptions)
+  switchMirror({ mirrorType: MirrorType.ENABLE } as SwitchMirrorOptions)
+  openLocalMicrophone(null)
+})
+onUnmounted(() => {
+  applyKeepScreenOn(false, 'onUnmounted')
+})
+
+
+defineExpose({ handlePageShow })
+</script>
+
+<style>
+.live-container {
+  position: relative;
+  background-color: #000000;
+}
+</style>

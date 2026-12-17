@@ -1,0 +1,348 @@
+<template>
+  <view v-if="isRendered">
+    <view :class="containerClass" :style="containerStyle" @touchstart.stop="noop" @touchend.stop="noop">
+      <view ref="overlayRef" class="base-drawer-mask" :style="maskStyle" @click="handleOverlayTap"></view>
+      <view ref="wrapperRef" class="base-drawer-wrapper" :style="wrapperStyle" @click="handleOverlayTap">
+        <image
+          v-if="showGlow"
+          class="base-drawer-glow"
+          src="/uni_modules/livekit-uvue/static/drawer-glow.png"
+          mode="scaleToFill"
+          :style="glowStyle"
+        />
+        <view class="base-drawer" :style="drawerStyle" @click.stop="onDrawerTap">
+          <image v-if="bgImage.length > 0" class="base-drawer-bg-image" :src="bgImage" mode="scaleToFill" :style="bgImageStyle" />
+          <view class="base-drawer-content">
+            <view
+              v-if="showHandle"
+              class="base-drawer-handle"
+              @touchstart="handleDragStart"
+              @touchmove="handleDragMove"
+              @touchend="handleDragEnd"
+              @touchcancel="handleDragEnd"
+            >
+              <view class="base-drawer-handle-bar"></view>
+            </view>
+            <view class="base-drawer-content-inner" :style="contentStyle">
+              <slot></slot>
+            </view>
+          </view>
+        </view>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, watch, nextTick, computed, onMounted, onUnmounted } from 'vue'
+import { toRpx } from '@/uni_modules/livekit-uvue/utils/unit'
+
+const props = withDefaults(defineProps<{
+  modelValue: boolean
+  height: number
+  borderRadius: number
+  overlayOpacity: number
+  bgImage: string
+  showHandle: boolean
+  bgImageHeight: number
+  padding: string
+  showGlow: boolean
+  glowHeight: number
+  preload: boolean
+  useSafeBottom: boolean
+  preloadDelay: number
+  zIndex: number
+}>(), {
+  modelValue: false,
+  height: 500,
+  borderRadius: 52,
+  overlayOpacity: 0.4,
+  bgImage: '',
+  showHandle: true,
+  bgImageHeight: 0,
+  padding: '0 32rpx 44rpx 32rpx',
+  showGlow: true,
+  glowHeight: 160,
+  preload: true,
+  useSafeBottom: false,
+  preloadDelay: 800,
+  zIndex: 2600,
+})
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+  (e: 'overlayTap'): void
+}>()
+
+const ANIM_DURATION = 320
+const ANIM_TIMING = 'cubic-bezier(0.32, 0.72, 0, 1)'
+const SNAP_BACK_MS = 200
+const OPEN_GUARD_MS = 400
+const SAFE_BOTTOM_MIN_RPX = 60
+const DISMISS_THRESHOLD_PX = 88
+const DRAG_ACTIVATE_PX = 16
+
+const isRendered = ref<boolean>(false)
+const isOpen = ref<boolean>(false)
+// 关闭态容器必须收成 0 尺寸：整屏 fixed 容器即使 visibility: hidden + pointer-events: none，
+// 在 iOS / HarmonyOS 上依然参与命中，会吃掉按钮点击（表现为按钮要点两下，第一下只是"关掉"这层）。
+// 收起时机比 isOpen 晚一个动画周期，避免关闭动画被瞬间截断。
+const isCollapsed = ref<boolean>(true)
+const wrapperRef = ref<UniElement | null>(null)
+const overlayRef = ref<UniElement | null>(null)
+const safeBottomRpx = ref<number>(0)
+const dragOffsetPx = ref<number>(0)
+const isAnimDisabled = ref<boolean>(false)
+
+let closeTimer: number = -1
+let preloadTimer: number = -1
+let openedAt: number = 0
+let dragStartY: number = 0
+let isDragging: boolean = false
+
+const totalHeightRpx = computed<number>((): number => props.height + safeBottomRpx.value)
+
+const getDismissThreshold = (): number => {
+  return Math.min(DISMISS_THRESHOLD_PX, Math.round(uni.rpx2px(totalHeightRpx.value) / 3))
+}
+
+const containerClass = computed<string>((): string => {
+  return isCollapsed.value ? 'base-drawer-container base-drawer-container--closed' : 'base-drawer-container base-drawer-container--open'
+})
+
+// 容器的定位全部走内联样式：基类里不再写 top/left/right/bottom，避免关闭态用 right/bottom: auto
+// 去覆盖基类的 0 —— uvue 不保证支持 auto，覆盖失败会算出比整屏还大的盒子，收起形同虚设。
+const containerStyle = computed<string>((): string => {
+  const z = isOpen.value ? props.zIndex + 80 : props.zIndex
+  const geometry = isCollapsed.value
+    ? 'top: -9999rpx; left: -9999rpx; width: 0rpx; height: 0rpx;'
+    : 'top: 0rpx; left: 0rpx; right: 0rpx; bottom: 0rpx;'
+  return geometry + ' z-index: ' + z.toString() + ';'
+})
+
+const wrapperStyle = computed<string>((): string => {
+  const glow = props.showGlow ? props.glowHeight / 2 : 0
+  const transform = isOpen.value
+    ? 'translateY(' + dragOffsetPx.value.toString() + 'px)'
+    : 'translateY(100%)'
+  const base = 'height: ' + (totalHeightRpx.value + glow).toString() + 'rpx;'
+    + ' transform: ' + transform + ';'
+  // 鸿蒙端：祖先节点声明了 transform 的 transition 后，其内部与其他节点共用 URL 的 image 会空白，
+  // 因此鸿蒙端不声明 transition：打开、关闭、拖拽松手回弹都没有过渡动画，位置直接到位，拖拽跟手不受影响。
+  // #ifdef APP-HARMONY
+  return base
+  // #endif
+  // #ifndef APP-HARMONY
+  const transition = isAnimDisabled.value
+    ? 'none'
+    : 'transform ' + ANIM_DURATION.toString() + 'ms ' + ANIM_TIMING
+  return base + ' transition: ' + transition + ';'
+  // #endif
+})
+
+const maskStyle = computed<string>((): string => {
+  const bg = isOpen.value
+    ? 'rgba(0, 0, 0, ' + props.overlayOpacity.toString() + ')'
+    : 'rgba(0, 0, 0, 0)'
+  return 'background-color: ' + bg + ';'
+    + ' transition: background-color ' + ANIM_DURATION.toString() + 'ms ease;'
+})
+
+const drawerStyle = computed<string>((): string => {
+  return 'height: ' + totalHeightRpx.value.toString() + 'rpx;'
+    + ' border-top-left-radius: ' + props.borderRadius.toString() + 'rpx;'
+    + ' border-top-right-radius: ' + props.borderRadius.toString() + 'rpx;'
+})
+
+const contentStyle = computed<string>((): string => {
+  return 'padding: ' + props.padding + ';'
+})
+
+const glowStyle = computed<string>((): string => {
+  return 'left: 0; width: 750rpx;'
+    + ' bottom: ' + (props.height - props.glowHeight / 2).toString() + 'rpx;'
+    + ' height: ' + props.glowHeight.toString() + 'rpx;'
+})
+
+const bgImageStyle = computed<string>((): string => {
+  const imgHeight = props.bgImageHeight > 0 ? props.bgImageHeight : props.height
+  return 'top: 0;'
+    + ' height: ' + imgHeight.toString() + 'rpx;'
+    + ' border-top-left-radius: ' + props.borderRadius.toString() + 'rpx;'
+    + ' border-top-right-radius: ' + props.borderRadius.toString() + 'rpx;'
+})
+
+// 拦住触摸冒泡，避免被宿主根节点的舞台手势（双击点赞、滑动）当成画面操作
+const noop = (): void => {}
+
+const onDrawerTap = (): void => {
+}
+
+const handleOverlayTap = (): void => {
+  if (Date.now() - openedAt < OPEN_GUARD_MS) return
+  emit('overlayTap')
+  emit('update:modelValue', false)
+}
+
+const handleDragStart = (event: TouchEvent): void => {
+  if (!isOpen.value || event.touches.length == 0) return
+  dragStartY = event.touches[0].screenY
+  dragOffsetPx.value = 0
+  isDragging = false
+}
+
+const handleDragMove = (event: TouchEvent): void => {
+  if (!isOpen.value || event.touches.length == 0) return
+  const fingerDelta = event.touches[0].screenY - dragStartY
+  if (!isDragging) {
+    if (fingerDelta < DRAG_ACTIVATE_PX) return
+    isDragging = true
+    isAnimDisabled.value = true
+  }
+  dragOffsetPx.value = Math.max(0, Math.round(fingerDelta))
+}
+
+const handleDragEnd = (): void => {
+  if (!isDragging) return
+  isDragging = false
+  const shouldDismiss = dragOffsetPx.value >= getDismissThreshold()
+  if (shouldDismiss) {
+    isAnimDisabled.value = false
+    dragOffsetPx.value = 0
+    emit('update:modelValue', false)
+    return
+  }
+  isAnimDisabled.value = false
+  dragOffsetPx.value = 0
+}
+
+const readSafeBottomRpx = (): void => {
+  try {
+    const inset = uni.getSystemInfoSync().safeAreaInsets?.bottom ?? 0
+    safeBottomRpx.value = Math.max(Math.round(toRpx(inset)), SAFE_BOTTOM_MIN_RPX)
+  } catch (e) {
+  }
+}
+
+watch((): boolean => props.modelValue, (open: boolean) => {
+  if (closeTimer != -1) {
+    clearTimeout(closeTimer)
+    closeTimer = -1
+  }
+  if (open) {
+    openedAt = Date.now()
+    isRendered.value = true
+    isCollapsed.value = false
+    dragOffsetPx.value = 0
+    isAnimDisabled.value = false
+    nextTick(() => {
+      isOpen.value = true
+    })
+    return
+  }
+  isAnimDisabled.value = false
+  isOpen.value = false
+  // 等关闭动画走完再收起容器，收起后这层不再参与命中
+  closeTimer = setTimeout(() => {
+    closeTimer = -1
+    isCollapsed.value = true
+  }, ANIM_DURATION)
+})
+
+onMounted(() => {
+  if (props.useSafeBottom) readSafeBottomRpx()
+  if (!props.preload) return
+  preloadTimer = setTimeout(() => {
+    preloadTimer = -1
+    isRendered.value = true
+  }, props.preloadDelay)
+})
+
+onUnmounted(() => {
+  if (closeTimer != -1) clearTimeout(closeTimer)
+  if (preloadTimer != -1) clearTimeout(preloadTimer)
+})
+</script>
+
+<style>
+.base-drawer-container {
+  position: fixed;
+  z-index: 2600;
+}
+
+.base-drawer-container--open {
+  visibility: visible;
+  pointer-events: auto;
+}
+
+/* 位置与尺寸由 containerStyle 内联给出，这里只保留视觉与事件开关 */
+.base-drawer-container--closed {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.base-drawer-mask {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(0, 0, 0, 0);
+}
+
+.base-drawer-wrapper {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 750rpx;
+  transform: translateY(100%);
+}
+
+.base-drawer {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 750rpx;
+  background-color: #0a090e;
+  overflow: hidden;
+  flex-direction: column;
+  align-items: center;
+}
+
+.base-drawer-bg-image {
+  position: absolute;
+  left: 0;
+  width: 750rpx;
+}
+
+.base-drawer-content {
+  position: relative;
+  flex: 1;
+  width: 750rpx;
+  flex-direction: column;
+  align-items: center;
+}
+
+.base-drawer-glow {
+  position: absolute;
+}
+
+.base-drawer-handle {
+  width: 750rpx;
+  height: 34rpx;
+  justify-content: flex-start;
+  align-items: center;
+  margin-top: 20rpx;
+  margin-bottom: 0rpx;
+}
+
+.base-drawer-handle-bar {
+  width: 72rpx;
+  height: 8rpx;
+  border-top-left-radius: 4rpx;
+  border-top-right-radius: 4rpx;
+  border-bottom-left-radius: 4rpx;
+  border-bottom-right-radius: 4rpx;
+  background-color: rgba(255, 255, 255, 0.2);
+}
+</style>

@@ -1,0 +1,467 @@
+<template>
+  <view
+    v-if="hasActiveSlot && !hidden"
+    class="gift-entry-layer"
+    :style="layerStyle"
+  >
+    <template v-for="item in slots" :key="item.index">
+      <view v-if="item.active" class="gift-entry-item" :style="itemStyle(item)">
+        <view class="gift-entry-capsule">
+          <view class="gift-entry-avatar">
+            <image v-if="item.data.avatar.length > 0" class="gift-entry-avatar-img" :src="item.data.avatar" mode="aspectFill" />
+            <text v-else class="gift-entry-avatar-text">{{ item.data.nameFirst }}</text>
+          </view>
+          <view class="gift-entry-copy">
+            <text class="gift-entry-name" :numberOfLines="1">{{ item.data.name }}</text>
+            <text class="gift-entry-detail" :numberOfLines="1">{{ item.data.detailText }}</text>
+          </view>
+          <view class="gift-entry-image-wrap">
+            <image
+              v-if="item.data.giftIcon.length > 0 && !item.isGiftIconFailed"
+              class="gift-entry-image"
+              :src="item.data.giftIcon"
+              mode="aspectFit"
+              @error="handleGiftIconError(item)"
+            />
+            <text v-else class="gift-entry-image-fallback">{{ tt('gift.giftFallback') }}</text>
+          </view>
+        </view>
+        <view class="gift-entry-count" :style="countStyle(item)">
+          <text :class="['gift-entry-count-x', item.isBumping ? 'gift-entry-count-bump' : '']">×</text>
+          <text :class="['gift-entry-count-num', item.isBumping ? 'gift-entry-count-bump' : '']">{{ item.data.count }}</text>
+        </view>
+      </view>
+    </template>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { reactive, computed, onUnmounted } from 'vue'
+import { t, registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { DEFAULT_AVATAR } from '@/uni_modules/livekit-uvue/constants/index'
+import { zhCN, en } from '../locales/index'
+import { GiftInput, SenderInput, RecipientInput, BannerInput } from './interface'
+
+registerLocale(zhCN, en)
+
+
+
+type BannerData = {
+  giftId: string
+  senderId: string
+  recipientId: string
+  name: string
+  nameFirst: string
+  avatar: string
+  giftIcon: string
+  detailText: string
+  count: number
+}
+
+type BannerSlot = {
+  index: number
+  data: BannerData
+  active: boolean
+  isLeaving: boolean
+  isBumping: boolean
+  isGiftIconFailed: boolean
+  phase: number
+  countScale: number
+  expireTimer: number
+  hideTimer: number
+  bumpTimer: number
+}
+
+const props = withDefaults(
+  defineProps<{
+    bottomRpx?: number
+    elevated?: boolean
+    hidden?: boolean
+  }>(),
+  {
+    bottomRpx: 480,
+    elevated: false,
+    hidden: false,
+  }
+)
+
+const HOLD_MS = 2000
+const ENTER_DELAY_MS = 16
+const SLIDE_MS = 320
+const BUMP_MS = 120
+const SLOT_COUNT = 2
+const SLIDE_EASING = 'cubic-bezier(0.16, 0.82, 0.22, 1)'
+const BUMP_EASING = 'cubic-bezier(0.34, 1.56, 0.64, 1)'
+
+const queue: BannerData[] = [] as BannerData[]
+
+const createEmptyData = (): BannerData => {
+  return {
+    giftId: '',
+    senderId: '',
+    recipientId: '',
+    name: '',
+    nameFirst: '',
+    avatar: '',
+    giftIcon: '',
+    detailText: '',
+    count: 0,
+  } as BannerData
+}
+
+const createSlot = (index: number): BannerSlot => {
+  return {
+    index: index,
+    data: createEmptyData(),
+    active: false,
+    isLeaving: false,
+    isBumping: false,
+    isGiftIconFailed: false,
+    phase: 0,
+    countScale: 1,
+    expireTimer: -1,
+    hideTimer: -1,
+    bumpTimer: -1,
+  } as BannerSlot
+}
+
+const slots = reactive<BannerSlot[]>([createSlot(0), createSlot(1)])
+
+const hasActiveSlot = computed<boolean>((): boolean => slots.some((s: BannerSlot): boolean => s.active))
+
+const layerStyle = computed<string>((): string => {
+  return 'bottom: ' + props.bottomRpx.toString() + 'rpx; z-index: ' + (props.elevated ? '3000' : '2400') + ';'
+})
+
+const itemStyle = (slot: BannerSlot): string => {
+  if (slot.phase == 1) {
+    return 'opacity: 1; transform: translateX(0);'
+      + ' transition-property: opacity, transform;'
+      + ' transition-duration: ' + SLIDE_MS.toString() + 'ms;'
+      + ' transition-timing-function: ' + SLIDE_EASING + ';'
+  }
+  if (slot.phase == 2) {
+    return 'opacity: 0; transform: translateX(-48rpx);'
+      + ' transition-property: opacity, transform;'
+      + ' transition-duration: ' + SLIDE_MS.toString() + 'ms;'
+      + ' transition-timing-function: ' + SLIDE_EASING + ';'
+  }
+  return 'opacity: 0; transform: translateX(-600rpx);'
+}
+
+const countStyle = (slot: BannerSlot): string => {
+  return 'transform: scale(' + slot.countScale.toString() + ');'
+    + ' transition-property: transform;'
+    + ' transition-duration: ' + BUMP_MS.toString() + 'ms;'
+    + ' transition-timing-function: ' + BUMP_EASING + ';'
+}
+
+const handleGiftIconError = (slot: BannerSlot): void => {
+  slot.isGiftIconFailed = true
+}
+
+const isSameGift = (a: BannerData, b: BannerData): boolean => {
+  return a.giftId == b.giftId && a.senderId == b.senderId && a.recipientId == b.recipientId
+}
+
+const clearSlotTimers = (slot: BannerSlot): void => {
+  if (slot.expireTimer != -1) {
+    clearTimeout(slot.expireTimer)
+    slot.expireTimer = -1
+  }
+  if (slot.hideTimer != -1) {
+    clearTimeout(slot.hideTimer)
+    slot.hideTimer = -1
+  }
+  if (slot.bumpTimer != -1) {
+    clearTimeout(slot.bumpTimer)
+    slot.bumpTimer = -1
+  }
+}
+
+const clearSlot = (slot: BannerSlot): void => {
+  clearSlotTimers(slot)
+  slot.active = false
+  slot.isLeaving = false
+  slot.isBumping = false
+  slot.data = createEmptyData()
+  slot.phase = 0
+  slot.countScale = 1
+}
+
+const buildBannerData = (input: BannerInput): BannerData => {
+  const gift: GiftInput = input.gift ?? ({} as GiftInput)
+  const sender: SenderInput = input.sender ?? ({} as SenderInput)
+  const senderName = sender.userName ?? ''
+  const senderID = sender.userID ?? ''
+  let name = senderName.length > 0 ? senderName : senderID
+  if (name.length == 0) name = t('gift.senderFallback')
+  const giftID = gift.giftID ?? ''
+  const giftName = gift.name ?? ''
+  const recipient = input.recipient
+  const recipientID = recipient != null ? (recipient!.userID ?? '') : ''
+  const avatarURL = sender.avatarURL ?? ''
+  const firstBase = name.length > 0 ? name : t('gift.senderCharFallback')
+  const detailName = giftName.length > 0 ? giftName : t('gift.giftNameFallback')
+  const rawCount = input.count ?? 1
+  return {
+    giftId: giftID.length > 0 ? giftID : giftName,
+    senderId: senderID,
+    recipientId: recipientID,
+    name: name,
+    nameFirst: firstBase.substring(0, 1),
+    avatar: avatarURL.length > 0 ? avatarURL : DEFAULT_AVATAR,
+    giftIcon: gift.iconURL ?? '',
+    detailText: t('gift.sent', { name: detailName }),
+    count: Math.max(1, Math.round(rawCount > 0 ? rawCount : 1)),
+  } as BannerData
+}
+
+let leaveSlot: (slot: BannerSlot) => void = (_slot: BannerSlot): void => {}
+
+const restartHoldTimer = (slot: BannerSlot): void => {
+  if (slot.expireTimer != -1) clearTimeout(slot.expireTimer)
+  if (slot.hideTimer != -1) {
+    clearTimeout(slot.hideTimer)
+    slot.hideTimer = -1
+  }
+  slot.expireTimer = setTimeout(() => {
+    leaveSlot(slot)
+  }, HOLD_MS)
+}
+
+const bumpCount = (slot: BannerSlot): void => {
+  if (slot.bumpTimer != -1) clearTimeout(slot.bumpTimer)
+  if (!slot.active) return
+  slot.countScale = 1.24
+  slot.isBumping = true
+  slot.bumpTimer = setTimeout(() => {
+    if (!slot.active) return
+    slot.isBumping = false
+    slot.countScale = 1
+  }, BUMP_MS)
+}
+
+const fillSlot = (slot: BannerSlot, data: BannerData): void => {
+  slot.data = data
+  slot.isGiftIconFailed = false
+  slot.isLeaving = false
+  slot.active = true
+  slot.phase = 0
+  slot.countScale = 1
+  setTimeout(() => {
+    if (!slot.active || slot.isLeaving) return
+    slot.phase = 1
+  }, ENTER_DELAY_MS)
+  restartHoldTimer(slot)
+}
+
+const releaseSlot = (slot: BannerSlot): void => {
+  clearSlot(slot)
+  const next = queue.shift()
+  if (next != null) fillSlot(slot, next!)
+}
+
+leaveSlot = (slot: BannerSlot): void => {
+  if (!slot.active || slot.isLeaving) return
+  slot.isLeaving = true
+  slot.phase = 2
+  slot.hideTimer = setTimeout(() => {
+    releaseSlot(slot)
+  }, SLIDE_MS)
+}
+
+const findActiveSameSlot = (data: BannerData): BannerSlot | null => {
+  for (let i = 0; i < slots.length; i++) {
+    const s = slots[i]
+    if (s.active && !s.isLeaving && isSameGift(s.data, data)) return s
+  }
+  return null
+}
+
+const findQueued = (data: BannerData): BannerData | null => {
+  for (let i = 0; i < queue.length; i++) {
+    if (isSameGift(queue[i], data)) return queue[i]
+  }
+  return null
+}
+
+const findFreeSlot = (): BannerSlot | null => {
+  for (let i = 0; i < slots.length; i++) {
+    if (!slots[i].active) return slots[i]
+  }
+  return null
+}
+
+const push = (input: BannerInput): void => {
+  const data = buildBannerData(input)
+  const activeSlot = findActiveSameSlot(data)
+  if (activeSlot != null) {
+    activeSlot!.data.count += data.count
+    restartHoldTimer(activeSlot!)
+    bumpCount(activeSlot!)
+    return
+  }
+  const queued = findQueued(data)
+  if (queued != null) {
+    queued!.count += data.count
+    return
+  }
+  const freeSlot = findFreeSlot()
+  if (freeSlot != null) fillSlot(freeSlot!, data)
+  else queue.push(data)
+}
+
+const reset = (): void => {
+  for (let i = 0; i < slots.length; i++) clearSlot(slots[i])
+  queue.length = 0
+}
+
+onUnmounted(() => {
+  reset()
+})
+
+defineExpose({ push, reset })
+</script>
+
+<style>
+.gift-entry-layer {
+  position: fixed;
+  left: 24rpx;
+  z-index: 2400;
+  flex-direction: column-reverse;
+  align-items: flex-start;
+}
+
+.gift-entry-item {
+  flex-direction: row;
+  align-items: center;
+  height: 88rpx;
+  margin-top: 8rpx;
+  opacity: 0;
+  transform: translateX(-600rpx);
+}
+
+.gift-entry-capsule {
+  flex-direction: row;
+  align-items: center;
+  height: 88rpx;
+  padding: 6rpx;
+  border-radius: 44rpx;
+  background-color: rgba(8, 10, 15, 0.28);
+  max-width: 560rpx;
+}
+
+.gift-entry-avatar {
+  width: 76rpx;
+  height: 76rpx;
+  border-radius: 38rpx;
+  border-width: 2rpx;
+  border-color: rgba(255, 255, 255, 0.72);
+  background-color: rgba(74, 158, 255, 0.36);
+  justify-content: center;
+  align-items: center;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.gift-entry-avatar-img {
+  width: 76rpx;
+  height: 76rpx;
+  border-radius: 38rpx;
+}
+
+.gift-entry-avatar-text {
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 24rpx;
+  font-weight: 700;
+  line-height: 76rpx;
+}
+
+.gift-entry-copy {
+  flex-direction: column;
+  justify-content: center;
+  margin-left: 14rpx;
+  max-width: 320rpx;
+  min-width: 0;
+}
+
+.gift-entry-name {
+  color: #FFFFFF;
+  font-size: 24rpx;
+  font-weight: 600;
+  line-height: 30rpx;
+  lines: 1;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  max-width: 320rpx;
+}
+
+.gift-entry-detail {
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 18rpx;
+  line-height: 24rpx;
+  lines: 1;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  max-width: 320rpx;
+}
+
+.gift-entry-image-wrap {
+  width: 82rpx;
+  height: 82rpx;
+  justify-content: center;
+  align-items: center;
+  margin-left: 8rpx;
+  flex-shrink: 0;
+}
+
+.gift-entry-image {
+  width: 74rpx;
+  height: 74rpx;
+}
+
+.gift-entry-count {
+  flex-direction: row;
+  align-items: flex-end;
+  min-width: 104rpx;
+  margin-left: 8rpx;
+  padding-right: 56rpx;
+  transform: scale(1);
+  transform-origin: left center;
+}
+
+.gift-entry-count-x {
+  color: #FFFFFF;
+  font-size: 34rpx;
+  line-height: 44rpx;
+  font-weight: 800;
+}
+
+.gift-entry-count-num {
+  color: #FFFFFF;
+  font-size: 52rpx;
+  line-height: 56rpx;
+  font-weight: 800;
+  margin-left: 4rpx;
+  letter-spacing: -3rpx;
+}
+
+.gift-entry-image-fallback {
+  width: 68rpx;
+  height: 52rpx;
+  border-radius: 24rpx;
+  color: #FFFFFF;
+  background-color: #f30b82;
+  font-size: 34rpx;
+  font-weight: 800;
+  text-align: center;
+  line-height: 52rpx;
+}
+
+.gift-entry-count-bump {
+  color: #78D8FF;
+}
+</style>

@@ -1,0 +1,109 @@
+<template>
+  <view class="living-view" @touchstart="stageTouch.onTouchStart" @touchend="stageTouch.onTouchEnd">
+    <view class="host-info" :style="hostInfoStyle">
+      <HostInfoView role="audience" :liveID="liveID" />
+    </view>
+    <AudienceView :liveID="liveID" @busy="onAudienceBusy" />
+    <BarrageView :liveID="liveID" :visible="barrageVisible" @receiveGift="showGiftBanner" @busy="onInputBusy" />
+    <view class="action-buttons" :style="actionButtonsStyle">
+      <CoGuestIconView :liveID="liveID" @busy="onCoguestBusy" />
+      <GiftView ref="giftViewRef" role="audience" :hidden="giftHidden" />
+      <LikeView ref="likeViewRef" :paused="leaving" />
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, Ref, ComputedRef } from 'vue'
+import { createStageGesture, StagePoint, StageGestureOptions } from '@/uni_modules/tuikit-atomicx-uvue/utils/stageGesture'
+import { getSafeTopRpx, getStageRange } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { getBarrageRect } from '@/uni_modules/livekit-uvue/components/Common/Barrage/barrageLayout'
+import GiftView from '@/uni_modules/livekit-uvue/components/Common/Gift/GiftView/index.uvue'
+import BarrageView from '@/uni_modules/livekit-uvue/components/Common/Barrage/BarrageView/index.uvue'
+import HostInfoView from '@/uni_modules/livekit-uvue/components/Common/HostInfoView/index.uvue'
+import LikeView from '@/uni_modules/livekit-uvue/components/Common/Like/index.uvue'
+import AudienceView from '../audience/AudienceView/index.uvue'
+import CoGuestIconView from '../coguest/CoGuestIcon/index.uvue'
+
+const props = withDefaults(
+  defineProps<{
+    liveID?: string
+    barrageVisible?: boolean
+    leaving?: boolean
+  }>(),
+  {
+    liveID: '',
+    barrageVisible: true,
+    leaving: false,
+  }
+)
+
+const safeTopRpx = getSafeTopRpx()
+const stageRange = getStageRange()
+
+const giftViewRef = ref<ComponentPublicInstance | null>(null)
+const likeViewRef = ref<ComponentPublicInstance | null>(null)
+
+const busyAudience: Ref<boolean> = ref<boolean>(false)
+const busyInput: Ref<boolean> = ref<boolean>(false)
+const busyCoguest: Ref<boolean> = ref<boolean>(false)
+
+const onAudienceBusy = (v: boolean): void => {
+  busyAudience.value = v
+}
+const onInputBusy = (v: boolean): void => {
+  busyInput.value = v
+}
+const onCoguestBusy = (v: boolean): void => {
+  busyCoguest.value = v
+}
+
+const hostInfoStyle: ComputedRef<string> = computed<string>((): string => 'top: ' + safeTopRpx.toString() + 'rpx;')
+const actionButtonsStyle: ComputedRef<string> = computed<string>((): string => 'opacity: ' + (busyInput.value ? '0' : '1') + ';')
+const giftHidden: ComputedRef<boolean> = computed<boolean>((): boolean => busyAudience.value || busyCoguest.value)
+
+const showGiftBanner = (eventData: string): void => {
+  const target = giftViewRef.value
+  if (target != null) target!.$callMethod('receive', eventData)
+}
+
+const isInStage = (point: StagePoint): boolean => {
+  if (point.y < stageRange.top || point.y > stageRange.bottom) return false
+  const rect = getBarrageRect()
+  return !(point.y >= rect.top && point.y <= rect.top + rect.height && point.x < rect.right)
+}
+
+const stageTouch = createStageGesture({
+  accept: isInStage,
+  onDoubleTap: (_point: StagePoint): void => {
+    const lv = likeViewRef.value
+    if (lv != null) lv!.$callMethod('registerLike')
+  },
+} as StageGestureOptions)
+</script>
+
+<style>
+.living-view {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+
+.host-info {
+  position: absolute;
+  left: 32rpx;
+  padding-top: 28rpx;
+  z-index: 1000;
+}
+
+.action-buttons {
+  position: absolute;
+  right: 40rpx;
+  bottom: 80rpx;
+  flex-direction: row;
+  align-items: flex-end;
+  z-index: 1000;
+}
+</style>

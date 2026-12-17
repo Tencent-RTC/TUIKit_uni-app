@@ -1,0 +1,732 @@
+<template>
+  <view
+    class="barrage-container"
+    :style="containerStyle"
+    @touchstart="handleTouchStart"
+    @touchend="handleTouchEnd"
+    @touchcancel="handleTouchEnd"
+  >
+    <scroll-view
+      class="chat-list"
+      :style="listStyle"
+      :scroll-y="true"
+      :show-scrollbar="false"
+      :scroll-into-view="scrollAnchor"
+      :scroll-with-animation="true"
+      :bounces="SCROLL_BOUNCES"
+      @scroll="handleScroll"
+      @scrolltolower="handleReachBottom"
+    >
+      <view class="chat-content">
+        <view class="welcome-wrap">
+          <text class="welcome-text">{{ welcomeText }}</text>
+        </view>
+
+        <view v-for="(item, index) in messages" :key="item.key" class="chat-item">
+          <view class="message-content-wrapper" :style="itemStyle(index)">
+            <view v-if="item.isGift" class="nickname-content-gift">
+              <view class="live-level-badge">
+                <image class="live-level-bg" :src="item.badge" mode="scaleToFill" />
+                <text :class="['live-level-num', item.levelNumClass]">{{ item.level }}</text>
+              </view>
+              <text class="chat-nickname">{{ item.nickname }}</text>
+              <view class="gift-row">
+                <text class="gift-prefix">{{ tt('bl.giftPrefix') }}</text>
+                <text class="gift-name">{{ item.giftName }}</text>
+                <image class="gift-icon" :src="item.giftIcon" mode="aspectFit" />
+                <text class="gift-count">×{{ item.giftCount }}</text>
+              </view>
+            </view>
+
+            <view v-else class="nickname-content-flow">
+              <view class="live-level-badge">
+                <image class="live-level-bg" :src="item.badge" mode="scaleToFill" />
+                <text :class="['live-level-num', item.levelNumClass]">{{ item.level }}</text>
+              </view>
+              <view v-if="item.isHost" class="message-role">
+                <text class="message-role-text">{{ tt('bl.anchor') }}</text>
+              </view>
+              <text class="chat-nickname">{{ item.nickname }}：</text>
+              <template v-for="(seg, segIndex) in item.segments" :key="segIndex">
+                <text v-if="seg.type == 'char'" class="chat-content-char">{{ seg.text }}</text>
+                <image v-else class="chat-content-emoji" :src="seg.src" mode="aspectFit" />
+              </template>
+            </view>
+          </view>
+        </view>
+
+        <view id="barrageBottomAnchor" class="bottom-cell"></view>
+      </view>
+    </scroll-view>
+
+    <view v-if="showNewMessageTip" class="new-message-tip" @tap="handleNewMessageTap">
+      <text class="new-message-text">{{ ttp('bl.newMessages', { count: unreadCount }) }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onUnmounted, nextTick, Ref, ComputedRef } from 'vue'
+import { useBarrageState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/BarrageState'
+import { BarrageParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/barrage'
+import { BarrageTypeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { useGiftState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/GiftState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { parseTextToSegments, TextOrEmojiSegment } from '@/uni_modules/tuikit-atomicx-uvue/utils/emojiUtils'
+import { t, registerLocale, tt, ttp } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { getLevelBadgeUrl, toPositiveLevel } from '@/uni_modules/livekit-uvue/utils/levelBadge'
+import { toPxText } from '@/uni_modules/livekit-uvue/utils/unit'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+type BarrageItem = {
+  key: string
+  isGift: boolean
+  level: number
+  badge: string
+  levelNumClass: string
+  isHost: boolean
+  nickname: string
+  giftName: string
+  giftIcon: string
+  giftCount: number
+  segments: TextOrEmojiSegment[]
+}
+
+type PendingGift = {
+  count: number
+  timer: number
+  nickname: string
+  level: number
+  isHost: boolean
+  giftName: string
+  giftIcon: string
+}
+
+const props = withDefaults(
+  defineProps<{
+    mode?: string
+    topRpx?: number
+    bottomPx?: number
+    liveID?: string
+    hidden?: boolean
+  }>(),
+  {
+    mode: 'audience',
+    topRpx: 0,
+    bottomPx: 0,
+    liveID: '',
+    hidden: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'receiveGift', eventData: string): void
+}>()
+
+const NICK_MAX_CHARS = 20
+const GIFT_COMBO_MS = 2000
+const BOTTOM_ANCHOR = 'barrageBottomAnchor'
+const FADE_IN_DELAY_MS = 16
+const ANCHOR_APPLY_DELAY_MS = 30
+const AUTO_SCROLL_SETTLE_MS = 360
+const BOTTOM_THRESHOLD_PX = 8
+const LIST_HEIGHT_RPX = 290
+const listHeightPx = uni.rpx2px(LIST_HEIGHT_RPX)
+const SCROLL_IDLE_MS = 150
+
+// #ifdef APP-HARMONY
+const SCROLL_BOUNCES = false
+// #endif
+// #ifndef APP-HARMONY
+const SCROLL_BOUNCES = true
+// #endif
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+const loginState = useLoginState()
+const loginUserInfo = loginState.loginUserInfo
+
+const roomID: ComputedRef<string> = computed<string>((): string => {
+  if (props.liveID.length > 0) return props.liveID
+  const c = currentLive.value
+  return c != null ? c!.liveID : ''
+})
+
+const barrageState = useBarrageState(roomID.value)
+const messageList = barrageState.messageList
+const giftState = useGiftState(roomID.value)
+const addGiftListener = giftState.addGiftListener
+const removeGiftListener = giftState.removeGiftListener
+
+const messages: Ref<BarrageItem[]> = ref<BarrageItem[]>([] as BarrageItem[])
+const isListReady: Ref<boolean> = ref<boolean>(false)
+const scrollAnchor: Ref<string> = ref<string>('')
+const settledCount: Ref<number> = ref<number>(0)
+const isFollowingLatest: Ref<boolean> = ref<boolean>(true)
+const unreadCount: Ref<number> = ref<number>(0)
+
+const seenSequences = new Set<number>()
+const pendingGifts = new Map<string, PendingGift>()
+let isDestroyed = false
+let autoScrollSuppressUntil = 0
+let isUserTouching = false
+let lastUserScrollAt = 0
+
+const welcomeText: ComputedRef<string> = computed<string>((): string => {
+  return t(props.mode == 'anchor' ? 'bl.welcomeHost' : 'bl.welcome')
+})
+
+const isBottomAnchored: ComputedRef<boolean> = computed<boolean>((): boolean => props.bottomPx > 0)
+
+const HIDDEN_STYLE = 'top: -9999rpx; left: -9999rpx; width: 0rpx; height: 0rpx; opacity: 0; visibility: hidden;'
+
+const containerStyle: ComputedRef<string> = computed<string>((): string => {
+  if (props.hidden) return HIDDEN_STYLE
+  if (isBottomAnchored.value) {
+    return 'bottom: ' + toPxText(props.bottomPx) + ';'
+  }
+  return 'top: ' + props.topRpx.toString() + 'rpx;'
+})
+
+const listStyle: ComputedRef<string> = computed<string>((): string => {
+  return 'opacity: ' + (isListReady.value ? '1' : '0') + ';'
+})
+
+const itemStyle = (index: number): string => {
+  return index < settledCount.value ? 'opacity: 1;' : 'opacity: 0;'
+}
+
+const showNewMessageTip: ComputedRef<boolean> = computed<boolean>((): boolean => unreadCount.value > 0)
+
+function ownerUserID(): string {
+  const c = currentLive.value
+  const owner = c != null ? c!.liveOwner : null
+  return owner != null ? (owner!.userID ?? '') : ''
+}
+
+function levelNumClassOf(level: number): string {
+  if (level >= 1000) return 'live-level-num-xwide'
+  if (level >= 100) return 'live-level-num-wide'
+  return ''
+}
+
+function isLineBreakCode(code: number): boolean {
+  return (
+    code == 0x0a || code == 0x0b || code == 0x0c || code == 0x0d ||
+    code == 0x85 || code == 0x2028 || code == 0x2029
+  )
+}
+
+function foldLineBreaks(raw: string): string {
+  let result = ''
+  for (let i = 0; i < raw.length; i++) {
+    result += isLineBreakCode(raw.charCodeAt(i) ?? 0) ? ' ' : raw.charAt(i)
+  }
+  return result
+}
+
+function truncateNickname(raw: string): string {
+  const name = foldLineBreaks(raw)
+  if (name.length > NICK_MAX_CHARS) return name.substring(0, NICK_MAX_CHARS) + '…'
+  return name
+}
+
+function resolveDisplayName(userName: string, userID: string): string {
+  if (userName.length > 0) return userName
+  if (userID.length > 0) return userID
+  return t('bl.viewer')
+}
+
+function extractObject(obj: UTSJSONObject, key: string): UTSJSONObject | null {
+  const sub = obj.getJSON(key)
+  if (sub != null) return sub
+  const str = obj.getString(key)
+  if (str != null && str!.length > 0) {
+    try {
+      return JSON.parse<UTSJSONObject>(str!)
+    } catch (e) {
+      return null
+    }
+  }
+  return null
+}
+
+function appendLineSegments(target: TextOrEmojiSegment[], line: string): void {
+  const parsed = parseTextToSegments(line)
+  for (let i = 0; i < parsed.length; i++) target.push(parsed[i])
+}
+
+function buildContentSegments(raw: string): TextOrEmojiSegment[] {
+  const segments: TextOrEmojiSegment[] = []
+  if (raw.length == 0) return segments
+  let line = ''
+  let i = 0
+  while (i < raw.length) {
+    const code = raw.charCodeAt(i) ?? 0
+    if (!isLineBreakCode(code)) {
+      line += raw.charAt(i)
+      i += 1
+      continue
+    }
+    line += ' '
+    if (code == 0x0d && i + 1 < raw.length && (raw.charCodeAt(i + 1) ?? 0) == 0x0a) i += 1
+    i += 1
+  }
+  appendLineSegments(segments, line)
+  return segments
+}
+
+const buildTextItem = (m: BarrageParam): BarrageItem => {
+  const sender = m.sender
+  const senderID = sender.userID ?? ''
+  let level = toPositiveLevel(sender.level ?? 0)
+  const self = loginUserInfo.value
+  const selfID = self != null ? (self!.userID ?? '') : ''
+  if (level <= 0 && senderID.length > 0 && senderID == selfID && self != null) {
+    level = toPositiveLevel(self!.level ?? 0)
+  }
+  const ownerID = ownerUserID()
+  const isHost = senderID.length > 0 && ownerID.length > 0 && senderID == ownerID
+  const rawName = resolveDisplayName(sender.userName ?? '', senderID)
+  return {
+    key: 'seq_' + m.sequence.toString(),
+    isGift: false,
+    level: level,
+    badge: getLevelBadgeUrl(level),
+    levelNumClass: levelNumClassOf(level),
+    isHost: isHost,
+    nickname: truncateNickname(rawName),
+    giftName: '',
+    giftIcon: '',
+    giftCount: 0,
+    segments: buildContentSegments(m.textContent ?? ''),
+  } as BarrageItem
+}
+
+const scrollToBottom = (): void => {
+  autoScrollSuppressUntil = Date.now() + ANCHOR_APPLY_DELAY_MS + AUTO_SCROLL_SETTLE_MS
+  scrollAnchor.value = ''
+  nextTick(() => {
+    setTimeout(() => {
+      if (isDestroyed) return
+      scrollAnchor.value = BOTTOM_ANCHOR
+      setTimeout(() => {
+        if (!isDestroyed) scrollAnchor.value = ''
+      }, AUTO_SCROLL_SETTLE_MS)
+    }, ANCHOR_APPLY_DELAY_MS)
+  })
+}
+
+const handleScroll = (e: UniScrollEvent): void => {
+  if (Date.now() < autoScrollSuppressUntil) return
+  lastUserScrollAt = Date.now()
+  const distanceToBottom = e.detail.scrollHeight - e.detail.scrollTop - listHeightPx
+  const following = distanceToBottom <= BOTTOM_THRESHOLD_PX
+  isFollowingLatest.value = following
+  if (following && unreadCount.value > 0) unreadCount.value = 0
+}
+
+// 由平台判定到达底部（默认 50px 容差），不依赖末帧 scrollTop 是否恰好落在 8px 内
+const handleReachBottom = (): void => {
+  isFollowingLatest.value = true
+  if (unreadCount.value > 0) unreadCount.value = 0
+}
+
+const isUserInteracting = (): boolean => {
+  if (isUserTouching) return true
+  return Date.now() - lastUserScrollAt < SCROLL_IDLE_MS
+}
+
+const handleTouchStart = (_e: UniTouchEvent): void => {
+  isUserTouching = true
+}
+
+const handleTouchEnd = (_e: UniTouchEvent): void => {
+  isUserTouching = false
+}
+
+const handleNewMessageTap = (): void => {
+  isFollowingLatest.value = true
+  unreadCount.value = 0
+  scrollToBottom()
+}
+
+const appendItems = (items: BarrageItem[]): void => {
+  if (items.length == 0) return
+  const arr = messages.value
+  const wasEmpty = arr.length == 0
+  for (let i = 0; i < items.length; i++) arr.push(items[i])
+  messages.value = arr.slice()
+  const target = arr.length
+  setTimeout(() => {
+    if (!isDestroyed && target > settledCount.value) settledCount.value = target
+  }, FADE_IN_DELAY_MS)
+  const hasNewHostComment = items[items.length - 1].isHost
+  if (wasEmpty) {
+    isFollowingLatest.value = true
+    unreadCount.value = 0
+    scrollToBottom()
+  } else if (!isUserInteracting() && (isFollowingLatest.value || hasNewHostComment)) {
+    isFollowingLatest.value = true
+    unreadCount.value = 0
+    scrollToBottom()
+  } else {
+    unreadCount.value += items.length
+  }
+}
+
+const syncFromMessageList = (): void => {
+  const list = messageList.value
+  const added: BarrageItem[] = []
+  for (let i = 0; i < list.length; i++) {
+    const m = list[i]
+    if (m.messageType == BarrageTypeValue.CUSTOM) continue
+    if (seenSequences.has(m.sequence)) continue
+    seenSequences.add(m.sequence)
+    added.push(buildTextItem(m))
+  }
+  if (added.length > 0) appendItems(added)
+}
+
+const flushGift = (comboKey: string): void => {
+  const pending = pendingGifts.get(comboKey)
+  if (pending == null) return
+  pendingGifts.delete(comboKey)
+  const item: BarrageItem = {
+    key: 'gift_' + comboKey + '_' + Date.now().toString(),
+    isGift: true,
+    level: pending!.level,
+    badge: getLevelBadgeUrl(pending!.level),
+    levelNumClass: levelNumClassOf(pending!.level),
+    isHost: pending!.isHost,
+    nickname: pending!.nickname,
+    giftName: pending!.giftName,
+    giftIcon: pending!.giftIcon,
+    giftCount: pending!.count,
+    segments: [] as TextOrEmojiSegment[],
+  }
+  appendItems([item])
+}
+
+const handleReceiveGift = (eventData: string): void => {
+  emit('receiveGift', eventData)
+  let data: UTSJSONObject | null = null
+  try {
+    data = JSON.parse<UTSJSONObject>(eventData)
+  } catch (e) {
+    data = null
+  }
+  if (data == null) return
+
+  const giftObj = extractObject(data!, 'gift')
+  const senderObj = extractObject(data!, 'sender')
+  const recipientObj = extractObject(data!, 'recipient')
+
+  const senderID = senderObj != null ? (senderObj!.getString('userID') ?? '') : ''
+  const giftID = giftObj != null ? (giftObj!.getString('giftID') ?? '') : ''
+  const giftName = giftObj != null ? (giftObj!.getString('name') ?? '') : ''
+  const giftIcon = giftObj != null ? (giftObj!.getString('iconURL') ?? '') : ''
+  const recipientID = recipientObj != null ? (recipientObj!.getString('userID') ?? '') : ''
+  const count = Math.max(1, Math.round(data!.getNumber('count') ?? 1))
+
+  let level = senderObj != null ? toPositiveLevel(senderObj!.getNumber('level') ?? 0) : 0
+  const self = loginUserInfo.value
+  const selfID = self != null ? (self!.userID ?? '') : ''
+  if (level <= 0 && senderID.length > 0 && senderID == selfID && self != null) {
+    level = toPositiveLevel(self!.level ?? 0)
+  }
+  const ownerID = ownerUserID()
+  const isHost = senderID.length > 0 && ownerID.length > 0 && senderID == ownerID
+  const rawName = resolveDisplayName(
+    senderObj != null ? (senderObj!.getString('userName') ?? '') : '',
+    senderID
+  )
+
+  const comboKey = senderID + ':' + (giftID.length > 0 ? giftID : giftName) + ':' + recipientID
+  const pending = pendingGifts.get(comboKey)
+  const nextCount = (pending != null ? pending!.count : 0) + count
+  if (pending != null) clearTimeout(pending!.timer)
+  const timer = setTimeout(() => {
+    if (!isDestroyed) flushGift(comboKey)
+  }, GIFT_COMBO_MS)
+  pendingGifts.set(comboKey, {
+    count: nextCount,
+    timer: timer,
+    nickname: truncateNickname(rawName),
+    level: level,
+    isHost: isHost,
+    giftName: giftName,
+    giftIcon: giftIcon,
+  } as PendingGift)
+}
+
+let roomUnwatch: (() => void) | null = null
+
+watch(messageList, () => {
+  syncFromMessageList()
+}, { deep: true, immediate: true })
+
+watch(roomID, (id: string, prev: string) => {
+  if (prev.length > 0) removeGiftListener(prev, 'onReceiveGift', handleReceiveGift)
+  if (id.length > 0) addGiftListener(id, 'onReceiveGift', handleReceiveGift)
+})
+
+onMounted(() => {
+  const id = roomID.value
+  if (id.length > 0) addGiftListener(id, 'onReceiveGift', handleReceiveGift)
+  scrollToBottom()
+  setTimeout(() => {
+    isListReady.value = true
+    scrollToBottom()
+  }, 120)
+})
+
+onUnmounted(() => {
+  isDestroyed = true
+  const id = roomID.value
+  if (id.length > 0) removeGiftListener(id, 'onReceiveGift', handleReceiveGift)
+  pendingGifts.forEach((pending: PendingGift) => {
+    clearTimeout(pending.timer)
+  })
+  pendingGifts.clear()
+  if (roomUnwatch != null) roomUnwatch!()
+})
+</script>
+
+<style>
+.barrage-container {
+  position: fixed;
+  left: 32rpx;
+  width: 600rpx;
+  height: 290rpx;
+  transition-property: transform;
+  transition-duration: 160ms;
+  transition-timing-function: ease-out;
+}
+
+.chat-list {
+  width: 600rpx;
+  height: 290rpx;
+}
+
+.chat-content {
+  min-height: 290rpx;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: flex-start;
+}
+
+.welcome-wrap {
+  max-width: 600rpx;
+  padding-top: 6rpx;
+  padding-bottom: 6rpx;
+  padding-left: 12rpx;
+  padding-right: 12rpx;
+  border-radius: 18rpx;
+  background-color: rgba(10, 10, 15, 0.40);
+}
+
+.welcome-text {
+  color: rgb(120, 216, 255);
+  font-size: 26rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+}
+
+.chat-item {
+  flex-direction: row;
+  align-items: flex-start;
+  max-width: 600rpx;
+  margin-top: 6rpx;
+}
+
+.message-content-wrapper {
+  flex-direction: row;
+  align-items: flex-start;
+  max-width: 600rpx;
+  padding-top: 8rpx;
+  padding-bottom: 8rpx;
+  padding-left: 12rpx;
+  padding-right: 12rpx;
+  border-radius: 24rpx;
+  /* 与 welcome-wrap 一致：iOS 弹幕气泡统一用 controlBase(#0A0A0F) @ 0.34 */
+  background-color: rgba(10, 10, 15, 0.34);
+  transition-property: opacity;
+  transition-duration: 300ms;
+  transition-timing-function: ease-out;
+}
+
+.nickname-content-flow {
+  flex: 1;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.nickname-content-gift {
+  flex: 1;
+  flex-direction: row;
+  align-items: center;
+  max-width: 600rpx;
+}
+
+.live-level-badge {
+  position: relative;
+  width: 68rpx;
+  height: 30rpx;
+  margin-right: 8rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.live-level-bg {
+  position: absolute;
+  left: 0;
+  top: 0;
+  width: 68rpx;
+  height: 30rpx;
+}
+
+.live-level-num {
+  position: relative;
+  width: 32rpx;
+  color: #FFFFFF;
+  font-size: 18rpx;
+  font-weight: 800;
+  line-height: 30rpx;
+  margin-left: 28rpx;
+  margin-right: 8rpx;
+  text-align: center;
+}
+
+.live-level-num-wide {
+  font-size: 15rpx;
+}
+
+.live-level-num-xwide {
+  font-size: 12rpx;
+}
+
+.message-role {
+  height: 30rpx;
+  margin-right: 8rpx;
+  padding-left: 10rpx;
+  padding-right: 10rpx;
+  border-radius: 15rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(156, 237, 255, 0.49);
+  background-color: #3266A4;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+}
+
+.message-role-text {
+  color: #FFFFFF;
+  font-size: 17rpx;
+  font-weight: 800;
+  line-height: 30rpx;
+}
+
+.chat-nickname {
+  color: #5AC8FA;
+  font-size: 26rpx;
+  line-height: 34rpx;
+  margin-right: 8rpx;
+  font-weight: 600;
+  max-width: 214rpx;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.chat-content-char {
+  color: rgba(255, 255, 255, 0.96);
+  font-size: 26rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+}
+
+.chat-content-emoji {
+  width: 32rpx;
+  height: 32rpx;
+  margin-right: 2rpx;
+}
+
+.gift-row {
+  flex-direction: row;
+  align-items: center;
+  flex: 1;
+  justify-content: flex-start;
+  padding-top: 2rpx;
+}
+
+.gift-prefix {
+  color: #FFF4CF;
+  font-size: 26rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  margin-right: 6rpx;
+}
+
+.gift-name {
+  flex: 1;
+  color: #FFE7A3;
+  font-size: 26rpx;
+  line-height: 34rpx;
+  font-weight: 600;
+  margin-right: 6rpx;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.gift-icon {
+  width: 24rpx;
+  height: 24rpx;
+}
+
+.gift-count {
+  color: #FFE7A3;
+  font-size: 26rpx;
+  line-height: 34rpx;
+  font-weight: 700;
+  margin-left: 6rpx;
+  max-width: 110rpx;
+  lines: 1;
+  text-overflow: ellipsis;
+}
+
+.bottom-cell {
+  height: 10rpx;
+}
+
+.new-message-tip {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  height: 26px;
+  padding-left: 10px;
+  padding-right: 10px;
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  border-radius: 13px;
+  border-width: 1px;
+  border-style: solid;
+  border-color: rgba(156, 237, 255, 0.34);
+  background-color: rgba(10, 12, 18, 0.96);
+}
+
+.new-message-text {
+  color: #FFFFFF;
+  font-size: 11px;
+  font-weight: 600;
+  lines: 1;
+}
+</style>

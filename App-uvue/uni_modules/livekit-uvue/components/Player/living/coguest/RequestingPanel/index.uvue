@@ -1,0 +1,487 @@
+<template>
+  <Drawer
+    :modelValue="isVisible"
+    :height="430"
+    @update:modelValue="setVisible"
+    :overlayOpacity="0.4"
+    bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+    :bgImageHeight="710"
+    padding="0 40rpx 60rpx 40rpx"
+  >
+    <view class="anchor-profile">
+      <view class="anchor-avatar-ring">
+        <image class="anchor-avatar" :src="anchorAvatarSrc" mode="aspectFill" @error="handleAvatarError" />
+      </view>
+      <text class="anchor-name">{{ anchorName }}</text>
+    </view>
+
+    <view v-if="isIdle" class="co-mic-actions">
+      <image class="co-mic-split-bg" src="/uni_modules/livekit-uvue/static/co-mic-split-bg.png" mode="scaleToFill" />
+      <view class="co-mic-apply is-voice" @click="handleApplyMode(voiceMode)">
+        <text class="co-mic-apply-text">{{ tt('voice_co_guest') }}</text>
+      </view>
+      <view class="co-mic-apply is-video" @click="handleApplyMode(videoMode)">
+        <text class="co-mic-apply-text">{{ tt('video_co_guest') }}</text>
+      </view>
+    </view>
+    <view v-else-if="isApplying" class="co-mic-actions is-single">
+      <view class="co-mic-apply is-cancel" @click="handleCancelApplication">
+        <text class="co-mic-apply-text is-cancel-text">{{ tt('cancel_apply') }}</text>
+      </view>
+    </view>
+  </Drawer>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onUnmounted, Ref } from 'vue'
+import { localGuest, GuestStatus, GuestMode } from '@/uni_modules/livekit-uvue/utils/localGuest'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import { tt, registerComponentLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { useCoGuestState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/CoGuestState'
+import { useLiveSeatState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSeatState'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { OpenLocalCameraOptions, OpenLocalMicrophoneOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { NoResponseReason, ApplyForSeatOptions, CancelApplicationOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/coGuest'
+import { SeatInfo, SeatUserInfoParam, MuteMicrophoneOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+import { ensureMediaPermission } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { DEFAULT_AVATAR } from '@/uni_modules/livekit-uvue/constants/index'
+import { zhCN, en } from '@/uni_modules/livekit-uvue/components/Common/Coguest/locales/index'
+
+const localeMessages: Map<string, Map<string, string>> = new Map<string, Map<string, string>>()
+localeMessages.set('zh-CN', zhCN)
+localeMessages.set('zh-Hans', zhCN)
+localeMessages.set('zh', zhCN)
+localeMessages.set('en', en)
+registerComponentLocale(localeMessages)
+
+const props = withDefaults(
+  defineProps<{
+    visible?: boolean
+    liveID?: string
+    seatIndex?: number
+  }>(),
+  {
+    visible: false,
+    liveID: '',
+    seatIndex: -1,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:visible', value: boolean): void
+  (e: 'accepted'): void
+  (e: 'requestSettings'): void
+}>()
+
+const NO_SEAT = -1
+const MAX_NAME_LENGTH = 15
+const PERMISSION_TIP_INTERVAL_MS = 3000
+const MIC_PERMISSION_ERROR_CODE = -1105
+const voiceMode = GuestMode.MIC
+const videoMode = GuestMode.VIDEO
+
+const APPLY_ERROR_KEYS: Map<number, string> = new Map<number, string>()
+APPLY_ERROR_KEYS.set(100004, 'room_not_exist')
+APPLY_ERROR_KEYS.set(100005, 'not_room_member')
+APPLY_ERROR_KEYS.set(100006, 'cannot_do_now')
+APPLY_ERROR_KEYS.set(100200, 'seat_locked')
+APPLY_ERROR_KEYS.set(100202, 'already_requesting')
+APPLY_ERROR_KEYS.set(100203, 'already_on_seat')
+APPLY_ERROR_KEYS.set(100205, 'seat_full')
+APPLY_ERROR_KEYS.set(100210, 'seat_occupied')
+APPLY_ERROR_KEYS.set(100211, 'not_supported')
+
+const loginState = useLoginState()
+const loginUserInfo = loginState.loginUserInfo
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+
+const roomID = computed<string>((): string => {
+  if (props.liveID.length > 0) return props.liveID
+  const c = currentLive.value
+  return c != null ? c!.liveID : ''
+})
+
+const selfID = computed<string>((): string => {
+  const u = loginUserInfo.value
+  if (u == null) return ''
+  const id = u!.userID
+  return id != null ? (id as string) : ''
+})
+
+const deviceState = useDeviceState()
+const isFrontCamera = deviceState.isFrontCamera
+const openLocalMicrophone = deviceState.openLocalMicrophone
+const closeLocalMicrophone = deviceState.closeLocalMicrophone
+const openLocalCamera = deviceState.openLocalCamera
+const closeLocalCamera = deviceState.closeLocalCamera
+
+const coGuestState = useCoGuestState(roomID.value)
+const connected = coGuestState.connected
+const requestSeat = coGuestState.applyForSeat
+const cancelApplication = coGuestState.cancelApplication
+const addCoGuestGuestListener = coGuestState.addCoGuestGuestListener
+const removeCoGuestGuestListener = coGuestState.removeCoGuestGuestListener
+
+const seatState = useLiveSeatState(roomID.value)
+const seatList = seatState.seatList
+const muteMicrophone = seatState.muteMicrophone
+
+const isVisible = computed<boolean>((): boolean => props.visible)
+const setVisible = (value: boolean): void => {
+  emit('update:visible', value)
+}
+const isIdle = computed<boolean>((): boolean => localGuest.status == GuestStatus.IDLE)
+const isApplying = computed<boolean>((): boolean => localGuest.status == GuestStatus.APPLYING)
+
+let pendingSeatIndex = NO_SEAT
+let lastPermissionTipAt = 0
+let lastSelfMicAllowed: boolean | null = null
+let boundRoomID = ''
+
+const idOf = (id: string | null): string => (id != null ? (id as string) : '')
+
+const showTip = (title: string): void => {
+  showLiveToast(title)
+}
+
+const showMicPermissionTip = (errCode: number, errMsg: string): void => {
+  if (errCode != MIC_PERMISSION_ERROR_CODE && errMsg.indexOf('Microphone') < 0) return
+  const now = Date.now()
+  if (now - lastPermissionTipAt < PERMISSION_TIP_INTERVAL_MS) return
+  lastPermissionTipAt = now
+  showTip(tt('micPermissionDenied'))
+}
+
+const resetApplication = (): void => {
+  pendingSeatIndex = NO_SEAT
+  localGuest.status = GuestStatus.IDLE
+}
+
+const anchorName = computed<string>((): string => {
+  const c = currentLive.value
+  let name = ''
+  if (c != null) {
+    const owner = c!.liveOwner
+    if (owner != null) {
+      const n = owner!.userName
+      if (n != null && (n as string).length > 0) name = n as string
+      else name = idOf(owner!.userID)
+    }
+  }
+  if (name.length > MAX_NAME_LENGTH) return name.substring(0, MAX_NAME_LENGTH) + '…'
+  return name
+})
+
+const anchorAvatarURL = computed<string>((): string => {
+  const c = currentLive.value
+  let url = ''
+  if (c != null) {
+    const owner = c!.liveOwner
+    if (owner != null) {
+      const a = owner!.avatarURL
+      if (a != null) url = (a as string).trim()
+    }
+  }
+  if (url == 'null' || url == 'undefined') return ''
+  return url
+})
+
+const isAvatarFailed: Ref<boolean> = ref<boolean>(false)
+const anchorAvatarSrc = computed<string>((): string => {
+  return (isAvatarFailed.value || anchorAvatarURL.value.length == 0) ? DEFAULT_AVATAR : anchorAvatarURL.value
+})
+
+const handleAvatarError = (): void => {
+  isAvatarFailed.value = true
+}
+
+const openLocalDevices = (): void => {
+  const mode = localGuest.mode
+  ensureMediaPermission('camera').then((result: number) => {
+    if (result != 1 || mode != GuestMode.VIDEO) return
+    openLocalCamera({
+      isFront: isFrontCamera.value,
+      success: () => {
+        // nvue 版这里依据 uni.$appIsActive / isPermissionPrompting 决定是否关闭摄像头；
+        // uni-app x 无对应能力，保持打开，异常由 fail 回调兜底。
+      },
+      fail: (errCode: number, errMsg: string) => {
+        console.error('openLocalCamera fail errCode: ' + errCode.toString() + ', errMsg: ' + errMsg)
+        showMicPermissionTip(errCode, errMsg)
+        closeLocalCamera()
+      },
+    } as OpenLocalCameraOptions)
+  })
+  ensureMediaPermission('microphone').then((result: number) => {
+    if (result != 1) {
+      muteMicrophone({ liveID: roomID.value } as MuteMicrophoneOptions)
+      return
+    }
+    openLocalMicrophone({
+      fail: (errCode: number, errMsg: string) => {
+        console.error('openLocalMicrophone fail errCode: ' + errCode.toString() + ', errMsg: ' + errMsg)
+        showMicPermissionTip(errCode, errMsg)
+        closeLocalMicrophone()
+        muteMicrophone({ liveID: roomID.value } as MuteMicrophoneOptions)
+      },
+    } as OpenLocalMicrophoneOptions)
+  })
+}
+
+const handleApplicationAccepted = (): void => {
+  if (localGuest.status == GuestStatus.CONNECTED) return
+  pendingSeatIndex = NO_SEAT
+  localGuest.status = GuestStatus.CONNECTED
+  openLocalDevices()
+  setVisible(false)
+  emit('accepted')
+}
+
+const handleApplicationResponded = (event: string): void => {
+  const parsed = JSON.parse<UTSJSONObject>(event)
+  const isAccept = parsed != null ? (parsed!.getBoolean('isAccept') ?? false) : false
+  if (isAccept) {
+    handleApplicationAccepted()
+    return
+  }
+  localGuest.status = GuestStatus.IDLE
+  showTip(tt('request_rejected'))
+}
+
+const handleApplicationNoResponse = (event: string): void => {
+  resetApplication()
+  const parsed = JSON.parse<UTSJSONObject>(event)
+  const reason = parsed != null ? (parsed!.getNumber('reason') ?? 0) : 0
+  const alreadySeated = reason == (NoResponseReason.ALREADY_SEATED as number)
+  showTip(tt(alreadySeated ? 'already_seated' : 'request_timeout'))
+}
+
+const handleKickedOffSeat = (_event: string): void => {
+  closeLocalMicrophone()
+  closeLocalCamera()
+  resetApplication()
+  showTip(tt('kicked_off_seat'))
+}
+
+const unbindGuestListeners = (): void => {
+  if (boundRoomID.length == 0) return
+  removeCoGuestGuestListener(boundRoomID, 'onGuestApplicationResponded', handleApplicationResponded)
+  removeCoGuestGuestListener(boundRoomID, 'onGuestApplicationNoResponse', handleApplicationNoResponse)
+  removeCoGuestGuestListener(boundRoomID, 'onKickedOffSeat', handleKickedOffSeat)
+  boundRoomID = ''
+}
+
+const bindGuestListeners = (id: string): void => {
+  if (id.length == 0 || id == boundRoomID) return
+  unbindGuestListeners()
+  boundRoomID = id
+  addCoGuestGuestListener(id, 'onGuestApplicationResponded', handleApplicationResponded)
+  addCoGuestGuestListener(id, 'onGuestApplicationNoResponse', handleApplicationNoResponse)
+  addCoGuestGuestListener(id, 'onKickedOffSeat', handleKickedOffSeat)
+}
+
+const applyForCoGuest = (mode: string): void => {
+  if (localGuest.status != GuestStatus.IDLE) return
+  localGuest.mode = mode
+  pendingSeatIndex = props.seatIndex >= 0 ? props.seatIndex : NO_SEAT
+  requestSeat({
+    liveID: props.liveID,
+    seatIndex: props.seatIndex,
+    timeout: 0,
+    extraInfo: JSON.stringify({ mediaType: mode == GuestMode.VIDEO ? 'video' : 'audio' }),
+    fail: (errorCode: number, _errMsg: string) => {
+      const key = APPLY_ERROR_KEYS.get(errorCode)
+      showTip(tt(key != null ? key! : 'apply_failed'))
+      localGuest.status = GuestStatus.IDLE
+    },
+  } as ApplyForSeatOptions)
+  localGuest.status = GuestStatus.APPLYING
+}
+
+const applyForSeat = (requestVideo: boolean): void => {
+  applyForCoGuest(requestVideo ? GuestMode.VIDEO : GuestMode.MIC)
+}
+
+const handleApplyMode = (mode: string): void => {
+  if (mode != GuestMode.VIDEO) {
+    applyForCoGuest(mode)
+    return
+  }
+  localGuest.mode = GuestMode.VIDEO
+  emit('requestSettings')
+}
+
+const handleCancelApplication = (): void => {
+  cancelApplication({ liveID: props.liveID } as CancelApplicationOptions)
+  resetApplication()
+}
+
+watch(isVisible, (visible: boolean) => {
+  if (visible) isAvatarFailed.value = false
+})
+
+watch(anchorAvatarURL, () => {
+  isAvatarFailed.value = false
+})
+
+watch(
+  connected,
+  (list: SeatUserInfoParam[]) => {
+    let hasSelf = false
+    for (let i = 0; i < list.length; i++) {
+      if (idOf(list[i].userID) == selfID.value && selfID.value.length > 0) {
+        hasSelf = true
+        break
+      }
+    }
+    if (hasSelf && localGuest.status == GuestStatus.APPLYING) handleApplicationAccepted()
+  },
+  { deep: true } as WatchOptions
+)
+
+watch(
+  seatList,
+  (list: SeatInfo[]) => {
+    if (isApplying.value && pendingSeatIndex >= 0) {
+      let seat: SeatInfo | null = null
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].index == pendingSeatIndex) {
+          seat = list[i]
+          break
+        }
+      }
+      if (seat != null) {
+        const occupantID = idOf(seat!.userInfo.userID)
+        if (occupantID.length > 0 && occupantID != selfID.value) {
+          cancelApplication({ liveID: roomID.value } as CancelApplicationOptions)
+          resetApplication()
+          showTip(tt('seat_occupied'))
+        }
+      }
+    }
+    let selfSeat: SeatInfo | null = null
+    for (let i = 0; i < list.length; i++) {
+      if (idOf(list[i].userInfo.userID) == selfID.value) {
+        selfSeat = list[i]
+        break
+      }
+    }
+    if (selfSeat == null) {
+      lastSelfMicAllowed = null
+      return
+    }
+    const isMicAllowed = selfSeat!.userInfo.allowOpenMicrophone != false
+    if (lastSelfMicAllowed != null && lastSelfMicAllowed! != isMicAllowed) {
+      showTip(tt(isMicAllowed ? 'micUnlocked' : 'micLocked'))
+    }
+    lastSelfMicAllowed = isMicAllowed
+  },
+  { deep: true } as WatchOptions
+)
+
+watch(roomID, (id: string) => {
+  bindGuestListeners(id)
+})
+
+onMounted(() => {
+  bindGuestListeners(roomID.value)
+})
+
+onUnmounted(() => {
+  localGuest.mode = GuestMode.NONE
+  unbindGuestListeners()
+})
+
+defineExpose({ applyForSeat })
+</script>
+
+<style>
+.anchor-profile {
+  flex-direction: column;
+  align-items: center;
+}
+
+.anchor-avatar-ring {
+  width: 140rpx;
+  height: 140rpx;
+  border-radius: 70rpx;
+  background-color: rgba(74, 158, 255, 0.1);
+  align-items: center;
+  justify-content: center;
+}
+
+.anchor-avatar {
+  width: 116rpx;
+  height: 116rpx;
+  border-radius: 58rpx;
+  border-width: 4rpx;
+  border-style: solid;
+  border-color: #4A9EFF;
+}
+
+.anchor-name {
+  margin-top: 20rpx;
+  color: #FFFFFF;
+  font-size: 32rpx;
+  font-weight: 600;
+}
+
+.co-mic-actions {
+  position: relative;
+  flex-direction: row;
+  width: 670rpx;
+  height: 80rpx;
+  margin-top: 44rpx;
+  border-radius: 22rpx;
+  overflow: hidden;
+}
+
+.co-mic-split-bg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 670rpx;
+  height: 80rpx;
+  border-radius: 22rpx;
+}
+
+.co-mic-apply {
+  position: relative;
+  flex: 1;
+  height: 80rpx;
+  align-items: center;
+  justify-content: center;
+  background-color: transparent;
+}
+
+.co-mic-apply.is-voice {
+  padding-right: 40rpx;
+}
+
+.co-mic-apply.is-video {
+  padding-left: 40rpx;
+}
+
+.co-mic-apply.is-cancel {
+  flex: 1;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.1);
+  border-radius: 22rpx;
+  background-color: rgba(255, 255, 255, 0.07);
+}
+
+.co-mic-apply-text {
+  color: #FFFFFF;
+  font-size: 26rpx;
+  font-weight: 600;
+}
+
+.co-mic-apply-text.is-cancel-text {
+  color: rgba(255, 255, 255, 0.72);
+}
+</style>

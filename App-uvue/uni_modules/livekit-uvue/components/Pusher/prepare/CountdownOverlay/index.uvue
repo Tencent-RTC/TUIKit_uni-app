@@ -1,0 +1,197 @@
+<template>
+  <view class="countdown-layer" v-if="visible">
+    <view class="countdown-circle">
+      <text :key="count" class="countdown-num" :style="numStyle">{{ count }}</text>
+    </view>
+    <view class="countdown-cancel" :style="cancelStyle" @tap="onCancel">
+      <text class="countdown-cancel-text">{{ tt('common.cancel') }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onUnmounted, Ref, ComputedRef } from 'vue'
+import { t, registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { getBottomBarCenteredBottomPx } from '@/uni_modules/livekit-uvue/constants/index'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+  }>(),
+  {
+    modelValue: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+  (e: 'finished'): void
+}>()
+
+const visible: Ref<boolean> = ref<boolean>(false)
+const count: Ref<number> = ref<number>(3)
+const numPhase: Ref<number> = ref<number>(0)
+let tickTimer = -1
+let popInTimer = -1
+let popOutTimer = -1
+
+const POP_ENTER_DELAY_MS = 16
+const POP_IN_MS = 150
+const POP_HOLD_MS = 780
+const POP_OUT_MS = 220
+const POP_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
+
+const CANCEL_HEIGHT_RPX = 98
+const CANCEL_MIN_VIDEO_GAP_RPX = 12
+
+const cancelBottomPx = getBottomBarCenteredBottomPx(
+  uni.rpx2px(CANCEL_HEIGHT_RPX),
+  uni.rpx2px(CANCEL_MIN_VIDEO_GAP_RPX)
+)
+
+const cancelStyle = 'bottom: ' + cancelBottomPx.toString() + 'px;'
+
+const numStyle: ComputedRef<string> = computed<string>((): string => {
+  if (numPhase.value == 1) {
+    return 'opacity: 1; transform: scale(1);'
+      + ' transition-property: opacity, transform;'
+      + ' transition-duration: ' + POP_IN_MS.toString() + 'ms;'
+      + ' transition-timing-function: ' + POP_EASING + ';'
+  }
+  if (numPhase.value == 2) {
+    return 'opacity: 0; transform: scale(0.85);'
+      + ' transition-property: opacity, transform;'
+      + ' transition-duration: ' + POP_OUT_MS.toString() + 'ms;'
+      + ' transition-timing-function: ' + POP_EASING + ';'
+  }
+  return 'opacity: 0; transform: scale(1.6);'
+})
+
+const clearPopTimers = (): void => {
+  if (popInTimer != -1) {
+    clearTimeout(popInTimer)
+    popInTimer = -1
+  }
+  if (popOutTimer != -1) {
+    clearTimeout(popOutTimer)
+    popOutTimer = -1
+  }
+}
+
+const playPop = (): void => {
+  clearPopTimers()
+  numPhase.value = 0
+  popInTimer = setTimeout(() => {
+    popInTimer = -1
+    numPhase.value = 1
+  }, POP_ENTER_DELAY_MS)
+  popOutTimer = setTimeout(() => {
+    popOutTimer = -1
+    numPhase.value = 2
+  }, POP_HOLD_MS)
+}
+
+const clearTimers = (): void => {
+  if (tickTimer != -1) {
+    clearInterval(tickTimer)
+    tickTimer = -1
+  }
+  clearPopTimers()
+}
+
+const dismiss = (syncModel: boolean): void => {
+  clearTimers()
+  visible.value = false
+  if (syncModel) emit('update:modelValue', false)
+}
+
+const onCancel = (): void => {
+  dismiss(true)
+}
+
+const startCountdown = (): void => {
+  clearTimers()
+  count.value = 3
+  visible.value = true
+  playPop()
+  let n = 3
+  tickTimer = setInterval(() => {
+    n -= 1
+    if (n <= 0) {
+      dismiss(true)
+      emit('finished')
+      return
+    }
+    count.value = n
+    playPop()
+  }, 1000)
+}
+
+watch((): boolean => props.modelValue, (val: boolean) => {
+  if (val) {
+    startCountdown()
+  } else if (visible.value) {
+    dismiss(false)
+  }
+})
+
+onUnmounted(() => {
+  clearTimers()
+})
+</script>
+
+<style>
+.countdown-layer {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 1200;
+  background-color: rgba(0, 0, 0, 0.12);
+  justify-content: center;
+  align-items: center;
+}
+
+.countdown-circle {
+  width: 300rpx;
+  height: 300rpx;
+  border-radius: 150rpx;
+  background-color: rgba(0, 0, 0, 0.32);
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 204rpx;
+}
+
+.countdown-num {
+  width: 300rpx;
+  height: 300rpx;
+  font-size: 192rpx;
+  font-weight: 300;
+  color: #FFFFFF;
+  line-height: 300rpx;
+  text-align: center;
+  transform-origin: center center;
+  opacity: 0;
+}
+
+.countdown-cancel {
+  position: absolute;
+  left: 175rpx;
+  width: 400rpx;
+  height: 98rpx;
+  border-radius: 28rpx;
+  background-color: rgba(28, 28, 32, 0.72);
+  justify-content: center;
+  align-items: center;
+}
+
+.countdown-cancel-text {
+  font-size: 32rpx;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.92);
+}
+</style>

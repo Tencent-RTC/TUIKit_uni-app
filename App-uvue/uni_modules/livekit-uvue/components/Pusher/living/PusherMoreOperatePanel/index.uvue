@@ -1,0 +1,356 @@
+<template>
+  <view>
+    <view class="more-button" @tap="showMorePanel">
+      <image class="more-button-icon" src="/uni_modules/livekit-uvue/static/icon/more-grid.png" mode="aspectFit" />
+      <text class="more-button-label">{{ tt('anchor.more') }}</text>
+    </view>
+    <Drawer
+      v-model="isMorePanelVisible"
+      :height="DRAWER_HEIGHT_RPX"
+      :overlayOpacity="0.4"
+      bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+      :bgImageHeight="DRAWER_HEIGHT_RPX"
+      padding="20rpx 36rpx 48rpx"
+    >
+      <view class="setting-group">
+        <view class="setting-list">
+          <view class="cap" @tap="onPauseLiveTap">
+            <view class="cap-icon">
+              <image class="cap-image" src="/uni_modules/livekit-uvue/static/icon/prepare-pause.png" mode="aspectFit" />
+            </view>
+            <text class="cap-label">{{ tt('morePanel.pauseLive') }}</text>
+          </view>
+          <view class="cap" @tap="onMicToggleTap">
+            <view class="cap-icon">
+              <image class="cap-image" :src="isMicEnabled ? '/uni_modules/livekit-uvue/static/icon/prepare-mic-on.png' : '/uni_modules/livekit-uvue/static/icon/prepare-mic-off.png'" mode="aspectFit" />
+            </view>
+            <text class="cap-label">{{ isMicEnabled ? tt('morePanel.mute') : tt('morePanel.unmute') }}</text>
+          </view>
+        </view>
+      </view>
+
+      <view class="setting-group">
+        <text class="setting-group-title">{{ tt('morePanel.basicSettings') }}</text>
+        <view class="setting-list">
+          <view class="cap" @tap="onBeautyTap">
+            <view class="cap-icon">
+              <image class="cap-image" src="/uni_modules/livekit-uvue/static/icon/prepare-beauty.png" mode="aspectFit" />
+            </view>
+            <text class="cap-label">{{ tt('morePanel.beauty') }}</text>
+          </view>
+          <view class="cap" :style="isFrontCamera ? '' : 'opacity: 0.4;'" @tap="onMirrorTap">
+            <view class="cap-icon">
+              <image class="cap-image" :style="isMirrorEnabled ? 'transform: scaleX(1);' : 'transform: scaleX(-1);'" src="/uni_modules/livekit-uvue/static/icon/prepare-mirror-on.png" mode="aspectFit" />
+            </view>
+            <text class="cap-label">{{ tt('morePanel.mirror') }}</text>
+          </view>
+          <view class="cap" @tap="onFlipCameraTap">
+            <view class="cap-icon">
+              <image class="cap-image" src="/uni_modules/livekit-uvue/static/icon/prepare-flip.png" mode="aspectFit" />
+            </view>
+            <text class="cap-label">{{ tt('morePanel.flip') }}</text>
+          </view>
+          <view class="cap" @tap="onSoundEffectTap">
+            <view class="cap-icon">
+              <image class="cap-image" src="/uni_modules/livekit-uvue/static/icon/prepare-sound-effect.png" mode="aspectFit" />
+            </view>
+            <text class="cap-label">{{ tt('morePanel.soundEffect') }}</text>
+          </view>
+        </view>
+      </view>
+
+      <view class="setting-group">
+        <text class="setting-group-title">{{ tt('morePanel.interactiveFeatures') }}</text>
+        <view class="setting-list">
+          <view class="cap" @tap="onCommentTap">
+            <view class="cap-icon">
+              <image class="cap-image" src="/uni_modules/livekit-uvue/static/icon/prepare-comments.png" mode="aspectFit" />
+            </view>
+            <text class="cap-label">{{ tt('morePanel.comments') }}</text>
+          </view>
+          <view class="cap" @tap="onShareTap">
+            <view class="cap-icon">
+              <image class="cap-image" src="/uni_modules/livekit-uvue/static/icon/prepare-share.png" mode="aspectFit" />
+            </view>
+            <text class="cap-label">{{ tt('morePanel.share') }}</text>
+          </view>
+        </view>
+      </view>
+    </Drawer>
+    <BeautyPanel v-model="isBeautyPanelVisible" />
+    <AudioEffectPanel v-model="isAudioEffectPanelVisible" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, Ref } from 'vue'
+import { t, registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { DeviceStatus, MirrorType, OpenLocalMicrophoneOptions, SwitchCameraOptions, SwitchMirrorOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { DeviceStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import { ensureMediaPermission } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { useLiveSeatState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveSeatState'
+import { SeatInfo, MuteMicrophoneOptions, UnmuteMicrophoneOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveSeat'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import AudioEffectPanel from '@/uni_modules/livekit-uvue/components/Pusher/settings/AudioEffectPanel/index.uvue'
+import BeautyPanel from '@/uni_modules/livekit-uvue/components/Common/Beauty/BeautyPanel/index.uvue'
+import { usePusherSelfMuted } from '@/uni_modules/livekit-uvue/utils/pusherMicState'
+import { usePusherPause } from '@/uni_modules/livekit-uvue/components/Pusher/living/pauseStore'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index'
+import { markBarrageInputTouched } from '@/uni_modules/livekit-uvue/components/Common/Barrage/barrageLayout'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const DRAWER_HEIGHT_RPX = 750
+
+const emit = defineEmits<{
+  (e: 'overlayActiveChange', value: boolean): void
+  (e: 'showComment'): void
+}>()
+
+const deviceState = useDeviceState()
+const isFrontCamera = deviceState.isFrontCamera
+const switchCamera = deviceState.switchCamera
+const switchMirror = deviceState.switchMirror
+const localMirrorType = deviceState.localMirrorType
+const microphoneStatus = deviceState.microphoneStatus
+const openLocalMicrophone = deviceState.openLocalMicrophone
+const closeLocalMicrophone = deviceState.closeLocalMicrophone
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+const liveID = computed<string>((): string => {
+  const live = currentLive.value
+  return live != null ? live!.liveID : ''
+})
+
+const seatState = useLiveSeatState(liveID.value)
+const seatList = seatState.seatList
+const muteMicrophone = seatState.muteMicrophone
+const unmuteMicrophone = seatState.unmuteMicrophone
+
+const isMorePanelVisible: Ref<boolean> = ref<boolean>(false)
+const isBeautyPanelVisible: Ref<boolean> = ref<boolean>(false)
+const isAudioEffectPanelVisible: Ref<boolean> = ref<boolean>(false)
+
+const showMorePanel = (): void => {
+  isMorePanelVisible.value = true
+}
+watch(isMorePanelVisible, (visible: boolean) => {
+  emit('overlayActiveChange', visible)
+})
+
+const isMirrorEnabled = computed<boolean>((): boolean => {
+  return localMirrorType.value == MirrorType.AUTO || localMirrorType.value == MirrorType.ENABLE
+})
+
+const liveOwnerUserID = computed<string>((): string => {
+  const live = currentLive.value
+  const owner = live != null ? live!.liveOwner : null
+  return owner != null ? (owner!.userID ?? '') : ''
+})
+
+const liveOwnerSeat = computed<SeatInfo | null>((): SeatInfo | null => {
+  const seats = seatList.value
+  const ownerUserID = liveOwnerUserID.value
+  for (let i = 0; i < seats.length; i++) {
+    if ((seats[i].userInfo.userID ?? '') == ownerUserID) return seats[i]
+  }
+  return null
+})
+
+const isMicEnabled = computed<boolean>((): boolean => {
+  const seat = liveOwnerSeat.value
+  if (seat != null) {
+    return seat!.userInfo.microphoneStatus != DeviceStatusValue.OFF
+  }
+  return microphoneStatus.value == DeviceStatus.ON
+})
+
+const { pause } = usePusherPause()
+const onPauseLiveTap = (): void => {
+  isMorePanelVisible.value = false
+  pause()
+}
+
+const isSelfMuted = usePusherSelfMuted()
+let isTogglingMic = false
+
+// 与观众端 CoGuestingPanel 的 requestPermission 一致：1 = 已授权，-1 = 永久拒绝（需去系统设置）。
+// iOS 的 ensureMediaPermission 恒放行，其真实失败由 openLocalMicrophone 的 fail 回调兜底。
+const requestMicrophonePermission = async (): Promise<boolean> => {
+  const result = await ensureMediaPermission('microphone')
+  if (result == 1) return true
+  if (result == -1) showLiveToast(t('morePanel.micPermissionDenied'))
+  return false
+}
+
+const finishUnmute = (): void => {
+  isSelfMuted.value = false
+  unmuteMicrophone({
+    liveID: liveID.value,
+    success: () => {
+      isTogglingMic = false
+    },
+    fail: (errCode: number, errMsg: string) => {
+      isTogglingMic = false
+      // 回滚按钮状态：房间层没开成功，图标仍应是静音
+      isSelfMuted.value = true
+      console.error('unmuteMicrophone fail errCode: ' + errCode.toString() + ', errMsg: ' + errMsg)
+      showLiveToast(t('morePanel.muteSwitchFailed'))
+    },
+  } as UnmuteMicrophoneOptions)
+}
+
+const unmuteSelf = async (): Promise<void> => {
+  const granted = await requestMicrophonePermission()
+  if (!granted) {
+    isTogglingMic = false
+    isSelfMuted.value = true
+    return
+  }
+  // 本地麦克风已在采集（正常开播路径）时直接开麦，避免重复 openLocalMicrophone。
+  // 采集未开起来说明当初没拿到权限或设备被占用，这里先补开本地设备，成功后再开麦；
+  // 否则房间层虽显示已开麦，实际主播依然没有声音。
+  if (microphoneStatus.value == DeviceStatus.ON) {
+    finishUnmute()
+    return
+  }
+  openLocalMicrophone({
+    success: () => {
+      finishUnmute()
+    },
+    fail: (_errCode: number, _errMsg: string) => {
+      isTogglingMic = false
+      isSelfMuted.value = true
+      closeLocalMicrophone()
+      showLiveToast(t('morePanel.micPermissionDenied'))
+    },
+  } as OpenLocalMicrophoneOptions)
+}
+
+const onMicToggleTap = (): void => {
+  if (isTogglingMic) return
+  const shouldMute = isMicEnabled.value
+  isSelfMuted.value = shouldMute
+  if (shouldMute) {
+    muteMicrophone({ liveID: liveID.value } as MuteMicrophoneOptions)
+    return
+  }
+  isTogglingMic = true
+  unmuteSelf()
+}
+
+const onBeautyTap = (): void => {
+  isMorePanelVisible.value = false
+  isBeautyPanelVisible.value = true
+}
+
+const onSoundEffectTap = (): void => {
+  isMorePanelVisible.value = false
+  isAudioEffectPanelVisible.value = true
+}
+
+const onFlipCameraTap = (): void => {
+  switchCamera({ isFront: !isFrontCamera.value } as SwitchCameraOptions)
+}
+
+const onMirrorTap = (): void => {
+  if (!isFrontCamera.value) return
+  switchMirror({ mirrorType: isMirrorEnabled.value ? MirrorType.DISABLE : MirrorType.ENABLE } as SwitchMirrorOptions)
+}
+
+const onCommentTap = (): void => {
+  // 与观众端入口一致：先标记输入触摸，避免点击冒泡到 Pusher 根容器把刚打开的输入条收掉
+  markBarrageInputTouched()
+  isMorePanelVisible.value = false
+  emit('showComment')
+}
+
+const onShareTap = (): void => {
+  const currentLiveID = liveID.value
+  if (currentLiveID.length == 0) return
+  uni.setClipboardData({
+    data: currentLiveID,
+    showToast: false,
+    success: (_res) => {
+      isMorePanelVisible.value = false
+      const params: UTSJSONObject = { id: currentLiveID }
+      showLiveToast(t('morePanel.shareCopied', params))
+    },
+  } as SetClipboardDataOptions)
+}
+</script>
+
+<style>
+.more-button {
+  height: 92rpx;
+  justify-content: flex-start;
+  align-items: center;
+}
+
+.more-button-icon {
+  width: 56rpx;
+  height: 56rpx;
+}
+
+.more-button-label {
+  margin-top: 4rpx;
+  line-height: 32rpx;
+  text-align: center;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 22rpx;
+}
+
+.setting-group {
+  width: 678rpx;
+  flex-direction: column;
+  margin-bottom: 36rpx;
+}
+
+.setting-list {
+  flex-direction: row;
+  justify-content: flex-start;
+}
+
+.setting-group-title {
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 24rpx;
+  line-height: 36rpx;
+  font-weight: 500;
+  margin-top: 0;
+  margin-bottom: 24rpx;
+  margin-left: 8rpx;
+  margin-right: 8rpx;
+}
+
+.cap {
+  width: 136rpx;
+  flex-direction: column;
+  align-items: center;
+}
+
+.cap-icon {
+  width: 88rpx;
+  height: 88rpx;
+  border-radius: 44rpx;
+  background-color: rgba(255, 255, 255, 0.08);
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 16rpx;
+}
+
+.cap-image {
+  width: 44rpx;
+  height: 44rpx;
+}
+
+.cap-label {
+  font-size: 22rpx;
+  line-height: 32rpx;
+  color: rgba(255, 255, 255, 0.75);
+  text-align: center;
+}
+</style>

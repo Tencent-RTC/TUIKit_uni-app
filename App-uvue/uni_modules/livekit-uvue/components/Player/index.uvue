@@ -1,0 +1,388 @@
+<template>
+  <view class="live-container" :style="containerStyle" @click="hideKeyboard">
+    <!-- 离场时整棵内容子树卸载：live-core-view 随之离开 window，原生侧自行 stopPlay，
+         上层不必再暴露停播接口。页面与本组件实例保留，所以不会触发页面级 destroy。 -->
+    <view class="live-content">
+      <template v-if="active">
+        <LiveStreamView
+          v-if="roomID.length > 0"
+          :liveID="roomID"
+          :templateLayout="templateLayout"
+          :isInRoom="isWatching"
+        />
+        <PreviewView v-if="roomID.length > 0 && isPreview" :liveID="roomID" @tapEnter="joinRoom" />
+        <LivingView v-if="isWatching" :liveID="roomID" :barrageVisible="barrageVisible" :leaving="livingLeaving" />
+        <!-- 预览态在缓存宿主里没有侧滑返回，必须有显式退出入口 -->
+        <view v-if="isPreview || isWatching" class="exit-bar" :style="exitBarStyle">
+          <view class="exit-button" @click.stop="handleExitTap">
+            <image class="exit-icon" src="/uni_modules/livekit-uvue/static/icon/close.png" />
+          </view>
+        </view>
+        <LiveEndedView v-if="isEnded" :liveID="roomID" :reason="endedReason" @close="exitLive" />
+      </template>
+    </view>
+    <Toast :duration="2000" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, nextTick, onMounted, onUnmounted, Ref, ComputedRef } from 'vue'
+import { t, registerLocale } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { acquireKeepScreenOn, releaseKeepScreenOn } from '@/uni_modules/tuikit-atomicx-uvue'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { JoinLiveOptions, LeaveLiveOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
+import { useLiveAudienceState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveAudienceState'
+import { useCoGuestState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/CoGuestState'
+import { DisconnectOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/coGuest'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { localGuest, resetLocalGuest, GuestStatus } from '@/uni_modules/livekit-uvue/utils/localGuest'
+import { getSafeTopRpx, LIVE_ENDED_BACKGROUND_IMAGE, preloadLiveImages } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { AUDIENCE_KICKED_OUT_KEYS, DEFAULT_LAYOUT_TEMPLATE, IMAGE_PRELOAD_DELAY_MS } from '@/uni_modules/livekit-uvue/constants/index'
+import {
+  isBarrageInputTouchedRecently,
+  requestCloseBarrageInput,
+} from '@/uni_modules/livekit-uvue/components/Common/Barrage/barrageLayout'
+import LiveStreamView from '@/uni_modules/livekit-uvue/components/Common/Video/LiveStreamView/index.uvue'
+import Toast from '@/uni_modules/livekit-uvue/components/Common/Toast/index.uvue'
+import { showLiveToast } from '@/uni_modules/livekit-uvue/components/Common/Toast/index.uts'
+import PreviewView from './preview/PreviewView/index.uvue'
+import LivingView from './living/LivingView/index.uvue'
+import LiveEndedView from './summary/LiveEndedView/index.uvue'
+import { useGuestBackground } from './useGuestBackground'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const PLAYER_STAGE_PREVIEW = 'PREVIEW'
+const PLAYER_STAGE_WATCHING = 'WATCHING'
+const PLAYER_STAGE_ENDED = 'ENDED'
+
+// 与原生 PageCell 一致：本组件实例由宿主缓存复用，进场/离场只切 active 与 liveID。
+// active=false 表示离场：离开直播间并卸载内容子树（原生渲染视图离开 window 时自己停播），
+// 但组件实例、所在页面与状态订阅管理都保留，不会走页面级 destroy。
+// liveID 变化表示切换到另一个直播间，此时重置回预览态。
+const props = withDefaults(
+  defineProps<{
+    liveID?: string
+    active?: boolean
+  }>(),
+  {
+    liveID: '',
+    active: true,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'exit'): void
+}>()
+
+const safeTopRpx = getSafeTopRpx()
+
+let windowHeightPx = 0
+let screenWidthPx = 0
+try {
+  const sys = uni.getSystemInfoSync()
+  windowHeightPx = sys.windowHeight
+  screenWidthPx = sys.screenWidth
+} catch (e) {}
+const containerStyle = 'height: ' + windowHeightPx.toString() + 'px; width: ' + screenWidthPx.toString() + 'px;'
+const exitBarStyle: ComputedRef<string> = computed<string>((): string => 'top: ' + safeTopRpx.toString() + 'rpx;')
+
+const roomID: Ref<string> = ref<string>(props.liveID)
+const stage: Ref<string> = ref<string>(PLAYER_STAGE_PREVIEW)
+const barrageVisible: Ref<boolean> = ref<boolean>(true)
+const livingLeaving: Ref<boolean> = ref<boolean>(false)
+const endedReason: Ref<string> = ref<string>('')
+let isJoining = false
+let isLeaving = false
+// 事件订阅跟着 active 走：隐藏的缓存实例不响应直播间事件
+let listListenersBound = false
+let audienceSubscribedLiveID = ''
+let preloadTimer = -1
+
+const isPreview: ComputedRef<boolean> = computed<boolean>((): boolean => stage.value == PLAYER_STAGE_PREVIEW)
+const isWatching: ComputedRef<boolean> = computed<boolean>((): boolean => stage.value == PLAYER_STAGE_WATCHING)
+const isEnded: ComputedRef<boolean> = computed<boolean>((): boolean => stage.value == PLAYER_STAGE_ENDED)
+
+const { joinLive, leaveLive, currentLive, addLiveListListener, removeLiveListListener } = useLiveListState(roomID.value)
+const { disconnect } = useCoGuestState(roomID.value)
+const { addAudienceListener, removeAudienceListener } = useLiveAudienceState(roomID.value)
+const { closeLocalCamera, closeLocalMicrophone } = useDeviceState()
+const { resetBackground } = useGuestBackground(roomID)
+
+const templateLayout: ComputedRef<number> = computed<number>((): number => {
+  const c = currentLive.value
+  if (c == null) return DEFAULT_LAYOUT_TEMPLATE
+  const id = c!.seatLayoutTemplateID ?? 0
+  return id > 0 ? id : DEFAULT_LAYOUT_TEMPLATE
+})
+
+const hideKeyboard = (): void => {
+  // 点击弹幕输入条时不收键盘，输入条的显示与键盘由 BarrageInput 自行闭环
+  if (isBarrageInputTouchedRecently()) return
+  // 与收键盘同步请求关闭输入条，避免等键盘回调造成“键盘先收、输入条后收”
+  requestCloseBarrageInput()
+  uni.hideKeyboard()
+}
+
+const releaseCoGuestSession = (): void => {
+  if (localGuest.status == GuestStatus.CONNECTED) {
+    closeLocalCamera()
+    closeLocalMicrophone()
+  }
+  resetLocalGuest()
+  resetBackground()
+}
+
+const resetToPreview = (): void => {
+  isJoining = false
+  endedReason.value = ''
+  barrageVisible.value = true
+  livingLeaving.value = false
+  stage.value = PLAYER_STAGE_PREVIEW
+}
+
+const leaveBarrageThen = (next: () => void): void => {
+  barrageVisible.value = false
+  livingLeaving.value = true
+  nextTick(() => {
+    next()
+  })
+}
+
+const exitRoomAndShowSummary = (reason: string): void => {
+  releaseCoGuestSession()
+  endedReason.value = reason
+  leaveBarrageThen(() => {
+    stage.value = PLAYER_STAGE_ENDED
+  })
+}
+
+const joinRoom = (): void => {
+  if (isJoining) return
+  if (roomID.value.length == 0) return
+  isJoining = true
+  joinLive({
+    liveID: roomID.value,
+    success: (_liveInfo: string) => {
+      isJoining = false
+      stage.value = PLAYER_STAGE_WATCHING
+    },
+    fail: (_errCode: number, _errMsg: string) => {
+      isJoining = false
+      exitRoomAndShowSummary('')
+    },
+  } as JoinLiveOptions)
+}
+
+const rejoinRoom = (): void => {
+  if (roomID.value.length > 0) joinRoom()
+}
+
+const handleLiveEnded = (_eventData: string): void => {
+  if (!isEnded.value) exitRoomAndShowSummary('')
+}
+
+const handleKickedOut = (event: string): void => {
+  let code = 0
+  try {
+    const payload = JSON.parse<UTSJSONObject>(event)
+    if (payload != null) code = Math.floor(payload.getNumber('reason') ?? 0)
+  } catch (e) {}
+  const message = t(AUDIENCE_KICKED_OUT_KEYS.get(code) ?? 'audience.kickedOut')
+  exitRoomAndShowSummary(message)
+  showLiveToast(message)
+}
+
+// AudienceView 在 joinLive 成功后才挂载，自己进房的 onAudienceJoined 会先于它到达，所以由根组件订阅再转发
+const handleAudienceJoined = (eventData: string): void => {
+  uni.$emit('liveAudienceJoined', eventData)
+}
+
+const syncLiveListListeners = (bound: boolean): void => {
+  if (bound == listListenersBound) return
+  listListenersBound = bound
+  if (bound) {
+    addLiveListListener('onLiveEnded', handleLiveEnded)
+    addLiveListListener('onKickedOutOfLive', handleKickedOut)
+    uni.$on('callEndedBackToLive', rejoinRoom)
+  } else {
+    removeLiveListListener('onLiveEnded', handleLiveEnded)
+    removeLiveListListener('onKickedOutOfLive', handleKickedOut)
+    uni.$off('callEndedBackToLive', rejoinRoom)
+  }
+}
+
+const syncAudienceListener = (shouldBind: boolean): void => {
+  if (shouldBind) {
+    if (audienceSubscribedLiveID == roomID.value) return
+    if (audienceSubscribedLiveID.length > 0) {
+      removeAudienceListener(audienceSubscribedLiveID, 'onAudienceJoined', handleAudienceJoined)
+    }
+    audienceSubscribedLiveID = roomID.value
+    if (audienceSubscribedLiveID.length > 0) {
+      addAudienceListener(audienceSubscribedLiveID, 'onAudienceJoined', handleAudienceJoined)
+    }
+    return
+  }
+  if (audienceSubscribedLiveID.length == 0) return
+  removeAudienceListener(audienceSubscribedLiveID, 'onAudienceJoined', handleAudienceJoined)
+  audienceSubscribedLiveID = ''
+}
+
+// 离开直播间；重复调用由 isLeaving 挡住
+const leaveRoom = (): void => {
+  if (isLeaving) return
+  isLeaving = true
+  if (localGuest.status == GuestStatus.CONNECTED) {
+    disconnect({ liveID: roomID.value } as DisconnectOptions)
+  }
+  releaseCoGuestSession()
+  leaveLive({
+    success: () => {
+      isLeaving = false
+    },
+    fail: (_errCode: number, _errMsg: string) => {
+      isLeaving = false
+    },
+  } as LeaveLiveOptions)
+}
+
+const clearPreloadTimer = (): void => {
+  if (preloadTimer >= 0) {
+    clearTimeout(preloadTimer)
+    preloadTimer = -1
+  }
+}
+
+const scheduleImagePreload = (): void => {
+  clearPreloadTimer()
+  preloadTimer = setTimeout(() => {
+    preloadTimer = -1
+    preloadLiveImages([LIVE_ENDED_BACKGROUND_IMAGE], 1)
+  }, IMAGE_PRELOAD_DELAY_MS)
+}
+
+// 屏幕常亮的唯一入口。幂等由两侧各自保证：Android 在 uts 内按 tag
+// 去重（onShow 多次触发不会叠加），uni.setKeepScreenOn 本身就是设值语义。
+// Android 加清都在主线程队列里取 Activity，保证落在当前页面窗口上。
+const applyKeepScreenOn = (enabled: boolean): void => {
+  // #ifdef APP-ANDROID
+  if (enabled) {
+    acquireKeepScreenOn('player')
+  } else {
+    releaseKeepScreenOn('player')
+  }
+  // #endif
+  // #ifndef APP-ANDROID
+  uni.setKeepScreenOn({ keepScreenOn: enabled } as SetKeepScreenOnOptions)
+  // #endif
+}
+
+const enterForeground = (): void => {
+  // 组件常驻，标志位不再随页面销毁而重置：进场即新会话，迟到的会话回调不能挡住后续离场
+  isJoining = false
+  isLeaving = false
+  livingLeaving.value = false
+  syncLiveListListeners(true)
+  syncAudienceListener(true)
+  applyKeepScreenOn(true)
+  scheduleImagePreload()
+}
+
+// 离场只收尾会话与订阅并回到预览态，视图全部保留，下次进场不再重建
+const leaveForeground = (): void => {
+  syncLiveListListeners(false)
+  syncAudienceListener(false)
+  applyKeepScreenOn(false)
+  clearPreloadTimer()
+  leaveRoom()
+  leaveBarrageThen(() => {
+    resetToPreview()
+  })
+}
+
+// 只交回宿主，不在这里改 stage：active 仍为 true 时改回 PREVIEW 会让 PreviewView 立刻挂载一次又被卸载
+const exitLive = (): void => {
+  leaveRoom()
+  leaveBarrageThen(() => {
+    emit('exit')
+  })
+}
+
+const handleExitTap = (): void => {
+  // 预览态还没进房，直接交回宿主
+  if (isPreview.value) {
+    emit('exit')
+    return
+  }
+  exitLive()
+}
+
+// uvue 的 watch 支持 ref / computed 源，用 computed 承接 props
+const propLiveID: ComputedRef<string> = computed<string>((): string => props.liveID)
+const propActive: ComputedRef<boolean> = computed<boolean>((): boolean => props.active)
+
+watch(propLiveID, (newLiveID: string): void => {
+  if (newLiveID == roomID.value) return
+  roomID.value = newLiveID
+  resetToPreview()
+  syncAudienceListener(props.active)
+})
+
+watch(propActive, (isActive: boolean): void => {
+  if (isActive) {
+    enterForeground()
+  } else {
+    leaveForeground()
+  }
+})
+
+onMounted(() => {
+  if (roomID.value.length == 0) showLiveToast(t('audience.emptyLiveID'))
+  if (props.active) enterForeground()
+})
+
+onUnmounted(() => {
+  clearPreloadTimer()
+  syncLiveListListeners(false)
+  syncAudienceListener(false)
+  leaveRoom()
+  applyKeepScreenOn(false)
+})
+</script>
+
+<style>
+.live-container {
+  position: relative;
+  width: 750rpx;
+  background-color: rgba(15, 16, 20, 1);
+}
+
+.live-content {
+  flex: 1;
+  position: relative;
+  width: 750rpx;
+}
+
+.exit-bar {
+  position: absolute;
+  right: 32rpx;
+  padding-top: 34rpx;
+  z-index: 1000;
+}
+
+.exit-button {
+  width: 60rpx;
+  height: 60rpx;
+  border-radius: 30rpx;
+  background-color: rgba(10, 12, 18, 0.22);
+  align-items: center;
+  justify-content: center;
+}
+
+.exit-icon {
+  width: 36rpx;
+  height: 36rpx;
+}
+</style>
