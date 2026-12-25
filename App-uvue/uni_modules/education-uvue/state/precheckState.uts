@@ -2,13 +2,14 @@ import { runInSingletonScope } from '../utils/singletonScope.uts'
 import { computed, ref, watch, type ComputedRef, type Ref } from 'vue'
 import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
 import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
-import { AudioOutput, DeviceStatus, SetAudioRouteOptions, StartCameraTestOptions, SwitchCameraOptions, UpdateVideoQualityOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { AudioOutput, DeviceStatus, OpenLocalMicrophoneOptions, SetAudioRouteOptions, StartCameraTestOptions, SwitchCameraOptions, UpdateVideoQualityOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
 import { VideoQualityValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
 import { formatClock } from '../utils/clock.uts'
 import { waitLeaveDone } from './leaveGuard.uts'
 import { useEduSettings } from './eduSettings.uts'
 import { useWindowMetrics } from './windowMetrics.uts'
-import { EDU_PRECHECK_VIEW_ID } from './types.uts'
+import { useFaultState } from './faultState.uts'
+import { DEVICE_CAMERA, DEVICE_MIC, EDU_PRECHECK_VIEW_ID, FAULT_DENIED } from './types.uts'
 
 const LEVEL_BAR_COUNT: number = 28
 const LEVEL_PEAK: number = 40
@@ -58,9 +59,10 @@ function buildPrecheckState(): PrecheckState {
   const login = useLoginState()
   const settings = useEduSettings()
   const metrics = useWindowMetrics()
+  const fault = useFaultState()
 
-  const cameraOn: Ref<boolean> = ref<boolean>(true)
-  const micOn: Ref<boolean> = ref<boolean>(true)
+  const cameraOn: Ref<boolean> = ref<boolean>(false)
+  const micOn: Ref<boolean> = ref<boolean>(false)
   const cameraLive: Ref<boolean> = ref<boolean>(false)
   const testing: Ref<boolean> = ref<boolean>(false)
   const nowMs: Ref<number> = ref<number>(Date.now())
@@ -70,6 +72,7 @@ function buildPrecheckState(): PrecheckState {
   let cameraTimer: number = 0
   let clockTimer: number = 0
   let micToken: number = 0
+  let cameraToken: number = 0
   let beginToken: number = 0
   let player: InnerAudioContext | null = null
 
@@ -88,17 +91,26 @@ function buildPrecheckState(): PrecheckState {
   }
 
   function startCameraPreview(): void {
-    if (!active || !cameraOn.value) {
+    if (!active) {
       return
     }
+    cameraToken = cameraToken + 1
+    const token: number = cameraToken
     device.startCameraTest({
       cameraView: EDU_PRECHECK_VIEW_ID,
       success: (): void => {
+        if (token != cameraToken || !active) {
+          return
+        }
         retry = 0
-        cameraLive.value = active && cameraOn.value
+        cameraOn.value = true
+        cameraLive.value = true
       },
       fail: (code: number, message: string): void => {
-        if (code == CAMERA_BUSY_ERROR_CODE && retry < CAMERA_MAX_RETRIES && active && cameraOn.value) {
+        if (token != cameraToken) {
+          return
+        }
+        if (code == CAMERA_BUSY_ERROR_CODE && retry < CAMERA_MAX_RETRIES && active) {
           retry = retry + 1
           clearCameraTimer()
           cameraTimer = setTimeout((): void => {
@@ -106,6 +118,7 @@ function buildPrecheckState(): PrecheckState {
           }, CAMERA_RETRY_DELAY_MS)
           return
         }
+        cameraOn.value = false
         console.error('[education] start precheck camera failed', code, message)
       }
     } as StartCameraTestOptions).catch((): void => {})
@@ -119,6 +132,7 @@ function buildPrecheckState(): PrecheckState {
   }
 
   const stopCamera = (): void => {
+    cameraToken = cameraToken + 1
     clearCameraTimer()
     retry = 0
     cameraLive.value = false
@@ -130,11 +144,17 @@ function buildPrecheckState(): PrecheckState {
     const token: number = micToken
     for (let attempt = 0; attempt <= MIC_OPEN_RETRY_MAX; attempt++) {
       try {
-        await device.openLocalMicrophone(null)
+        await device.openLocalMicrophone({
+          success: (): void => {
+            if (token == micToken && active) {
+              micOn.value = true
+            }
+          }
+        } as OpenLocalMicrophoneOptions)
         return
       } catch (e) {
         const message: string = e instanceof Error ? e.message : ''
-        if (token != micToken || !active || !micOn.value) {
+        if (token != micToken || !active) {
           return
         }
         if (!message.includes('cancelled') || attempt == MIC_OPEN_RETRY_MAX) {
@@ -146,7 +166,7 @@ function buildPrecheckState(): PrecheckState {
             resolve()
           }, MIC_OPEN_RETRY_DELAY_MS)
         })
-        if (token != micToken || !active || !micOn.value) {
+        if (token != micToken || !active) {
           return
         }
       }
@@ -238,8 +258,8 @@ function buildPrecheckState(): PrecheckState {
     countdownTime: computed((): string => formatClock(Math.abs(remainingMs.value) / 1000)),
     begin: (): void => {
       active = true
-      cameraOn.value = true
-      micOn.value = true
+      cameraOn.value = false
+      micOn.value = false
       cameraLive.value = false
       retry = 0
       nowMs.value = Date.now()
@@ -276,26 +296,34 @@ function buildPrecheckState(): PrecheckState {
       return result
     },
     setCamera: (on: boolean): void => {
-      cameraOn.value = on
       if (!active) {
         return
       }
       if (on) {
+        if (fault.cameraFault.value == FAULT_DENIED) {
+          fault.openFor(DEVICE_CAMERA)
+          return
+        }
         retry = 0
         startCameraPreview()
         return
       }
+      cameraOn.value = false
       stopCamera()
     },
     setMic: (on: boolean): void => {
-      micOn.value = on
       if (!active) {
         return
       }
       if (on) {
+        if (fault.micFault.value == FAULT_DENIED) {
+          fault.openFor(DEVICE_MIC)
+          return
+        }
         startMic()
         return
       }
+      micOn.value = false
       stopMic()
     },
     setFront: (front: boolean): void => {

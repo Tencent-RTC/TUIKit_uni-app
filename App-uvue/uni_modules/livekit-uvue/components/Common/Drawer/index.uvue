@@ -5,13 +5,21 @@
       <view ref="wrapperRef" class="base-drawer-wrapper" :style="wrapperStyle" @click="handleOverlayTap">
         <image
           v-if="showGlow"
+          :key="glowImageKey"
           class="base-drawer-glow"
           src="/uni_modules/livekit-uvue/static/drawer-glow.png"
           mode="scaleToFill"
           :style="glowStyle"
         />
         <view class="base-drawer" :style="drawerStyle" @click.stop="onDrawerTap">
-          <image v-if="bgImage.length > 0" class="base-drawer-bg-image" :src="bgImage" mode="scaleToFill" :style="bgImageStyle" />
+          <image
+            v-if="bgImage.length > 0"
+            :key="bgImageKey"
+            class="base-drawer-bg-image"
+            :src="bgImage"
+            mode="scaleToFill"
+            :style="bgImageStyle"
+          />
           <view class="base-drawer-content">
             <view
               v-if="showHandle"
@@ -36,6 +44,9 @@
 <script setup lang="uts">
 import { ref, watch, nextTick, computed, onMounted, onUnmounted } from 'vue'
 import { toRpx } from '@/uni_modules/livekit-uvue/utils/unit'
+// #ifdef APP-HARMONY
+import { notifyDrawerOpened } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+// #endif
 
 const props = withDefaults(defineProps<{
   modelValue: boolean
@@ -84,15 +95,13 @@ const DRAG_ACTIVATE_PX = 16
 
 const isRendered = ref<boolean>(false)
 const isOpen = ref<boolean>(false)
-// 关闭态容器必须收成 0 尺寸：整屏 fixed 容器即使 visibility: hidden + pointer-events: none，
-// 在 iOS / HarmonyOS 上依然参与命中，会吃掉按钮点击（表现为按钮要点两下，第一下只是"关掉"这层）。
-// 收起时机比 isOpen 晚一个动画周期，避免关闭动画被瞬间截断。
 const isCollapsed = ref<boolean>(true)
 const wrapperRef = ref<UniElement | null>(null)
 const overlayRef = ref<UniElement | null>(null)
 const safeBottomRpx = ref<number>(0)
 const dragOffsetPx = ref<number>(0)
 const isAnimDisabled = ref<boolean>(false)
+const imageRenderKey = ref<number>(0)
 
 let closeTimer: number = -1
 let preloadTimer: number = -1
@@ -110,8 +119,6 @@ const containerClass = computed<string>((): string => {
   return isCollapsed.value ? 'base-drawer-container base-drawer-container--closed' : 'base-drawer-container base-drawer-container--open'
 })
 
-// 容器的定位全部走内联样式：基类里不再写 top/left/right/bottom，避免关闭态用 right/bottom: auto
-// 去覆盖基类的 0 —— uvue 不保证支持 auto，覆盖失败会算出比整屏还大的盒子，收起形同虚设。
 const containerStyle = computed<string>((): string => {
   const z = isOpen.value ? props.zIndex + 80 : props.zIndex
   const geometry = isCollapsed.value
@@ -127,17 +134,10 @@ const wrapperStyle = computed<string>((): string => {
     : 'translateY(100%)'
   const base = 'height: ' + (totalHeightRpx.value + glow).toString() + 'rpx;'
     + ' transform: ' + transform + ';'
-  // 鸿蒙端：祖先节点声明了 transform 的 transition 后，其内部与其他节点共用 URL 的 image 会空白，
-  // 因此鸿蒙端不声明 transition：打开、关闭、拖拽松手回弹都没有过渡动画，位置直接到位，拖拽跟手不受影响。
-  // #ifdef APP-HARMONY
-  return base
-  // #endif
-  // #ifndef APP-HARMONY
   const transition = isAnimDisabled.value
     ? 'none'
     : 'transform ' + ANIM_DURATION.toString() + 'ms ' + ANIM_TIMING
   return base + ' transition: ' + transition + ';'
-  // #endif
 })
 
 const maskStyle = computed<string>((): string => {
@@ -172,7 +172,36 @@ const bgImageStyle = computed<string>((): string => {
     + ' border-top-right-radius: ' + props.borderRadius.toString() + 'rpx;'
 })
 
-// 拦住触摸冒泡，避免被宿主根节点的舞台手势（双击点赞、滑动）当成画面操作
+// #ifndef APP-HARMONY
+const DRAWER_GLOW_IMAGE_KEY = 'drawer-glow'
+const DRAWER_BG_IMAGE_KEY = 'drawer-bg-image'
+// #endif
+
+const glowImageKey = computed<string>((): string => {
+  // #ifdef APP-HARMONY
+  return 'drawer-glow-' + imageRenderKey.value.toString()
+  // #endif
+  // #ifndef APP-HARMONY
+  return DRAWER_GLOW_IMAGE_KEY
+  // #endif
+})
+
+const bgImageKey = computed<string>((): string => {
+  // #ifdef APP-HARMONY
+  return 'drawer-bg-' + imageRenderKey.value.toString() + '-' + props.bgImage
+  // #endif
+  // #ifndef APP-HARMONY
+  return DRAWER_BG_IMAGE_KEY
+  // #endif
+})
+
+const advanceImageRenderKey = (): void => {
+  // #ifdef APP-HARMONY
+  imageRenderKey.value++
+  notifyDrawerOpened()
+  // #endif
+}
+
 const noop = (): void => {}
 
 const onDrawerTap = (): void => {
@@ -237,12 +266,12 @@ watch((): boolean => props.modelValue, (open: boolean) => {
     isAnimDisabled.value = false
     nextTick(() => {
       isOpen.value = true
+      advanceImageRenderKey()
     })
     return
   }
   isAnimDisabled.value = false
   isOpen.value = false
-  // 等关闭动画走完再收起容器，收起后这层不再参与命中
   closeTimer = setTimeout(() => {
     closeTimer = -1
     isCollapsed.value = true
@@ -275,7 +304,6 @@ onUnmounted(() => {
   pointer-events: auto;
 }
 
-/* 位置与尺寸由 containerStyle 内联给出，这里只保留视觉与事件开关 */
 .base-drawer-container--closed {
   visibility: hidden;
   pointer-events: none;

@@ -1,0 +1,881 @@
+<template>
+  <view class="msg-actions">
+    <view class="msg-actions__mask" @touchend.stop="handleMaskTap"></view>
+    <view
+      ref="panelRef"
+      class="msg-actions__panel"
+      :style="panelStyle"
+      @tap.stop
+      @touchstart.stop
+      @touchend.stop
+    >
+      <ReactionPicker
+        v-if="reactionMode"
+        :message="message"
+        @collapse="handleReactionCollapse"
+        @showAll="handleReactionShowAll"
+        @close="safeClose"
+      />
+      <view v-else class="msg-actions__rows">
+        <view
+          v-for="(row, rowIndex) in actionRows"
+          :key="rowIndex"
+          class="msg-actions__row-wrap"
+        >
+          <view class="msg-actions__row">
+            <view
+              v-for="item in row"
+              :key="item.key"
+              class="msg-actions__item"
+              @touchstart.stop
+              @touchend.stop="handleActionTap(item)"
+            >
+              <image class="msg-actions__icon" :src="item.icon" mode="aspectFit"></image>
+              <text class="msg-actions__text">{{ item.label }}</text>
+            </view>
+          </view>
+          <view v-if="rowIndex < actionRows.length - 1" class="msg-actions__divider"></view>
+        </view>
+      </view>
+    </view>
+
+    <view class="msg-actions__arrow" :style="arrowStyle" @tap.stop @touchstart.stop @touchend.stop></view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, onMounted, onUnmounted, nextTick, watch } from 'vue'
+import type { MessageInfo } from '../../../../tuikit-atomicx-uvue/types/chat/message.uts'
+import { useMessageActionState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageActionState'
+import { throttle } from '../../../utils/lodash'
+import ReactionPicker from './MessageReaction/ReactionPicker.uvue'
+import { listAllReactionEmojis } from '../../../utils/reactionEmoji'
+import { getAudioConvertVisibleMap } from '../../../utils/audioConvertVisibleMapStore.uts'
+import { isMessageTranslateVisible } from '../../../utils/messageTranslateVisibleMapStore.uts'
+import { isCallMessage } from '../../../utils/callMessageUtils.uts'
+
+import copyIcon from '../../../static/assets/message-list/msg_copy.png'
+import deleteIcon from '../../../static/assets/message-list/msg_delete.png'
+import forwardIcon from '../../../static/assets/message-list/msg_forward.png'
+import hideIcon from '../../../static/assets/message-list/msg_hide.png'
+import multiSelectIcon from '../../../static/assets/message-list/msg_multi_select.png'
+import quoteIcon from '../../../static/assets/message-list/msg_quote.png'
+import reactionIcon from '../../../static/assets/message-list/msg_reaction.png'
+import recallIcon from '../../../static/assets/message-list/msg_recall.png'
+import translateIcon from '../../../static/assets/message-list/msg_translate.png'
+import voiceToTextIcon from '../../../static/assets/message-list/msg_voice_to_text.png'
+
+function toUTSJSONObject(value: any | null): UTSJSONObject {
+  return JSON.parse<UTSJSONObject>(JSON.stringify(value ?? new UTSJSONObject())) ?? new UTSJSONObject()
+}
+
+function toUTSJSONObjectOrNull(value: any | null): UTSJSONObject | null {
+  if (value == null) return null
+  return JSON.parse<UTSJSONObject>(JSON.stringify(value)) ?? new UTSJSONObject()
+}
+
+type ShowLoadingOptions = {
+  title: string,
+  mask?: boolean
+}
+
+function safeShowLoading(options: ShowLoadingOptions): void {
+  try {
+    uni.showLoading({
+      title: options.title,
+      mask: options.mask ?? false
+    })
+  } catch (e: any) {
+    try {
+      uni.showToast({ title: options.title, icon: 'loading', duration: 3000 })
+    } catch (_e: any) {
+      console.warn('[MessageActions] showLoading + showToast both failed, ignore UI feedback:', `${e}`)
+    }
+  }
+}
+
+function safeHideLoading(): void {
+  try {
+    uni.hideLoading()
+  } catch (_e: any) {
+  }
+}
+
+const MSG_TYPE_TEXT = 1
+const MSG_TYPE_AUDIO = 4
+const MSG_TYPE_TIPS = 7
+const MSG_TYPE_CUSTOM = 8
+const MSG_STATUS_SEND_SUCCESS = 2
+const MSG_STATUS_REVOKED = 4
+const MSG_STATUS_DELETED = 5
+
+const ARROW_SIZE = 24
+const GAP = 20
+const ARROW_INSET = 16
+
+let deleteAction: (() => Promise<void>) | null = null;
+let revokeAction: (() => Promise<void>) | null = null;
+let convertVoiceToText: ((language: string) => Promise<void>) | null = null;
+
+type Props = {
+  message: any
+  actions?: any[]
+  triggerPosition?: any | null
+}
+const props = withDefaults(defineProps<Props>(), {
+  actions: () => []
+})
+
+const emit = defineEmits(['close', 'action', 'showAll'])
+
+const panelRef = ref<any | null>(null)
+type TriggerPosition = {
+  x: number
+  y: number
+  messageX: number
+  messageWidth: number
+  messageHeight: number
+  isSentBySelf: boolean
+}
+const triggerPosition = ref<TriggerPosition>({
+  x: 0,
+  y: 0,
+  messageX: 0,
+  messageWidth: 0,
+  messageHeight: 0,
+  isSentBySelf: false
+} as TriggerPosition)
+
+const phase = ref('measure')
+const showBelow = ref(false)
+const isCentered = ref(false)
+const panelWidthRpx = ref(0)
+const panelHeightRpx = ref(0)
+const reactionMode = ref<boolean>(false)
+
+onMounted(() => {
+  const obj = useMessageActionState({ message: toUTSJSONObject(props.message) })
+  deleteAction = obj.delete
+  revokeAction = obj.revoke
+  convertVoiceToText = obj.convertVoiceToText
+})
+
+const safeClose = () => {
+  emit('close')
+}
+
+const canCopy = computed((): boolean => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const mt: any | null = messageObj['messageType']
+  if (mt != MSG_TYPE_TEXT) return false
+  const body: any | null = messageObj['messagePayload']
+  if (body == null) return false
+  const bodyObj: UTSJSONObject = toUTSJSONObject(body)
+  const t: any | null = bodyObj['text']
+  return typeof t == 'string' && (t as string).length > 0
+})
+
+const canRecall = computed((): boolean => {
+  if (isCallMessage(props.message)) return false
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const isSelfVal: any | null = messageObj['isSentBySelf']
+  if (isSelfVal !== true) {
+    return false
+  }
+
+  const st: any | null = messageObj['status']
+  if (st == MSG_STATUS_REVOKED || st == MSG_STATUS_DELETED) {
+    return false
+  }
+
+  const ts: any | null = messageObj['timestamp']
+  if (typeof ts == 'number') {
+    const now = Math.floor(Date.now() / 1000)
+    const messageTime = ts as number
+    const timeDiff = now - messageTime
+    return timeDiff <= 120
+  }
+
+  return false
+})
+
+const canConvertVoice = computed((): boolean => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const mt: any | null = messageObj['messageType']
+  return mt == MSG_TYPE_AUDIO
+})
+
+const isDeadMessage = computed((): boolean => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const st: any | null = messageObj['status']
+  return st == MSG_STATUS_REVOKED || st == MSG_STATUS_DELETED
+})
+
+const canForward = computed((): boolean => {
+  if (isDeadMessage.value) return false
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const mt: any | null = messageObj['messageType']
+  if (mt == MSG_TYPE_TIPS) return false
+  return true
+})
+
+const canMultiSelect = computed((): boolean => {
+  return !isDeadMessage.value
+})
+
+const canQuote = computed((): boolean => {
+  if (isDeadMessage.value) return false
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const mt: any | null = messageObj['messageType']
+  if (mt == MSG_TYPE_TIPS) return false
+  return true
+})
+
+const showReactionPicker = computed((): boolean => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const st: any | null = messageObj['status']
+  if (st != MSG_STATUS_SEND_SUCCESS) return false
+  const idVal: any | null = messageObj['msgID']
+  if (!(typeof idVal == 'string') || (idVal as string).length == 0) return false
+  return listAllReactionEmojis().length > 0
+})
+
+const STORAGE_KEY = 'tuikit_audio_convert_visible_v1'
+
+const voiceTextHasContent = computed((): boolean => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const body: any | null = messageObj['messagePayload']
+  if (body == null) return false
+  const bodyObj: UTSJSONObject = toUTSJSONObject(body)
+  const text: any | null = bodyObj['asrText']
+  return typeof text == 'string' && (text as string).length > 0
+})
+
+const voiceTextVisible = computed((): boolean => {
+  if (!voiceTextHasContent.value) return false
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const idVal: any | null = messageObj['msgID']
+  const msgID: string = idVal != null ? `${idVal}` : ''
+
+  const map = getAudioConvertVisibleMap()
+  if (map.has(msgID)) {
+    return map.get(msgID) == true
+  }
+
+  try {
+    const raw: any | null = uni.getStorageSync(STORAGE_KEY)
+    let store: any | null = null
+    if (raw != null && typeof raw == 'object') {
+      store = raw
+    } else if (typeof raw == 'string' && (raw as string).length > 0) {
+      store = JSON.parse(raw as string) as any | null
+    }
+    if (store != null) {
+      const storeObj: UTSJSONObject = store as UTSJSONObject
+      if (storeObj[msgID] == false) {
+        return false
+      }
+    }
+  } catch (e: any) {}
+
+  return true
+})
+
+const voiceActionLabel = computed(() => {
+  return voiceTextVisible.value ? '隐藏文字' : '转文字'
+})
+
+const messageSourceText = computed((): string => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const body: any | null = messageObj['messagePayload']
+  if (body == null) return ''
+  const bodyObj: UTSJSONObject = toUTSJSONObject(body)
+  const t: any | null = bodyObj['text']
+  return typeof t == 'string' ? (t as string) : ''
+})
+
+const canTranslate = computed((): boolean => {
+  if (isDeadMessage.value) return false
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const mt: any | null = messageObj['messageType']
+  if (mt != MSG_TYPE_TEXT) return false
+  return messageSourceText.value.length > 0
+})
+
+const currentMsgID = computed((): string => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const idVal: any | null = messageObj['msgID']
+  return idVal != null ? `${idVal}` : ''
+})
+
+const translateVisible = computed((): boolean => {
+  return isMessageTranslateVisible(currentMsgID.value)
+})
+
+const translateActionLabel = computed((): string => {
+  return translateVisible.value ? '隐藏' : '翻译'
+})
+
+type ViewportRpx = {
+  minTop: number
+  maxBottom: number
+}
+
+const viewportRpx = (): ViewportRpx => {
+  const si = uni.getSystemInfoSync()
+  const sw: number = si.windowWidth
+  const screenH: number = si.screenHeight
+  const sh: number = screenH > 0 ? screenH : si.windowHeight
+  const navH: number = si.platform == 'android' ? 48 : 44
+  const safeTop: number = si.safeArea?.top ?? 0
+  const safeBottomRaw: number = si.safeArea?.bottom ?? sh
+  const safeBottom: number = (sh - safeBottomRaw) > 0 ? (sh - safeBottomRaw) : 0
+  return {
+    minTop: (safeTop + navH + 8) / sw * 750,
+    maxBottom: (sh - safeBottom - 8) / sw * 750,
+  } as ViewportRpx
+}
+
+const panelTopRpx = computed((): number => {
+  const tp: TriggerPosition = triggerPosition.value
+  const ph: number = panelHeightRpx.value
+  const want: number = showBelow.value ? (tp.y + tp.messageHeight + GAP) : (tp.y - ph - GAP)
+  if (ph <= 0) return want
+  const vp: ViewportRpx = viewportRpx()
+  const minTop: number = vp.minTop
+  const maxBottom: number = vp.maxBottom
+  if (isCentered.value) return Math.round((minTop + maxBottom - ph) / 2)
+  return Math.max(minTop, Math.min(want, maxBottom - ph))
+})
+
+const panelStyle = computed((): UTSJSONObject => {
+  const tp: TriggerPosition = triggerPosition.value
+  if (phase.value == 'measure') {
+    const m: UTSJSONObject = new UTSJSONObject()
+    m['top'] = '-9999rpx'
+    m['left'] = '0rpx'
+    m['opacity'] = 0
+    return m
+  }
+  if (tp.x == 0 || tp.y == 0) {
+    const m: UTSJSONObject = new UTSJSONObject()
+    m['visibility'] = 'hidden'
+    return m
+  }
+  const pos: UTSJSONObject = new UTSJSONObject()
+  pos['top'] = `${panelTopRpx.value}rpx`
+  if (isCentered.value && panelWidthRpx.value > 0) {
+    pos['left'] = `${Math.round((750 - panelWidthRpx.value) / 2)}rpx`
+  } else if (tp.isSentBySelf) {
+    pos['right'] = `${tp.x}rpx`
+  } else {
+    pos['left'] = `${tp.x}rpx`
+  }
+  return pos
+})
+
+const arrowStyle = computed((): UTSJSONObject => {
+  if (phase.value !== 'ready') {
+    const m: UTSJSONObject = new UTSJSONObject()
+    m['visibility'] = 'hidden'
+    return m
+  }
+  if (isCentered.value) {
+    const m: UTSJSONObject = new UTSJSONObject()
+    m['visibility'] = 'hidden'
+    return m
+  }
+  const tp: TriggerPosition = triggerPosition.value
+  if (tp.x == 0 || tp.y == 0) {
+    const m: UTSJSONObject = new UTSJSONObject()
+    m['visibility'] = 'hidden'
+    return m
+  }
+
+  const screenWidthRpx = 750
+
+  let arrowLeft: number = tp.messageX + tp.messageWidth / 2 - ARROW_SIZE / 2
+
+  const pw: number = panelWidthRpx.value > 0 ? panelWidthRpx.value : 480
+  if (pw > 0) {
+    let panelFinalLeft: number = 0
+    if (tp.isSentBySelf) {
+      panelFinalLeft = screenWidthRpx - tp.x - pw
+    } else {
+      panelFinalLeft = tp.x
+    }
+    const panelFinalRight = panelFinalLeft + pw
+    const minLeft = panelFinalLeft + ARROW_INSET
+    const maxLeft = panelFinalRight - ARROW_SIZE - ARROW_INSET
+    if (arrowLeft < minLeft) arrowLeft = minLeft
+    if (arrowLeft > maxLeft) arrowLeft = maxLeft
+  }
+
+  const style: UTSJSONObject = new UTSJSONObject()
+  style['left'] = `${arrowLeft}rpx`
+  style['visibility'] = 'visible'
+  if (showBelow.value) {
+    style['top'] = `${panelTopRpx.value - ARROW_SIZE / 2}rpx`
+  } else {
+    style['top'] = `${panelTopRpx.value + panelHeightRpx.value - ARROW_SIZE / 2}rpx`
+  }
+  return style
+})
+
+const handleMaskTap = () => {
+  safeClose()
+}
+
+const ACTION_THROTTLE_WAIT = 500
+
+const handleCopy = (_arg: any | null): any => {
+  try {
+    const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+    const body: any | null = messageObj['messagePayload']
+    if (body != null) {
+      const bodyObj: UTSJSONObject = toUTSJSONObject(body)
+      const textVal: any | null = bodyObj['text']
+      if (typeof textVal == 'string' && (textVal as string).length > 0) {
+        uni.setClipboardData({
+          data: textVal as string,
+          success: (): void => {
+            uni.showToast({
+              title: '已复制',
+              icon: 'none'
+            })
+          },
+          fail: (): void => {
+            uni.showToast({ title: '复制失败', icon: 'none' })
+          }
+        })
+      } else {
+        uni.showToast({ title: '当前消息不支持复制', icon: 'none' })
+      }
+    } else {
+      uni.showToast({ title: '当前消息不支持复制', icon: 'none' })
+    }
+  } catch (e: any) {
+    console.error('[MessageActions] handleCopy failed:', `${e}`)
+    uni.showToast({ title: '复制失败', icon: 'none' })
+  }
+  emit('action', { key: 'copy', text: '复制' })
+  safeClose()
+  return 0
+}
+
+const handleDelete = (_arg: any | null): any => {
+  ;(async (): Promise<void> => {
+    if (deleteAction == null) {
+      uni.showToast({
+        title: '删除失败',
+        icon: 'none',
+        duration: 2000
+      })
+      return
+    }
+    safeShowLoading({ title: '删除中...', mask: true })
+    try {
+      await deleteAction()
+      safeHideLoading()
+      uni.showToast({ title: '已删除', icon: 'success', duration: 1500 })
+      safeClose()
+    } catch (error: any) {
+      safeHideLoading()
+      const errObj: UTSJSONObject = toUTSJSONObject(error)
+      const errMsgRaw: any | null = errObj['message']
+      const errMsg: string = typeof errMsgRaw == 'string' ? (errMsgRaw as string) : ''
+      uni.showToast({
+        title: errMsg.length > 0 ? errMsg : '删除失败',
+        icon: 'none',
+        duration: 2000
+      })
+      safeClose()
+    }
+  })().catch((e: any | null): void => {
+    console.error('[MessageActions] handleDelete rejection:', `${e}`)
+    uni.showToast({ title: '删除失败', icon: 'none', duration: 2000 })
+    safeClose()
+  })
+  return 0
+}
+
+const handleRecall = (_arg: any | null): any => {
+  ;(async (): Promise<void> => {
+    if (revokeAction == null) {
+      uni.showToast({
+        title: '撤回失败',
+        icon: 'none',
+        duration: 2000
+      })
+      return
+    }
+    safeShowLoading({ title: '撤回中...', mask: true })
+    try {
+      await revokeAction()
+      safeHideLoading()
+      uni.showToast({ title: '已撤回', icon: 'success', duration: 1500 })
+      safeClose()
+    } catch (error: any) {
+      safeHideLoading()
+      console.warn('revoke failed: ', error)
+      const errObj: UTSJSONObject = toUTSJSONObject(error)
+      const errMsgRaw: any | null = errObj['message']
+      const errMsg: string = typeof errMsgRaw == 'string' ? (errMsgRaw as string) : ''
+      uni.showToast({
+        title: errMsg.length > 0 ? errMsg : '撤回失败',
+        icon: 'none',
+        duration: 2000
+      })
+      safeClose()
+    }
+  })().catch((e: any | null): void => {
+    console.error('[MessageActions] handleRecall rejection:', `${e}`)
+    uni.showToast({ title: '撤回失败', icon: 'none', duration: 2000 })
+    safeClose()
+  })
+  return 0
+}
+
+const handleVoiceToText = (_arg: any | null): void => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const idVal: any | null = messageObj['msgID']
+  const msgID: string = idVal != null ? `${idVal}` : ''
+  emit('action', { key: voiceTextVisible.value ? 'voiceTextHide' : 'voiceToText', text: voiceActionLabel.value })
+  safeClose()
+
+  if (voiceTextVisible.value) {
+    uni.$emit('audioConvertHide', { msgID })
+    return
+  }
+
+  uni.$emit('audioConvertingStart', { msgID })
+
+  if (voiceTextHasContent.value) {
+    return
+  }
+
+  const language = 'zh'
+  if (convertVoiceToText == null) {
+    uni.$emit('audioConvertingError', { msgID })
+    uni.showToast({ title: '转换失败', icon: 'none' })
+    return
+  }
+  convertVoiceToText(language).catch((err: any | null): void => {
+    console.error('[MessageActions] convertVoiceToText failed:', `${err}`)
+    uni.$emit('audioConvertingError', { msgID })
+    let toastTitle = '转换失败'
+    if (err != null) {
+      const errForJson: any = err
+      const errStr: string = JSON.stringify(errForJson)
+      const errObj: UTSJSONObject = JSON.parse<UTSJSONObject>(errStr) ?? new UTSJSONObject()
+      const codeRaw: any | null = errObj['code']
+      const codeVal: number = typeof codeRaw === 'number' ? (codeRaw as number) : 0
+      const msgRaw: any | null = errObj['message']
+      const msgVal: string = typeof msgRaw === 'string' ? (msgRaw as string) : ''
+      if (codeVal == 140008) {
+        toastTitle = '当前 SDKAppID 尚未开通语音转文字（ASR）服务'
+      } else if (msgVal.length > 0) {
+        toastTitle = msgVal
+      }
+    }
+    uni.showToast({ title: toastTitle, icon: 'none' })
+  })
+}
+
+const handleForward = (_arg: any | null): void => {
+  emit('action', { key: 'forward', text: '转发' })
+  safeClose()
+}
+
+const handleMultiSelect = (_arg: any | null): void => {
+  emit('action', { key: 'multiSelect', text: '多选' })
+  safeClose()
+}
+
+const handleQuote = (_arg: any | null): void => {
+  emit('action', { key: 'quote', text: '引用' })
+  safeClose()
+}
+
+const handleTranslate = (_arg: any | null): void => {
+  const msgID: string = currentMsgID.value
+
+  emit('action', { key: translateVisible.value ? 'translateHide' : 'translate', text: translateActionLabel.value })
+  safeClose()
+
+  uni.$emit('messageTranslateToggle', { msgID })
+}
+
+const ACTIONS_PER_ROW = 4
+
+type ActionItem = {
+  key: string
+  label: string
+  icon: string
+  visible: boolean
+}
+
+const actionConfig = computed((): ActionItem[] => {
+  const list: ActionItem[] = []
+  list.push({ key: 'copy', label: '复制', icon: copyIcon, visible: canCopy.value } as ActionItem)
+  list.push({ key: 'delete', label: '删除', icon: deleteIcon, visible: true } as ActionItem)
+  list.push({ key: 'voiceToText', label: voiceActionLabel.value, icon: voiceToTextIcon, visible: canConvertVoice.value } as ActionItem)
+  list.push({ key: 'recall', label: '撤回', icon: recallIcon, visible: canRecall.value } as ActionItem)
+  list.push({ key: 'forward', label: '转发', icon: forwardIcon, visible: canForward.value } as ActionItem)
+  list.push({ key: 'multiSelect', label: '多选', icon: multiSelectIcon, visible: canMultiSelect.value } as ActionItem)
+  list.push({ key: 'reaction', label: '贴表情', icon: reactionIcon, visible: showReactionPicker.value } as ActionItem)
+  list.push({ key: 'quote', label: '引用', icon: quoteIcon, visible: canQuote.value } as ActionItem)
+  list.push({
+    key: 'translate',
+    label: translateActionLabel.value,
+    icon: translateVisible.value ? hideIcon : translateIcon,
+    visible: canTranslate.value
+  } as ActionItem)
+  return list
+})
+
+const visibleActions = computed((): ActionItem[] => {
+  const available: ActionItem[] = actionConfig.value.filter((item: ActionItem): boolean => item.visible)
+  const configured: any[] = props.actions ?? ([] as any[])
+  if (configured.length == 0) {
+    return available
+  }
+  const result: ActionItem[] = []
+  configured.forEach((keyRaw: any) => {
+    const key: string = keyRaw != null ? `${keyRaw}` : ''
+    if (key.length == 0) return
+    available.forEach((item: ActionItem) => {
+      if (item.key == key) {
+        result.push(item)
+      }
+    })
+  })
+  return result
+})
+
+const actionRows = computed((): ActionItem[][] => {
+  const rows: ActionItem[][] = []
+  const list: ActionItem[] = visibleActions.value
+  let i: number = 0
+  while (i < list.length) {
+    const end: number = Math.min(i + ACTIONS_PER_ROW, list.length)
+    rows.push(list.slice(i, end))
+    i += ACTIONS_PER_ROW
+  }
+  return rows
+})
+
+const measureAndPosition = () => {
+  const panelEl = panelRef.value
+  if (panelEl == null) {
+    phase.value = 'ready'
+    return
+  }
+  try {
+    const rect: DOMRect = (panelEl as UniElement).getBoundingClientRect()
+    const si = uni.getSystemInfoSync()
+    const sw: number = si.windowWidth
+    panelWidthRpx.value = Math.round(rect.width / sw * 750)
+    panelHeightRpx.value = Math.round(rect.height / sw * 750)
+    if (panelHeightRpx.value <= 0) {
+      phase.value = 'ready'
+      return
+    }
+    const tp: TriggerPosition = triggerPosition.value
+    const vp: ViewportRpx = viewportRpx()
+    const minTop: number = vp.minTop
+    const maxBottom: number = vp.maxBottom
+    const ph: number = panelHeightRpx.value
+    const inSafeArea = (top: number): boolean => top >= minTop && top + ph <= maxBottom
+    const canBelow: boolean = inSafeArea(tp.y + tp.messageHeight + GAP)
+    const canAbove: boolean = inSafeArea(tp.y - GAP - ph)
+    if (canBelow) {
+      showBelow.value = true
+      isCentered.value = false
+    } else if (canAbove) {
+      showBelow.value = false
+      isCentered.value = false
+    } else {
+      isCentered.value = true
+    }
+  } catch (e: any) {
+    console.error('[MessageActions] measureAndPosition failed:', e)
+  }
+  phase.value = 'ready'
+}
+
+const handleReactionEntry = (): void => {
+  reactionMode.value = true
+  phase.value = 'measure'
+  nextTick((): void => {
+    setTimeout((): void => {
+      measureAndPosition()
+    }, 30)
+  })
+}
+
+const handleActionTap = (item: ActionItem): void => {
+  const key: string = item.key
+  if (key == 'copy') {
+    handleCopy(null)
+  } else if (key == 'delete') {
+    handleDelete(null)
+  } else if (key == 'voiceToText') {
+    handleVoiceToText(null)
+  } else if (key == 'recall') {
+    handleRecall(null)
+  } else if (key == 'forward') {
+    handleForward(null)
+  } else if (key == 'multiSelect') {
+    handleMultiSelect(null)
+  } else if (key == 'quote') {
+    handleQuote(null)
+  } else if (key == 'translate') {
+    handleTranslate(null)
+  } else if (key == 'reaction') {
+    handleReactionEntry()
+  }
+}
+
+const handleReactionCollapse = (): void => {
+  reactionMode.value = false
+  phase.value = 'measure'
+  nextTick((): void => {
+    setTimeout((): void => {
+      measureAndPosition()
+    }, 30)
+  })
+}
+
+const handleReactionShowAll = (): void => {
+  emit('showAll')
+  safeClose()
+}
+
+const setTriggerPosition = (position: any) => {
+  const posObj: UTSJSONObject = toUTSJSONObject(position)
+  const xRaw: any | null = posObj['x']
+  const yRaw: any | null = posObj['y']
+  const mxRaw: any | null = posObj['messageX']
+  const mwRaw: any | null = posObj['messageWidth']
+  const mhRaw: any | null = posObj['messageHeight']
+  const isSelfRaw: any | null = posObj['isSentBySelf']
+  const tpVal: TriggerPosition = {
+    x: typeof xRaw == 'number' ? (xRaw as number) : 0,
+    y: typeof yRaw == 'number' ? (yRaw as number) : 0,
+    messageX: typeof mxRaw == 'number' ? (mxRaw as number) : 0,
+    messageWidth: typeof mwRaw == 'number' ? (mwRaw as number) : 0,
+    messageHeight: typeof mhRaw == 'number' ? (mhRaw as number) : 0,
+    isSentBySelf: isSelfRaw == true,
+  } as TriggerPosition
+  triggerPosition.value = tpVal
+  const si2 = uni.getSystemInfoSync()
+  const sw2 = si2.windowWidth ?? 375
+  const navH = si2.platform == 'android' ? 48 : 44
+  const safeTop = si2.safeArea?.top ?? 0
+  const totalNavRpx = (safeTop + navH) / sw2 * 750
+  const effectiveHeight = 150
+  showBelow.value = (tpVal.y - totalNavRpx) < (effectiveHeight + GAP)
+  phase.value = 'measure'
+  nextTick(() => {
+    setTimeout(() => {
+      measureAndPosition()
+    }, 30)
+  })
+}
+
+watch((): any | null => props.triggerPosition ?? null, (position: any | null): void => {
+  if (position != null) {
+    setTriggerPosition(position)
+  }
+}, { immediate: true })
+
+</script>
+
+<style>
+.msg-actions {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background-color: rgba(255, 255, 255, 0.01);
+  z-index: 999;
+}
+
+.msg-actions__mask {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+
+.msg-actions__panel {
+  position: absolute;
+  flex-direction: column;
+  background-color: #FFFFFF;
+  border-radius: 12rpx;
+  box-shadow: 0 8rpx 24rpx rgba(0, 0, 0, 0.25);
+  padding-top: 11rpx;
+  max-width: 560rpx;
+  z-index: 1001;
+  justify-content: center;
+  align-items: flex-start;
+  left: auto;
+  right: auto;
+}
+
+.msg-actions__rows {
+  padding: 22rpx 0 22rpx;
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.msg-actions__row-wrap {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.msg-actions__row {
+  flex-direction: row;
+  justify-content: flex-start;
+  align-items: center;
+}
+
+.msg-actions__divider {
+  width: 420rpx;
+  height: 2rpx;
+  background-color: #F0F2F7;
+  margin: 20rpx 40rpx;
+}
+
+.msg-actions__item {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 125rpx;
+  margin: 0rpx;
+}
+
+.msg-actions__icon {
+  width: 36rpx;
+  height: 36rpx;
+  margin-bottom: 10rpx;
+}
+
+.msg-actions__text {
+  font-size: 20rpx;
+  color: rgba(0, 0, 0, 0.55);
+  text-align: center;
+}
+
+.msg-actions__arrow {
+  position: absolute;
+  width: 24rpx;
+  height: 24rpx;
+  background-color: #FFFFFF;
+  transform: rotate(45deg);
+  z-index: 1002;
+}
+</style>

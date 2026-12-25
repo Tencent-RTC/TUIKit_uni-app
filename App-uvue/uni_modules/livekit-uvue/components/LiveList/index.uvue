@@ -1,6 +1,7 @@
 <template>
   <view class="live-list">
     <scroll-view
+      v-show="mode != 'preview'"
       class="live-list-content"
       scroll-y="true"
       :show-scrollbar="false"
@@ -34,11 +35,50 @@
         </view>
       </view>
     </scroll-view>
+    <swiper
+      v-show="mode == 'preview'"
+      class="preview-swiper"
+      :vertical="true"
+      :current="previewIndex"
+      :circular="false"
+      :indicator-dots="false"
+      :disable-touch="isFeedSwipeLocked"
+      @change="handlePreviewChange"
+      @transition="handlePreviewTransition"
+      @animationfinish="handlePreviewAnimationFinish"
+    >
+      <swiper-item v-for="(live, index) in liveList" :key="live.liveID">
+        <view class="preview-page" :style="previewPageStyle">
+          <Player
+            v-if="isPlayerMountedAt(index)"
+            :liveID="live.liveID"
+            :active="index == previewIndex"
+            :standby="true"
+            :playEnabled="index == standbyIndex"
+            :inFeed="true"
+            :autoJoin="feedAutoJoin"
+            :exitRequest="feedExitRequest"
+            @stageChange="(stage: string) => handleFeedStageChange(index, stage)"
+            @exit="() => handleFeedExit(index)"
+          />
+          <image
+            v-else-if="isNearPreview(index)"
+            :src="coverOf(live)"
+            mode="aspectFill"
+            class="preview-image"
+            :style="previewPageStyle"
+            @error="handleCoverError(live)"
+          />
+        </view>
+      </swiper-item>
+    </swiper>
   </view>
 </template>
 
 <script setup lang="uts">
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted } from 'vue'
+import { localGuest, GuestStatus } from '@/uni_modules/livekit-uvue/utils/localGuest'
+import Player from '@/uni_modules/livekit-uvue/components/Player/index.uvue'
 import { t, registerLocale, tt, ttp } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
 import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
 import { LiveInfoParam, FetchLiveListOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
@@ -56,8 +96,32 @@ const isRefreshing = ref<boolean>(false)
 const isLoadingMore = ref<boolean>(false)
 const isFetchingFirstPage = ref<boolean>(false)
 
+const props = withDefaults(
+  defineProps<{
+    mode?: string
+    streamActive?: boolean
+  }>(),
+  {
+    mode: 'grid',
+    streamActive: true,
+  }
+)
+
+let windowHeightPx = 0
+try {
+  windowHeightPx = uni.getSystemInfoSync().windowHeight
+} catch (e) {}
+const previewPageStyle = 'width: 750rpx; height: ' + windowHeightPx.toString() + 'px;'
+const feedAutoJoin = ref<boolean>(false)
+const feedInRoom = ref<boolean>(false)
+const feedExitRequest = ref<number>(0)
+
+const previewIndex = ref<number>(0)
+const standbyIndex = ref<number>(-1)
+
 const emit = defineEmits<{
   (e: 'liveTap', live: LiveInfoParam): void
+  (e: 'feedRoomChange', inRoom: boolean): void
 }>()
 
 const handleLiveTap = (live: LiveInfoParam): void => {
@@ -129,8 +193,6 @@ const formatViewerCount = (count: number | null): string => {
   return wan + t('ll.wan')
 }
 
-// 首页数据在组件挂载时自拉一次，宿主页面再次显示时通过 handlePageShow 刷新；
-// withRefresher 为 true 时同时展示下拉刷新动画。进行中的请求由 isFetchingFirstPage 去重
 const fetchFirstPage = (withRefresher: boolean): void => {
   if (isFetchingFirstPage.value) return
   isFetchingFirstPage.value = true
@@ -161,12 +223,10 @@ const handleRefresh = (): void => {
   fetchFirstPage(true)
 }
 
-/** 宿主页面 onShow 调用：再次进入直播列表页时刷新 */
 function handlePageShow(): void {
   fetchFirstPage(false)
 }
 
-// 页面首次 onShow 早于子组件挂载，此时宿主拿不到组件实例，首屏数据由组件自己在挂载后拉取
 onMounted(() => {
   fetchFirstPage(false)
 })
@@ -192,7 +252,75 @@ const loadMore = (): void => {
   fetchLiveList(params)
 }
 
-defineExpose({ handlePageShow })
+const isNearPreview = (index: number): boolean => {
+  return Math.abs(index - previewIndex.value) <= 1
+}
+
+const isPlayerMountedAt = (index: number): boolean => {
+  if (props.mode != 'preview' || !props.streamActive) return false
+  return isNearPreview(index) || index == standbyIndex.value
+}
+
+const isFeedSwipeLocked = computed<boolean>((): boolean => {
+  return feedInRoom.value && localGuest.status == GuestStatus.CONNECTED
+})
+
+const setFeedInRoom = (inRoom: boolean): void => {
+  if (feedInRoom.value == inRoom) return
+  feedInRoom.value = inRoom
+  emit('feedRoomChange', inRoom)
+}
+
+const handleFeedStageChange = (index: number, stage: string): void => {
+  if (index != previewIndex.value) return
+  if (stage == 'WATCHING') feedAutoJoin.value = true
+  setFeedInRoom(stage != 'PREVIEW')
+}
+
+const handleFeedExit = (index: number): void => {
+  if (index != previewIndex.value) return
+  feedAutoJoin.value = false
+  setFeedInRoom(false)
+}
+
+const applyPreviewIndex = (current: number): void => {
+  if (previewIndex.value == current) return
+  previewIndex.value = current
+  setFeedInRoom(feedAutoJoin.value)
+  if (previewIndex.value >= liveList.value.length - 2) {
+    loadMore()
+  }
+}
+
+const handlePreviewChange = (event: UniSwiperChangeEvent): void => {
+  applyPreviewIndex(event.detail.current)
+}
+
+const handlePreviewTransition = (event: UniSwiperTransitionEvent): void => {
+  const dy = event.detail.dy
+  if (dy == 0 || standbyIndex.value != -1) return
+  const target = previewIndex.value + (dy > 0 ? 1 : -1)
+  if (target < 0 || target >= liveList.value.length) return
+  standbyIndex.value = target
+}
+
+const handlePreviewAnimationFinish = (event: UniSwiperAnimationFinishEvent): void => {
+  applyPreviewIndex(event.detail.current)
+  standbyIndex.value = -1
+}
+
+const feedMounted = computed<boolean>((): boolean => props.mode == 'preview' && props.streamActive)
+watch(feedMounted, (mounted: boolean): void => {
+  if (!mounted) setFeedInRoom(false)
+})
+
+function exitFeedRoom(): boolean {
+  if (!feedInRoom.value) return false
+  feedExitRequest.value++
+  return true
+}
+
+defineExpose({ handlePageShow, exitFeedRoom })
 </script>
 
 <style>
@@ -303,6 +431,24 @@ defineExpose({ handlePageShow })
   lines: 1;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.preview-swiper {
+  width: 750rpx;
+  flex: 1;
+  background-color: #101116;
+}
+
+.preview-page {
+  position: relative;
+  width: 750rpx;
+  background-color: #101116;
+}
+
+.preview-image {
+  position: absolute;
+  left: 0;
+  top: 0;
 }
 
 .empty-container {

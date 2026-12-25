@@ -10,13 +10,13 @@
   >
     <view class="anchor-profile">
       <view class="anchor-avatar-ring">
-        <image class="anchor-avatar" :src="anchorAvatarSrc" mode="aspectFill" @error="handleAvatarError" />
+        <image :key="imageKey('anchor-avatar-' + anchorAvatarSrc)" class="anchor-avatar" :src="anchorAvatarSrc" mode="aspectFill" @error="handleAvatarError" />
       </view>
       <text class="anchor-name">{{ anchorName }}</text>
     </view>
 
     <view v-if="isIdle" class="co-mic-actions">
-      <image class="co-mic-split-bg" src="/uni_modules/livekit-uvue/static/co-mic-split-bg.png" mode="scaleToFill" />
+      <image :key="imageKey('split-bg')" class="co-mic-split-bg" src="/uni_modules/livekit-uvue/static/co-mic-split-bg.png" mode="scaleToFill" />
       <view class="co-mic-apply is-voice" @click="handleApplyMode(voiceMode)">
         <text class="co-mic-apply-text">{{ tt('voice_co_guest') }}</text>
       </view>
@@ -49,6 +49,7 @@ import { SeatInfo, SeatUserInfoParam, MuteMicrophoneOptions } from '@/uni_module
 import { ensureMediaPermission } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
 import { DEFAULT_AVATAR } from '@/uni_modules/livekit-uvue/constants/index'
 import { zhCN, en } from '@/uni_modules/livekit-uvue/components/Common/Coguest/locales/index'
+import { useImageKey } from '@/uni_modules/livekit-uvue/utils/liveUtils'
 
 const localeMessages: Map<string, Map<string, string>> = new Map<string, Map<string, string>>()
 localeMessages.set('zh-CN', zhCN)
@@ -56,6 +57,8 @@ localeMessages.set('zh-Hans', zhCN)
 localeMessages.set('zh', zhCN)
 localeMessages.set('en', en)
 registerComponentLocale(localeMessages)
+
+const imageKey = useImageKey('coguest-requesting')
 
 const props = withDefaults(
   defineProps<{
@@ -148,12 +151,16 @@ const showTip = (title: string): void => {
   showLiveToast(title)
 }
 
-const showMicPermissionTip = (errCode: number, errMsg: string): void => {
-  if (errCode != MIC_PERMISSION_ERROR_CODE && errMsg.indexOf('Microphone') < 0) return
+const showPermissionTip = (title: string): void => {
   const now = Date.now()
   if (now - lastPermissionTipAt < PERMISSION_TIP_INTERVAL_MS) return
   lastPermissionTipAt = now
-  showTip(tt('micPermissionDenied'))
+  showTip(title)
+}
+
+const showMicPermissionTip = (errCode: number, errMsg: string): void => {
+  if (errCode != MIC_PERMISSION_ERROR_CODE && errMsg.indexOf('Microphone') < 0) return
+  showPermissionTip(tt('micPermissionDenied'))
 }
 
 const resetApplication = (): void => {
@@ -201,23 +208,27 @@ const handleAvatarError = (): void => {
 
 const openLocalDevices = (): void => {
   const mode = localGuest.mode
-  ensureMediaPermission('camera').then((result: number) => {
-    if (result != 1 || mode != GuestMode.VIDEO) return
-    openLocalCamera({
-      isFront: isFrontCamera.value,
-      success: () => {
-        // nvue 版这里依据 uni.$appIsActive / isPermissionPrompting 决定是否关闭摄像头；
-        // uni-app x 无对应能力，保持打开，异常由 fail 回调兜底。
-      },
-      fail: (errCode: number, errMsg: string) => {
-        console.error('openLocalCamera fail errCode: ' + errCode.toString() + ', errMsg: ' + errMsg)
-        showMicPermissionTip(errCode, errMsg)
-        closeLocalCamera()
-      },
-    } as OpenLocalCameraOptions)
-  })
+  if (mode == GuestMode.VIDEO) {
+    ensureMediaPermission('camera').then((result: number) => {
+      if (result != 1) {
+        if (result == -1) showPermissionTip(tt('camera_permission_denied'))
+        return
+      }
+      openLocalCamera({
+        isFront: isFrontCamera.value,
+        success: () => {
+        },
+        fail: (errCode: number, errMsg: string) => {
+          console.error('openLocalCamera fail errCode: ' + errCode.toString() + ', errMsg: ' + errMsg)
+          showMicPermissionTip(errCode, errMsg)
+          closeLocalCamera()
+        },
+      } as OpenLocalCameraOptions)
+    })
+  }
   ensureMediaPermission('microphone').then((result: number) => {
     if (result != 1) {
+      if (result == -1) showPermissionTip(tt('micPermissionDenied'))
       muteMicrophone({ liveID: roomID.value } as MuteMicrophoneOptions)
       return
     }

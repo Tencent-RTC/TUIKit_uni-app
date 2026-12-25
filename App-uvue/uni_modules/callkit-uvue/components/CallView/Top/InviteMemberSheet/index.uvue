@@ -87,11 +87,9 @@ import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallS
 import { useContactState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/ContactState'
 import {
   useGroupMemberState,
-  type UseGroupMemberStateOptions,
-  type UseGroupMemberStateReturn
+  GroupMemberState,
+  type UseGroupMemberStateOptions
 } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/GroupMemberState'
-import { type ContactInfo } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/contact'
-import { type GroupMember } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/group'
 import { CallParticipantStatus, type InviteOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
 import { registerLocale, t, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
 import { zhCN, en } from './locales/index'
@@ -152,7 +150,7 @@ const defaultAvatar: string = getDefaultAvatarSrc()
 const backIcon: string = getCallImageSrc('nav_back', false)
 const searchIcon: string = getCallImageSrc('search', false)
 
-let groupMemberStore: UseGroupMemberStateReturn | null = null
+let groupMemberStore: GroupMemberState | null = null
 let searchSeq: number = 0
 
 const picked = ref<PartyUser[]>([] as PartyUser[])
@@ -218,32 +216,26 @@ const submitTextClass = computed<string>((): string => hasPicks.value
   ? 'tuicallkit-invite-submit-text'
   : 'tuicallkit-invite-submit-text tuicallkit-invite-submit-text-disabled')
 
-function mapFriends(list: ContactInfo[]): PartyUser[] {
-  const result: PartyUser[] = [] as PartyUser[]
-  list.forEach((info: ContactInfo): void => {
-    const name = info.nickname ?? ''
-    result.push({
-      userID: info.userID,
-      name: name.length > 0 ? name : info.userID,
-      avatarURL: info.avatarURL ?? ''
-    } as PartyUser)
+function toPartyUser(item: any, nameKeys: string[]): PartyUser {
+  const obj: UTSJSONObject = JSON.parse<UTSJSONObject>(JSON.stringify(item)) ?? new UTSJSONObject()
+  const userID: string = obj.getString('userID') ?? ''
+  let name: string = ''
+  nameKeys.forEach((key: string): void => {
+    if (name.length == 0) name = obj.getString(key) ?? ''
   })
-  return result
+  return {
+    userID,
+    name: name.length > 0 ? name : userID,
+    avatarURL: obj.getString('avatarURL') ?? ''
+  } as PartyUser
 }
 
-function mapMembers(list: GroupMember[]): PartyUser[] {
-  const result: PartyUser[] = [] as PartyUser[]
-  list.forEach((member: GroupMember): void => {
-    const card = member.nameCard ?? ''
-    const nick = member.nickname ?? ''
-    const name = card.length > 0 ? card : (nick.length > 0 ? nick : member.userID)
-    result.push({
-      userID: member.userID,
-      name,
-      avatarURL: member.avatarURL ?? ''
-    } as PartyUser)
-  })
-  return result
+function mapFriends(list: any[]): PartyUser[] {
+  return list.map((item: any): PartyUser => toPartyUser(item, ['nickname']))
+}
+
+function mapMembers(list: any[]): PartyUser[] {
+  return list.map((item: any): PartyUser => toPartyUser(item, ['nameCard', 'nickname']))
 }
 
 function updateUserList(): void {
@@ -421,19 +413,9 @@ function addPickedUser(user: PartyUser): boolean {
 }
 
 function fetchUsers(ids: string[]): Promise<PartyUser[]> {
-  return contact.getContactInfo(ids).then((list: ContactInfo[]): PartyUser[] => {
-    const result: PartyUser[] = [] as PartyUser[]
-    list.forEach((info: ContactInfo): void => {
-      if (info.userID.length == 0 || ids.indexOf(info.userID) < 0) return
-      const name = info.nickname ?? ''
-      result.push({
-        userID: info.userID,
-        name: name.length > 0 ? name : info.userID,
-        avatarURL: info.avatarURL ?? ''
-      } as PartyUser)
-    })
-    return result
-  }).catch((): PartyUser[] => [] as PartyUser[])
+  return contact.getContactInfo(ids).then((list: any[]): PartyUser[] => {
+    return mapFriends(list).filter((user: PartyUser): boolean => user.userID.length > 0 && ids.indexOf(user.userID) >= 0)
+  }).catch((_e: any | null): PartyUser[] => [] as PartyUser[])
 }
 
 function clearSearch(): void {
@@ -590,15 +572,15 @@ function resetAndReloadList(): void {
   const groupID = call == null ? '' : call!.chatGroupId
   if (groupID.length > 0) {
     groupMemberStore = useGroupMemberState({ groupID } as UseGroupMemberStateOptions)
-    groupMemberStore!.loadMembers().then((): void => {
+    groupMemberStore!.loadMembers(null).then((): void => {
       updateUserList()
-    }).catch((): void => {
+    }).catch((_e: any | null): void => {
     })
   } else {
     groupMemberStore = null
     contact.loadFriends().then((): void => {
       updateUserList()
-    }).catch((): void => {
+    }).catch((_e: any | null): void => {
     })
   }
   updateUserList()

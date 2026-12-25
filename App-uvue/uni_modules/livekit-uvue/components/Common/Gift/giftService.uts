@@ -1,21 +1,71 @@
 import { GiftCategoryParam, GiftParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/gift'
 
+export type GiftComboRect = {
+  left: number
+  right: number
+  top: number
+  bottom: number
+}
+
+const GIFT_COMBO_RIGHT_RPX = 20
+const GIFT_COMBO_WIDTH_RPX = 240
+const GIFT_COMBO_BOTTOM_RPX = 160
+const GIFT_COMBO_HEIGHT_RPX = 236
+
+export function getGiftComboRect(): GiftComboRect {
+  let windowWidth = 0
+  let windowHeight = 0
+  try {
+    const info = uni.getSystemInfoSync()
+    windowWidth = info.windowWidth
+    windowHeight = info.windowHeight
+  } catch (e) {}
+  if (windowWidth <= 0 || windowHeight <= 0) {
+    return { left: -9999, right: -9999, top: -9999, bottom: -9999 } as GiftComboRect
+  }
+  return {
+    left: windowWidth - uni.rpx2px(GIFT_COMBO_RIGHT_RPX + GIFT_COMBO_WIDTH_RPX),
+    right: windowWidth - uni.rpx2px(GIFT_COMBO_RIGHT_RPX),
+    top: windowHeight - uni.rpx2px(GIFT_COMBO_BOTTOM_RPX + GIFT_COMBO_HEIGHT_RPX),
+    bottom: windowHeight - uni.rpx2px(GIFT_COMBO_BOTTOM_RPX),
+  } as GiftComboRect
+}
+
 export type GiftPathCallback = (path: string) => void
 type SaveCallback = (path: string, persisted: boolean) => void
+export type GiftAnimationType = 'SVGA' | 'MP4' | 'UNKNOWN'
 
 const STORAGE_KEY_PREFIX = 'tuikit_gift_effect_'
 const SAVED_FILE_PREFIX = 'tuikit_gift_'
 const FALLBACK_NAME_MAX = 10
+const SUPPORTED_EXTENSIONS: string[] = ['svga', 'mp4']
 const pendingCallbacks = new Map<string, GiftPathCallback[]>()
 
 function isRemoteUrl(path: string): boolean {
   return path.startsWith('http://') || path.startsWith('https://')
 }
 
-/**
- * 转存目录白名单：已是绝对路径，或能转成绝对路径的协议目录。
- * USER_DATA_PATH 的 unifile://usr/ 不在其中，所以礼物资源只保存在 CACHE_PATH 下。
- */
+function pathExtensionOf(url: string): string {
+  if (url.length == 0) return ''
+  let path = url
+  const query = path.indexOf('?')
+  if (query >= 0) path = path.substring(0, query)
+  const hash = path.indexOf('#')
+  if (hash >= 0) path = path.substring(0, hash)
+  const slash = path.lastIndexOf('/')
+  const name = slash >= 0 ? path.substring(slash + 1) : path
+  const dot = name.lastIndexOf('.')
+  if (dot < 0 || dot == name.length - 1) return ''
+  return name.substring(dot + 1).toLowerCase()
+}
+
+export function giftTypeOf(url: string): GiftAnimationType {
+  const ext = pathExtensionOf(url)
+  if (ext == 'svga') return 'SVGA'
+  if (ext == 'mp4') return 'MP4'
+  return 'UNKNOWN'
+}
+
 function isPlayablePath(path: string): boolean {
   if (path.startsWith('/')) return true
   return (
@@ -25,25 +75,12 @@ function isPlayablePath(path: string): boolean {
   )
 }
 
-/**
- * 原生播放器把入参直接当文件系统路径打开（Android `File(path)`、
- * iOS `URL(fileURLWithPath:)`），两端都不解析 unifile:// 协议，
- * 所以必须在交给播放器前转成系统绝对路径：Android 侧 openInputStream 取不到文件，
- * 日志停在 "decodeFromInputStream, filePath is null"；iOS 侧 Data(contentsOf:) 失败，
- * 日志为 "startAnimation error, url parse error"。
- *
- * 必须用 uni.convert2AbsFullPath 而非 UTSAndroid / UTSiOS：本文件是普通应用代码，
- * Android 编译为 Kotlin 时 UTSAndroid 可用，但 iOS 编译为 JS（uts2js），
- * UTSiOS 是 Swift 侧符号，在 JS 运行时不存在，会直接抛未定义错误。
- * 存储记录与 access 检查仍沿用协议路径，只在出口做转换。
- */
 function toNativeFilePath(path: string): string {
   if (path.length == 0 || isRemoteUrl(path) || path.startsWith('/')) return path
   const absolutePath = uni.convert2AbsFullPath(path)
   return absolutePath.length > 0 ? absolutePath : path
 }
 
-/** 与旧版一致：礼物 ID + 资源文件名（无文件名时退回礼物名前 10 个字符）。 */
 export function buildGiftCacheKey(resourceURL: string, name: string, giftID: string): string {
   let path = resourceURL
   const query = path.indexOf('?')
@@ -51,7 +88,14 @@ export function buildGiftCacheKey(resourceURL: string, name: string, giftID: str
   const hash = path.indexOf('#')
   if (hash >= 0) path = path.substring(0, hash)
   let fileName = path.substring(path.lastIndexOf('/') + 1)
-  if (fileName.toLowerCase().endsWith('.svga')) fileName = fileName.substring(0, fileName.length - 5)
+  const lowered = fileName.toLowerCase()
+  for (let i = 0; i < SUPPORTED_EXTENSIONS.length; i++) {
+    const suffix = '.' + SUPPORTED_EXTENSIONS[i]
+    if (lowered.endsWith(suffix)) {
+      fileName = fileName.substring(0, fileName.length - suffix.length)
+      break
+    }
+  }
   let fallbackName = name.split(' ').join('')
   if (fallbackName.length > FALLBACK_NAME_MAX) fallbackName = fallbackName.substring(0, FALLBACK_NAME_MAX)
   return giftID + '-' + (fileName.length > 0 ? fileName : fallbackName)
@@ -79,12 +123,6 @@ function removeCachedPath(cacheKey: string): void {
 
 type ExistsCallback = (exists: boolean) => void
 
-/**
- * 判断文件是否存在。
- * 必须用异步 access：同步的 accessSync / readFileSync 在当前 uni-app x 版本上
- * 失败时只打印 errorCode 日志、不抛异常，try/catch 收不到，会恒判为“存在”，
- * 导致资源永不下载、播放时拿到一个不存在的路径。
- */
 function fileExists(path: string, done: ExistsCallback): void {
   if (path.length == 0) {
     done(false)
@@ -111,9 +149,7 @@ function toFileName(cacheKey: string): string {
   return result
 }
 
-// 播放器按扩展名识别 SVGA，转存时显式指定带扩展名的文件名；
-// 目录用 CACHE_PATH 而非 USER_DATA_PATH，保证原生侧能还原出真实绝对路径
-function savedFilePathOf(cacheKey: string): string {
+function savedFilePathOf(cacheKey: string, type: GiftAnimationType): string {
   let base: string | null = null
   try {
     base = uni.env.CACHE_PATH
@@ -122,10 +158,11 @@ function savedFilePathOf(cacheKey: string): string {
   }
   if (base == null || base!.length == 0) return ''
   const dir = base!.endsWith('/') ? base! : base! + '/'
-  return dir + SAVED_FILE_PREFIX + toFileName(cacheKey) + '.svga'
+  const extension = type == 'MP4' ? '.mp4' : (type == 'SVGA' ? '.svga' : '')
+  if (extension.length == 0) return ''
+  return dir + SAVED_FILE_PREFIX + toFileName(cacheKey) + extension
 }
 
-// 对应旧版 downloadAndSaveToPath：先下载到临时目录，再转存到持久路径
 function downloadAndSaveToPath(url: string, targetPath: string, done: SaveCallback): void {
   uni.downloadFile({
     url: url,
@@ -143,12 +180,10 @@ function downloadAndSaveToPath(url: string, targetPath: string, done: SaveCallba
         tempFilePath: tempPath,
         filePath: targetPath,
         success: (saved): void => {
-          // savedFilePath 为 saveFile 实际落盘位置的权威值，优先采用
           const savedPath = saved.savedFilePath
           done(savedPath.length > 0 ? savedPath : targetPath, true)
         },
         fail: (_err): void => {
-          // 转存失败时本次仍用临时文件播放，但不记入缓存
           done(tempPath, false)
         },
       })
@@ -169,13 +204,12 @@ function deliver(cacheKey: string, path: string): void {
   })
 }
 
-function downloadToCache(resourceURL: string, cacheKey: string): void {
-  const targetPath = savedFilePathOf(cacheKey)
+function downloadToCache(resourceURL: string, cacheKey: string, type: GiftAnimationType): void {
+  const targetPath = savedFilePathOf(cacheKey, type)
   if (!isPlayablePath(targetPath)) {
     deliver(cacheKey, resourceURL)
     return
   }
-  // 存储记录丢失但文件还在时直接复用
   fileExists(targetPath, (exists: boolean): void => {
     if (exists) {
       writeCachedPath(cacheKey, targetPath)
@@ -183,7 +217,6 @@ function downloadToCache(resourceURL: string, cacheKey: string): void {
       return
     }
     downloadAndSaveToPath(resourceURL, targetPath, (path: string, persisted: boolean): void => {
-      // 只缓存原生能还原的路径；否则回退远程地址，由播放器在线拉取
       const playable = isPlayablePath(path)
       if (persisted && playable) writeCachedPath(cacheKey, path)
       deliver(cacheKey, playable ? path : resourceURL)
@@ -196,8 +229,8 @@ export function resolveGiftLocalPath(resourceURL: string, name: string, giftID: 
     callback(toNativeFilePath(resourceURL))
     return
   }
+  const type = giftTypeOf(resourceURL)
   const cacheKey = buildGiftCacheKey(resourceURL, name, giftID)
-  // 先登记等待队列，再做异步存在性检查，避免同一资源并发重复下载
   const waiting = pendingCallbacks.get(cacheKey)
   if (waiting != null) {
     waiting!.push(callback)
@@ -215,12 +248,12 @@ export function resolveGiftLocalPath(resourceURL: string, name: string, giftID: 
         return
       }
       removeCachedPath(cacheKey)
-      downloadToCache(resourceURL, cacheKey)
+      downloadToCache(resourceURL, cacheKey, type)
     })
     return
   }
   if (cachedPath.length > 0) removeCachedPath(cacheKey)
-  downloadToCache(resourceURL, cacheKey)
+  downloadToCache(resourceURL, cacheKey, type)
 }
 
 export function preloadGiftAnimation(resourceURL: string, name: string, giftID: string): void {

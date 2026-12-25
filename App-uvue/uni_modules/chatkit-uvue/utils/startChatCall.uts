@@ -1,0 +1,108 @@
+import { useTUICallKit, type CompletionHandler } from '@/uni_modules/callkit-uvue/index.uts'
+import { reportScene } from '@/uni_modules/tuikit-atomicx-uvue'
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { useDeviceState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/DeviceState'
+import { CallMediaType, CallParticipantStatus, type CallParams } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { CallErrorCodeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/call/enumValues'
+import { type OpenLocalCameraOptions, type OpenLocalMicrophoneOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
+import { checkCallPermissionWithDialog } from '@/uni_modules/tuikit-atomicx-uvue/utils/callPermission'
+import { type SelectGroupMemberPayload } from '../types/userpicker.uts'
+import { showToast } from './toast.uts'
+import { isInCallNow } from './callMessageUtils.uts'
+import { t } from '../locales/index'
+
+const facade = useTUICallKit()
+const callState = useCallState()
+const deviceState = useDeviceState()
+let isCalling = false
+
+function callCompletion(): CompletionHandler {
+  return {
+    onSuccess: (): void => { isCalling = false },
+    onFailure: (code: number, _message: string): void => {
+      if (code == CallErrorCodeValue.PACKAGE_NOT_PURCHASED) {
+        showToast(t('mi.callKitNotEnabled', null))
+      } else {
+        showToast(t('mi.callFailed', { code: code.toString() } as UTSJSONObject))
+      }
+      isCalling = false
+    }
+  } as CompletionHandler
+}
+
+async function doCall(userIDs: string[], mediaType: number, chatGroupID: string): Promise<void> {
+  if (isCalling) return
+  const selfInfo = callState.selfInfo.value
+  if (selfInfo != null &&
+    (selfInfo!.status == CallParticipantStatus.Waiting || selfInfo!.status == CallParticipantStatus.Accept)) {
+    showToast(t('mi.callBlockedAlreadyInCall', null))
+    return
+  }
+  isCalling = true
+  const hasPermission = await checkCallPermissionWithDialog(mediaType, '')
+  if (!hasPermission) {
+    isCalling = false
+    return
+  }
+  if (mediaType == 1) {
+    deviceState.openLocalCamera({ isFront: true } as OpenLocalCameraOptions)
+  }
+  const microphoneOptions = {
+    fail: (error: number, _message: string): void => {
+      if (error == -1104) {
+        setTimeout((): void => { deviceState.openLocalMicrophone(null) }, 200)
+      }
+    }
+  } as OpenLocalMicrophoneOptions
+  deviceState.openLocalMicrophone(microphoneOptions)
+  callState.setCallFramework(15)
+  reportScene('CHAT_INVOKE_CALL')
+  const params: CallParams | null = chatGroupID.length > 0
+    ? ({ chatGroupId: chatGroupID } as CallParams)
+    : null
+  facade.startCalls(userIDs, mediaType == 1 ? CallMediaType.Video : CallMediaType.Audio, params, callCompletion())
+}
+
+export async function startChatCall(
+  mediaType: number,
+  conversationID: string,
+  userIDs: string[] | null = null
+): Promise<void> {
+  if (isCalling) return
+  if (isInCallNow()) {
+    showToast(t('mi.callBlockedAlreadyInCall', null))
+    return
+  }
+  if (userIDs != null && userIDs!.length > 0) {
+    await doCall(userIDs!, mediaType, '')
+    return
+  }
+  if (conversationID.startsWith('c2c_')) {
+    await doCall([conversationID.substring(4)], mediaType, '')
+    return
+  }
+  if (!conversationID.startsWith('group_')) return
+  uni.$off('onSelectGroupMember')
+  uni.$once('onSelectGroupMember', (payload: SelectGroupMemberPayload) => {
+    const selected: any[] = payload.selectedUsers
+    if (selected == null || selected.length == 0) return
+    if (selected.length > 8) {
+      showToast(t('mi.callMaxParticipants', null))
+      return
+    }
+    const pickedIDs: string[] = []
+    for (let i: number = 0; i < selected.length; i++) {
+      const pickedRaw: any = selected[i]
+      const obj: UTSJSONObject = JSON.parse<UTSJSONObject>(JSON.stringify(pickedRaw)) ?? new UTSJSONObject()
+      const uidRaw: any | null = obj['userID']
+      const uid: string = typeof uidRaw == 'string' ? (uidRaw as string) : ''
+      if (uid.length > 0) pickedIDs.push(uid)
+    }
+    if (pickedIDs.length == 0) return
+    doCall(pickedIDs, mediaType, conversationID.substring(6))
+  })
+  uni.navigateTo({
+    url: '/pages/chat/userPicker/userPicker?businessType=10&conversationID=' + conversationID,
+    fail: (): void => { uni.$off('onSelectGroupMember') }
+  })
+}

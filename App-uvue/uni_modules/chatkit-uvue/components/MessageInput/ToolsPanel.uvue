@@ -1,0 +1,340 @@
+<template>
+  <view class="tools-panel">
+    <scroll-view class="tools-scroll" scroll-y="true">
+      <view class="tools-grid">
+
+        <view
+          v-for="(tool, index) in displayToolList"
+          :key="tool.id"
+          class="tool-item"
+          :class="{ 'last-in-row': (index + 1) % 4 == 0 }"
+        >
+          <view class="tool-icon-wrapper" @tap="onToolItemTap(tool)">
+            <image class="tool-icon" :src="tool.icon" mode="aspectFit"></image>
+          </view>
+          <text class="tool-name">{{ tool.name }}</text>
+        </view>
+      </view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+
+import { computed } from 'vue'
+import { startChatCall } from '../../utils/startChatCall.uts'
+import { useMessageInputState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageInputState'
+import { MessageType } from '../../../tuikit-atomicx-uvue/types/chat/message.uts'
+import type { OfflinePushContext, OfflinePushInfoResolver, SendMessagePayload, SendMessageOption } from '../../../tuikit-atomicx-uvue/types/chat/message.uts'
+import { buildOfflinePushInfo } from '../../utils/buildOfflinePushInfo'
+import { toMap } from '../../utils/unitUtils'
+import { DEFAULT_TOOLS, type ToolItem } from './types.uts'
+// #ifdef APP-ANDROID || APP-IOS
+import { AlbumPickerMediaFilter } from '../AlbumPicker/AlbumPicker.uts'
+import { openAlbumPicker } from './AlbumPickerMediaSendManager.uts'
+// #endif
+
+type ToolsPanelProps = {
+	conversationID: string
+	toolList?: any[]
+	setOfflinePushInfo?: any
+}
+
+const props = withDefaults(defineProps<ToolsPanelProps>(), {
+	conversationID: ''
+})
+
+const messageInputState = useMessageInputState({
+	conversationID: props.conversationID
+})
+
+const displayToolList = computed((): ToolItem[] => {
+	if (props.toolList != null && props.toolList.length > 0) {
+		return props.toolList as ToolItem[]
+	}
+	return DEFAULT_TOOLS
+})
+
+const removeUnusedResourcePrefix = (path: string): string => {
+	return path.startsWith('file:///') ? path.substring(7) : path
+}
+
+const chooseAndSendFile = (): void => {
+	uni.chooseFile({
+		count: 1,
+		type: 'all',
+		success: (res: any): void => {
+			let resObj: UTSJSONObject = new UTSJSONObject()
+			try {
+				const resStr: string = JSON.stringify(res) ?? ''
+				if (resStr.length > 2 && resStr !== '{}') {
+					const parsed: UTSJSONObject | null = JSON.parse<UTSJSONObject>(resStr)
+					if (parsed != null) {
+						resObj = parsed
+					}
+				}
+			} catch (e: any) {
+				console.error('[ToolsPanel] chooseFile parse failed:', `${e}`)
+			}
+			const tempFilesRaw: any | null = resObj['tempFiles']
+			if (tempFilesRaw == null) {
+				return
+			}
+			const tempFilesArr: UTSArray<any> = tempFilesRaw as UTSArray<any>
+			const firstFileRaw: any = tempFilesArr[0] as any
+			if (firstFileRaw == null) {
+				return
+			}
+			const firstFileObj: UTSJSONObject = toMap(firstFileRaw ?? null)
+			const filePathRaw: any | null = firstFileObj['path']
+			const fileNameRaw: any | null = firstFileObj['name']
+			const fileSizeRaw: any | null = firstFileObj['size']
+			const filePath: string = typeof filePathRaw == 'string' ? (filePathRaw as string) : ''
+			const fileName: string = typeof fileNameRaw == 'string' ? (fileNameRaw as string) : ''
+			const fileSize: number = typeof fileSizeRaw == 'number' ? (fileSizeRaw as number) : 0
+			if (filePath.length == 0) {
+				return
+			}
+
+			if (messageInputState == null) return
+			const messageBody: UTSJSONObject = { filePath, fileName, fileSize }
+			const pushCtx: OfflinePushContext = {
+				messageType: MessageType.FILE,
+				messagePayload: messageBody,
+				conversationID: props.conversationID
+			}
+			const offlinePushInfo = buildOfflinePushInfo(props.setOfflinePushInfo as OfflinePushInfoResolver | null, pushCtx)
+			const payload: SendMessagePayload = {
+				type: 'file',
+				filePath,
+				fileName,
+				fileSize
+			}
+			const option: SendMessageOption = {}
+			if (offlinePushInfo != null) option.offlinePushInfo = offlinePushInfo
+
+			messageInputState.sendMessage(payload, option).catch((err: any | null): void => {
+				console.error('[ToolsPanel] sendMessage(file) failed:', `${err}`)
+				uni.showToast({ title: '文件发送失败', icon: 'none' })
+			})
+		},
+		fail: (err: any): void => {
+			const errObj: UTSJSONObject = toMap(err ?? null)
+			const errMsgRaw: any | null = errObj['errMsg']
+			const errCodeRaw: any | null = errObj['errCode']
+			const errMsg: string = typeof errMsgRaw == 'string' ? (errMsgRaw as string).toLowerCase() : ''
+			const errCode: number = typeof errCodeRaw == 'number' ? (errCodeRaw as number) : 0
+			const isCancel: boolean =
+				errCode == 0 ||
+				errMsg.indexOf('cancel') >= 0 ||
+				errMsg.indexOf('用户取消') >= 0 ||
+				errMsg.indexOf('取消') >= 0
+			if (isCancel) {
+				return
+			}
+			console.error('[ToolsPanel] chooseFile failed:', `${errMsg}`)
+			uni.showToast({ title: '文件选择失败', icon: 'none' })
+		}
+	})
+}
+
+const readStringField = (obj: UTSJSONObject, key: string): string => {
+	const v: any | null = obj[key]
+	return typeof v == 'string' ? (v as string) : ''
+}
+
+const readNumberField = (obj: UTSJSONObject, key: string): number => {
+	const v: any | null = obj[key]
+	return typeof v == 'number' ? (v as number) : 0
+}
+
+const buildVideoPayload = (file: UTSJSONObject, mediaPath: string, w: number, h: number): SendMessagePayload => {
+	const payload: SendMessagePayload = {
+		type: 'video',
+		videoFilePath: mediaPath,
+		videoType: 'mp4',
+		duration: readNumberField(file, 'duration'),
+		snapshotPath: removeUnusedResourcePrefix(readStringField(file, 'thumbTempFilePath')),
+		snapshotWidth: w,
+		snapshotHeight: h
+	}
+	return payload
+}
+
+const buildImagePayload = (mediaPath: string, w: number, h: number): SendMessagePayload => {
+	const payload: SendMessagePayload = {
+		type: 'image',
+		imagePath: mediaPath,
+		imageWidth: w,
+		imageHeight: h
+	}
+	return payload
+}
+
+const sendPickedMedia = (file: UTSJSONObject): void => {
+	if (messageInputState == null) return
+	const fileType: string = readStringField(file, 'fileType')
+	const mediaPath: string = removeUnusedResourcePrefix(readStringField(file, 'tempFilePath'))
+	if (mediaPath.length == 0) return
+	const width: number = readNumberField(file, 'width')
+	const height: number = readNumberField(file, 'height')
+	const mediaWidth: number = width > 0 ? width : 1920
+	const mediaHeight: number = height > 0 ? height : 1080
+
+	const isVideo: boolean = fileType == 'video'
+	const payload: SendMessagePayload = isVideo
+		? buildVideoPayload(file, mediaPath, mediaWidth, mediaHeight)
+		: buildImagePayload(mediaPath, mediaWidth, mediaHeight)
+	const pushCtx: OfflinePushContext = {
+		messageType: isVideo ? MessageType.VIDEO : MessageType.IMAGE,
+		messagePayload: payload,
+		conversationID: props.conversationID
+	}
+	const offlinePushInfo = buildOfflinePushInfo(props.setOfflinePushInfo as OfflinePushInfoResolver | null, pushCtx)
+	const option: SendMessageOption = {}
+	if (offlinePushInfo != null) option.offlinePushInfo = offlinePushInfo
+
+	messageInputState.sendMessage(payload, option).catch((err: any | null): void => {
+		console.error('[ToolsPanel] sendMessage(media) failed:', `${err}`)
+	})
+}
+
+const chooseAndSendMedia = (mediaTypes: string[]): void => {
+	uni.chooseMedia({
+		count: 9,
+		mediaType: mediaTypes,
+		sourceType: ['album', 'camera'],
+		success: (res: any): void => {
+			const resObj: UTSJSONObject = toMap(res ?? null)
+			const tempFilesRaw: any | null = resObj['tempFiles']
+			if (tempFilesRaw == null) return
+			const tempFiles: UTSArray<any> = tempFilesRaw as UTSArray<any>
+			for (let i: number = 0; i < tempFiles.length; i++) {
+				sendPickedMedia(toMap(tempFiles[i] as any))
+			}
+		},
+		fail: (err: any): void => {
+			const errObj: UTSJSONObject = toMap(err ?? null)
+			if (readNumberField(errObj, 'errCode') == 1101001) return
+			console.error('[ToolsPanel] chooseMedia failed:', `${readStringField(errObj, 'errMsg')}`)
+			uni.showToast({ title: '选择失败', icon: 'none' })
+		}
+	})
+}
+
+const handleToolClick = (tool: ToolItem): void => {
+	if (typeof tool.callback == 'function') {
+		(tool.callback as () => void)()
+		return
+	}
+
+	const toolID: string = tool.id
+
+	switch (toolID) {
+		case 'image':
+			// #ifdef APP-ANDROID || APP-IOS
+			{
+				const pickerOpts: UTSJSONObject = new UTSJSONObject()
+				pickerOpts['setOfflinePushInfo'] = props.setOfflinePushInfo
+				openAlbumPicker(props.conversationID, {
+					mediaFilter: AlbumPickerMediaFilter.IMAGE_ONLY,
+					maxSelectionCount: 9,
+					itemsPerRow: 3,
+					showsCameraItem: true
+				}, pickerOpts)
+			}
+			// #endif
+			// #ifndef APP-ANDROID || APP-IOS
+			chooseAndSendMedia(['image'])
+			// #endif
+			break
+		case 'video':
+			// #ifdef APP-ANDROID || APP-IOS
+			{
+				const pickerOptsV: UTSJSONObject = new UTSJSONObject()
+				pickerOptsV['setOfflinePushInfo'] = props.setOfflinePushInfo
+				openAlbumPicker(props.conversationID, {
+					mediaFilter: AlbumPickerMediaFilter.IMAGE_AND_VIDEO,
+					maxSelectionCount: 9,
+					itemsPerRow: 3,
+					showsCameraItem: true
+				}, pickerOptsV)
+			}
+			// #endif
+			// #ifndef APP-ANDROID || APP-IOS
+			chooseAndSendMedia(['image', 'video'])
+			// #endif
+			break
+		case 'file':
+			chooseAndSendFile()
+			break
+		case 'voiceCall':
+			startChatCall(0, props.conversationID, null)
+			break
+		case 'videoCall':
+			startChatCall(1, props.conversationID, null)
+			break
+		default:
+	}
+}
+
+const onToolItemTap = (tool: ToolItem): void => {
+	handleToolClick(tool)
+}
+
+</script>
+
+<style scoped>
+.tools-panel {
+  flex: 1;
+  background-color: #FFF;
+  border-top-width: 1rpx;
+  border-top-style: solid;
+  border-top-color: #F0F2F7;
+}
+
+.tools-scroll {
+  flex: 1;
+  padding: 20rpx 48rpx;
+}
+
+.tools-grid {
+  flex-direction: row;
+  flex-wrap: wrap;
+}
+
+.tool-item {
+  align-items: center;
+  margin-bottom: 38rpx;
+  margin-right: 45rpx;
+}
+
+.tool-item.last-in-row {
+  margin-right: 0;
+}
+
+.tool-icon-wrapper {
+  width: 128rpx;
+  height: 128rpx;
+  background-color: #F9FAFC;
+  border-radius: 28rpx;
+  justify-content: center;
+  align-items: center;
+  margin-bottom: 8rpx;
+}
+
+.tool-icon-wrapper:active {
+  background-color: #F0F2F7;
+}
+
+.tool-icon {
+  width: 52rpx;
+  height: 42rpx;
+}
+
+.tool-name {
+  font-size: 24rpx;
+  color: rgba(0, 0, 0, 0.40);
+  text-align: center;
+}
+</style>

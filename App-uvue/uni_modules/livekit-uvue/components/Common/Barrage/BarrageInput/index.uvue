@@ -69,7 +69,6 @@ const emit = defineEmits<{
 const MAX_LENGTH = 120
 const KEYBOARD_GAP_RPX = 24
 const KEYBOARD_GAP_PX = uni.rpx2px(KEYBOARD_GAP_RPX)
-// iOS 回调的键盘高度已覆盖底部安全区，再叠加会多出一段间距；Android 回调不含安全区，仍需补偿
 // #ifdef APP-IOS
 const KEYBOARD_SAFE_BOTTOM_PX: number = 0
 // #endif
@@ -104,8 +103,6 @@ let focusTimers: number[] = []
 let keyboardListenerID: number | null = null
 let hideKeyboardTimer: number | null = null
 
-// 用 bottom 抬升而不是 transform：transform 只改绘制位置，命中区域仍留在屏幕底部的键盘遮挡区，
-// 会出现“点视觉上的输入框，实际点在面板外”从而失焦收键盘
 const HIDDEN_BAR_STYLE = 'left: -9999rpx; top: -9999rpx; width: 0rpx; height: 0rpx; opacity: 0; visibility: hidden;'
 
 const barStyle = computed<string>((): string => {
@@ -127,8 +124,6 @@ const clearFocusTimers = (): void => {
   focusTimers = []
 }
 
-// 仅用于面板打开时首次唤起键盘。输入框已经聚焦时绝不能调用：
-// :focus 由 true 置回 false 会让原生输入框失焦，表现为键盘收起再弹出
 const focusInput = (): void => {
   clearFocusTimers()
   if (isInputFocused.value) return
@@ -141,7 +136,6 @@ const focusInput = (): void => {
       if (el != null) el!.focus()
       FOCUS_RETRY_DELAYS_MS.forEach((delay: number) => {
         focusTimers.push(setTimeout(() => {
-          // 已经拿到焦点就不再补焦，避免对活跃输入框重复 focus 引起输入法闪烁
           if (!isVisible.value || isInputFocused.value) return
           const e2 = inputRef.value
           if (e2 != null) e2!.focus()
@@ -189,10 +183,6 @@ const isTouchingInputRecently = (): boolean => {
   return isTouchingInput.value || isBarrageInputTouchedRecently()
 }
 
-// 长按唤出文本菜单、点击输入框或切换输入法时，焦点与键盘高度会短暂抖动，
-// 这里统一延迟确认：到期仍然没有键盘、手指也离开了输入框才真正收起面板。
-// 不看 isInputFocused：根容器的 uni.hideKeyboard() 只关键盘不触发 blur，
-// 焦点会一直保持 true，用它做条件会让面板卡在屏幕上收不掉
 const scheduleClose = (delayMs: number): void => {
   clearBlurCloseTimer()
   blurCloseTimer = setTimeout(() => {
@@ -218,7 +208,6 @@ const handleFocus = (): void => {
 
 const handleBlur = (): void => {
   isInputFocused.value = false
-  // 点输入条自身引发的失焦交给原生恢复，不做程序化 focus；其余失焦延迟复查后收起
   if (isTouchingInputRecently()) return
   scheduleClose(BLUR_CLOSE_DELAY_MS)
 }
@@ -235,14 +224,11 @@ const handleTouchEnd = (): void => {
   clearBlurCloseTimer()
 }
 
-// 发送按钮同样属于输入过程：标记后根容器不会收键盘，发送失败时面板和草稿都能留下
 const handleSendTouchStart = (): void => {
   markBarrageInputTouched()
   clearBlurCloseTimer()
 }
 
-// 输入条自行消费 click，避免冒泡到 Player / Pusher 根容器触发 uni.hideKeyboard 打断输入。
-// 根容器那层“点空白收键盘”的行为对本面板不适用：面板内的点击都属于输入过程
 const onBarClick = (): void => {}
 
 const applyKeyboardHeight = (height: number): void => {
@@ -257,9 +243,7 @@ const applyKeyboardHeight = (height: number): void => {
   if (!isKeyboardShown.value) return
   isKeyboardShown.value = false
   if (!isVisible.value) return
-  // 点输入条引起的键盘抖动不收面板
   if (isTouchingInputRecently()) return
-  // 其余情况（点视频区域、系统收起键盘）立即收起，与键盘同步消失，不留延迟
   close()
 }
 
@@ -290,7 +274,6 @@ watch(
     isReady.value = false
     clearBlurCloseTimer()
     if (visible) {
-      // 打开时焦点一定还没建立，先归零再唤起，否则 focusInput 的已聚焦守卫会挡掉首次聚焦
       isInputFocused.value = false
       isKeyboardShown.value = false
       isTouchingInput.value = false
@@ -308,7 +291,6 @@ watch(
   }
 )
 
-// 根容器点空白处时同步收起：不等键盘高度回调，避免 iOS 上输入条比键盘晚一个收起动画
 watch(
   (): number => closeSignal.value,
   () => {
@@ -325,7 +307,6 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
-  // 必须传监听器 id：不传参会移除包括父组件在内的所有键盘监听
   uni.offKeyboardHeightChange(keyboardListenerID)
   keyboardListenerID = null
   clearBlurCloseTimer()

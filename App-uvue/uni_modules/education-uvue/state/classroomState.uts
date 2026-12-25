@@ -14,7 +14,8 @@ import {
   SEAT_TEACHER,
   buildStage,
   readStageSwapped,
-  readTrophyCount
+  readTrophyCount,
+  getSeatLimit
 } from './classroomMeta.uts'
 import { useRoomSource } from './roomSource.uts'
 
@@ -66,7 +67,7 @@ export type ClassroomState = {
   roomID: ComputedRef<string>
   isTeacher: ComputedRef<boolean>
   teacherTile: ComputedRef<TileData>
-  studentTile: ComputedRef<TileData>
+  studentTiles: ComputedRef<TileData[]>
   sharer: ComputedRef<EduParticipant | null>
   stage: ComputedRef<StageModel>
   localMicOn: ComputedRef<boolean>
@@ -103,28 +104,38 @@ const teacher: ComputedRef<EduParticipant | null> = computed((): EduParticipant 
   return found ?? null
 })
 
-const seatedStudentId: Ref<string> = ref<string>('')
+const seatLimit: ComputedRef<number> = computed((): number => getSeatLimit(source.currentRoom.value.roomID))
+
+const seatedIds: Ref<string[]> = ref<string[]>([] as string[])
 
 watch(
-  (): EduParticipant[] => members.value,
-  (list: EduParticipant[]): void => {
+  (): string => members.value.map((item: EduParticipant): string => item.userID).join(',') + '|' + seatLimit.value,
+  (): void => {
     const ownerId: string = teacherId.value
     if (ownerId.length == 0) {
       return
     }
-    const stillSeated: boolean = list.some((item: EduParticipant): boolean => item.userID == seatedStudentId.value && item.userID != ownerId)
-    if (stillSeated) {
-      return
-    }
-    const next: EduParticipant | null = list.find((item: EduParticipant): boolean => item.userID != ownerId)
-    seatedStudentId.value = next != null ? next.userID : ''
+    const students: EduParticipant[] = members.value.filter((item: EduParticipant): boolean => item.userID != ownerId)
+    const kept: string[] = seatedIds.value.filter((id: string): boolean => students.some((item: EduParticipant): boolean => item.userID == id))
+    students.forEach((item: EduParticipant) => {
+      if (kept.length < seatLimit.value && !kept.includes(item.userID)) {
+        kept.push(item.userID)
+      }
+    })
+    seatedIds.value = kept.slice(0, seatLimit.value)
   },
   { immediate: true }
 )
 
-const student: ComputedRef<EduParticipant | null> = computed((): EduParticipant | null => {
-  const found: EduParticipant | null = members.value.find((item: EduParticipant): boolean => item.userID == seatedStudentId.value)
-  return found ?? null
+const seatedStudents: ComputedRef<EduParticipant[]> = computed((): EduParticipant[] => {
+  const result: EduParticipant[] = []
+  seatedIds.value.forEach((id: string) => {
+    const found: EduParticipant | null = members.value.find((item: EduParticipant): boolean => item.userID == id)
+    if (found != null) {
+      result.push(found)
+    }
+  })
+  return result
 })
 
 function readNetworkQuality(participant: EduParticipant | null): NetworkQuality {
@@ -160,7 +171,9 @@ const classroom: ClassroomState = {
     return ownerId.length > 0 && ownerId == source.loginUserInfo.value.userID
   }),
   teacherTile: computed((): TileData => buildTileData(SEAT_TEACHER, teacher.value, readNetworkQuality(teacher.value), readVolume(teacher.value))),
-  studentTile: computed((): TileData => buildTileData(SEAT_STUDENT, student.value, readNetworkQuality(student.value), readVolume(student.value))),
+  studentTiles: computed((): TileData[] =>
+    seatedStudents.value.map((item: EduParticipant): TileData => buildTileData(SEAT_STUDENT, item, readNetworkQuality(item), readVolume(item)))
+  ),
   sharer: source.participantWithScreen,
   stage: computed((): StageModel => buildStage(swapped.value, teacher.value != null, source.participantWithScreen.value != null)),
   localMicOn: computed((): boolean => source.microphonePublishing.value),

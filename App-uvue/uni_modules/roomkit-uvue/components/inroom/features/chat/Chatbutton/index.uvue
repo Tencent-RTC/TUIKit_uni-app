@@ -1,0 +1,137 @@
+<template>
+  <view class="room-chat-button">
+    <view
+      class="room-chat-button__hit"
+      :style="isPressed ? 'transform: scale(' + PRESSED_SCALE.toString() + '); transition-duration: ' + PRESSED_DURATION.toString() + 'ms;' : ''"
+      @tap="handleTap"
+      @touchstart="handleTouchStart"
+      @touchend="handleTouchEnd"
+      @touchcancel="handleTouchEnd"
+    >
+      <view class="room-chat-button__icon-box">
+        <RoomIcon class="room-chat-button__icon" :src="isChatOpen ? ACTIVE_ICON : CHAT_ICON" />
+      </view>
+      <text v-if="showsTitle" class="room-chat-button__label">{{ t('RoomChat.Title', null) }}</text>
+    </view>
+    <view v-if="unreadCount > 0 && !isChatOpen" class="room-chat-button__count">
+      <text class="room-chat-button__count-text">{{ unreadCountText }}</text>
+    </view>
+
+    <RoomPopup :visible="isChatOpen" contentHeight="FILL" :heightFraction="CHAT_POPUP_HEIGHT_FRACTION" :autoHideKeyboard="false" @dismiss="handlePopupDismiss">
+      <RoomChat :roomID="roomID" :visible="isChatOpen" />
+    </RoomPopup>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { useMessageListState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageListState'
+import { MSG_TYPE_TEXT, MSG_TYPE_IMAGE, MSG_STATUS_DELETED, MSG_STATUS_REVOKED } from '@/uni_modules/roomkit-uvue/types/chat'
+import { toChatObject } from '@/uni_modules/roomkit-uvue/utils/chatUtils'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+import RoomPopup from '@/uni_modules/roomkit-uvue/components/base/Popup/index.uvue'
+import RoomChat from '@/uni_modules/roomkit-uvue/components/inroom/features/chat/RoomChat/Chat/index.uvue'
+import { CHAT_ICON, COUNT_MAX } from '@/uni_modules/roomkit-uvue/constants/participants'
+import { PRESSED_SCALE, PRESSED_DURATION } from '@/uni_modules/roomkit-uvue/constants/device'
+import { acceptTap } from '@/uni_modules/roomkit-uvue/utils/tapThrottle'
+
+const CHAT_POPUP_HEIGHT_FRACTION = 0.84
+const ACTIVE_ICON = '/uni_modules/roomkit-uvue/static/room_chat_active.png'
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+    showsTitle?: boolean
+  }>(),
+  {
+    roomID: '',
+    showsTitle: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'requestDismiss'): void
+}>()
+
+const conversationID = computed<string>((): string => `group_${props.roomID}`)
+const messageListState = useMessageListState({ conversationID: conversationID.value })
+const messageList = messageListState.messageList
+const mountedAtSec = Math.floor(Date.now() / 1000)
+const processedMessages: Map<string, any> = new Map<string, any>()
+
+const isChatOpen = ref<boolean>(false)
+const isPressed = ref<boolean>(false)
+const unreadCount = ref<number>(0)
+
+const unreadCountText = computed<string>((): string => (unreadCount.value > COUNT_MAX ? `${COUNT_MAX}+` : `${unreadCount.value}`))
+
+const initialList = messageList.value
+if (initialList != null) {
+  for (let i = 0; i < initialList.length; i++) {
+    const raw: any = initialList[i]
+    const id: string = toChatObject(raw).getString('msgID') ?? ''
+    if (id.length > 0) processedMessages.set(id, raw)
+  }
+}
+
+function isCountableMessage(raw: any): boolean {
+  const obj: UTSJSONObject = toChatObject(raw)
+  if ((obj.getBoolean('isSentBySelf') ?? false)) return false
+  const status: number = obj.getNumber('status') ?? 0
+  if (status == MSG_STATUS_DELETED || status == MSG_STATUS_REVOKED) return false
+  if ((obj.getNumber('timestamp') ?? 0) < mountedAtSec - 2) return false
+  const type: number = obj.getNumber('messageType') ?? 0
+  return type == MSG_TYPE_TEXT || type == MSG_TYPE_IMAGE
+}
+
+function handleTouchStart(): void {
+  isPressed.value = true
+}
+
+function handleTouchEnd(): void {
+  isPressed.value = false
+}
+
+function handleTap(): void {
+  if (!acceptTap('chat')) return
+  isPressed.value = false
+  if (props.roomID.trim().length == 0) return
+  isChatOpen.value = !isChatOpen.value
+  if (isChatOpen.value) {
+    unreadCount.value = 0
+  }
+}
+
+function handlePopupDismiss(): void {
+  isChatOpen.value = false
+}
+
+watch(isChatOpen, (isOpen: boolean) => {
+  if (!isOpen) {
+    emit('requestDismiss')
+  }
+})
+
+watch(messageList, (): void => {
+  const list = messageList.value
+  if (list == null) return
+  let added = 0
+  for (let i = 0; i < list.length; i++) {
+    const raw: any = list[i]
+    const msgID: string = toChatObject(raw).getString('msgID') ?? ''
+    if (msgID.length == 0) continue
+    if (processedMessages.has(msgID)) continue
+    processedMessages.set(msgID, raw)
+    if (isChatOpen.value) continue
+    if (isCountableMessage(raw)) added++
+  }
+  if (!isChatOpen.value && added > 0) {
+    unreadCount.value = unreadCount.value + added
+  }
+})
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

@@ -360,3 +360,11 @@
 - 删除 `EDU_PREVIEW_VIEW_ID`、词条 `readyTitle`、`preview.fallbackName`。
 - `leaveGuard` 保留，`roomSource.enterRoom` 仍用它等待上一次退房结束。
 - 遗留：`PreclassScreen.scss` 的 `.pre-body-row` 留给 P2 的横屏月历使用。
+
+## 1v6 画面宫格
+- SDK 无上台状态，学生席位按成员列表（房主以外）取最多 6 名，与设计稿“只展示上台学生”存在差异。
+- 1v6 横屏采用设计稿 `is-ls-small` 顶部横条（16:9），竖屏沿用 4:3 固定 3×2 宫格；1v1 保持右侧 rail。
+
+## 消息操作（复制 / 删除）
+- 竖屏 `EduChatPanel` 长按文本气泡弹出气泡旁菜单（复制 / 删除）；横屏 `EduBarrage` 保持只读。设计仓无消息操作规范，菜单为自定义交互，样式取现有主题令牌。
+- 删除只调用 `MessageListState.deleteMessages`（传入原始消息对象），不判断删除作用范围（本地或全员由 SDK 决定）；列表与未读由现有订阅链路自动对账。

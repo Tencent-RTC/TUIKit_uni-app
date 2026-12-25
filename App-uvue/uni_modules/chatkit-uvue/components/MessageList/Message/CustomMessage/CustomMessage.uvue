@@ -1,0 +1,92 @@
+<template>
+	<CallMessage
+		v-if="isCallMsg"
+		:message="message"
+		:isGroupCall="isGroupCall"
+	/>
+	<view v-else class="custom-message" :class="{ 'custom-message--plain': plain == true }">
+		<view class="custom-highlight">
+			<view class="default-custom">
+				<text class="custom-text">{{ customText }}</text>
+			</view>
+		</view>
+	</view>
+</template>
+
+<script setup lang="uts">
+	import { computed } from 'vue'
+	import CallMessage from './CallMessage.uvue'
+	import { isCallMessage, isGroupCallMessage } from '../../../../utils/callMessageUtils.uts'
+
+	type Props = {
+		message: any | null
+		conversationID?: string
+		plain?: boolean
+	}
+	const props = withDefaults(defineProps<Props>(), {
+		conversationID: '',
+		plain: false
+	})
+
+	function asObject(value: any | null): UTSJSONObject {
+		return JSON.parse<UTSJSONObject>(JSON.stringify(value ?? new UTSJSONObject())) ?? new UTSJSONObject()
+	}
+
+	function readString(obj: UTSJSONObject, key: string): string | null {
+		const raw: any | null = obj[key]
+		return typeof raw == 'string' ? raw as string : null
+	}
+
+	function readObject(obj: UTSJSONObject, key: string): UTSJSONObject | null {
+		const raw: any | null = obj[key]
+		if (raw == null) return null
+		try {
+			if (typeof raw == 'string') {
+				const text: string = raw as string
+				if (text.length == 0) return null
+				return JSON.parse<UTSJSONObject>(text)
+			}
+			return asObject(raw)
+		} catch (error: any) {
+			return null
+		}
+	}
+
+	function readCustomDataText(message: any | null): string | null {
+		if (message == null) return null
+		const payload = readObject(asObject(message), 'messagePayload')
+		if (payload == null) return null
+		const direct = readString(payload, 'customData')
+		if (direct != null && direct.length > 0) return direct
+		const legacy = readObject(payload, 'customMessage')
+		if (legacy != null) {
+			const legacyData = readString(legacy, 'customData')
+			if (legacyData != null && legacyData.length > 0) return legacyData
+		}
+		const topData = readString(payload, 'data')
+		if (topData != null && topData.length > 0) return topData
+		return null
+	}
+
+	const isCallMsg = computed((): boolean => isCallMessage(props.message))
+	const isGroupCall = computed((): boolean => isGroupCallMessage(props.message, props.conversationID))
+
+	const customText = computed((): string => {
+		const text = readCustomDataText(props.message)
+		if (text != null && text.length > 0) {
+			try {
+				const customData = JSON.parse<UTSJSONObject>(text)
+				if (customData != null) {
+					const content: any | null = customData!['content']
+					if (typeof content == 'string' && (content as string).length > 0) return content as string
+					if (typeof content == 'number') return `${content}`
+				}
+			} catch (error: any) {
+			}
+		}
+		const payload = readObject(asObject(props.message), 'messagePayload')
+		const description = payload != null ? (readString(payload!, 'description') ?? '') : ''
+		if (description.length > 0) return description
+		return '自定义消息'
+	})
+</script>

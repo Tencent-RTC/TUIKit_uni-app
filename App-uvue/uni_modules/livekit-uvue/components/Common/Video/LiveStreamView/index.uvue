@@ -19,8 +19,8 @@
         <image class="default-avatar-image" :src="selfAvatarURL" />
       </view>
 
-      <view v-if="isAnchor" class="live-stream-view-background" :class="useHarmonySelfSeatFrame ? '' : 'anchor-bottom-rounded'" :style="anchorCoreFrameStyle">
-        <live-core-view :liveID="roomID" viewType="PUSH_VIEW" :style="anchorCoreSizeStyle"></live-core-view>
+      <view v-if="isAnchor" class="live-stream-view-background anchor-bottom-rounded" :style="coreViewStyle">
+        <live-core-view :liveID="roomID" viewType="PUSH_VIEW" :style="coreViewStyle"></live-core-view>
       </view>
       <template v-else>
         <!-- #ifndef APP-HARMONY -->
@@ -28,12 +28,13 @@
           class="live-stream-view-core"
           :liveID="roomID"
           viewType="PLAY_VIEW"
+          :playEnabled="playEnabled"
           :style="coreViewStyle"
         ></live-core-view>
         <!-- #endif -->
         <!-- #ifdef APP-HARMONY -->
         <live-core-view
-          v-if="roomID.length > 0"
+          v-if="roomID.length > 0 && playEnabled"
           class="live-stream-view-core"
           :liveID="roomID"
           viewType="PLAY_VIEW"
@@ -57,7 +58,7 @@
               v-for="(patch, patchIndex) in buildVideoOffPatches(seat, 0)"
               :key="patchIndex"
               class="video-off-patch"
-              :style="rectStyle(patch)"
+              :style="rectStyle(patch) + videoOffPatchGradient(patch, seat, 0)"
             ></view>
           </view>
           <view class="seat-single-frame" :style="seatSingleFrameStyle(seat)">
@@ -84,7 +85,7 @@
               v-for="(patch, patchIndex) in buildVideoOffPatches(seat, GUTTER_BLEED)"
               :key="patchIndex"
               class="video-off-patch"
-              :style="rectStyle(patch)"
+              :style="rectStyle(patch) + videoOffPatchGradient(patch, seat, GUTTER_BLEED)"
             ></view>
           </view>
           <view v-if="isSeatVideoOff(seat)" class="seat-avatar-layer">
@@ -164,12 +165,14 @@ const props = withDefaults(
     isAnchor?: boolean
     templateLayout?: number
     isInRoom?: boolean
+    playEnabled?: boolean
   }>(),
   {
     liveID: '',
     isAnchor: false,
     templateLayout: 0,
     isInRoom: false,
+    playEnabled: true,
   }
 )
 
@@ -196,13 +199,6 @@ const WAVE_DURATION_MS = 1400
 const MASK_HIDE_DELAY_MS = 400
 const FORCE_REVEAL_DELAY_MS = 3000
 const MAX_FORCE_REVEAL_RETRIES = 2
-
-// #ifdef APP-HARMONY
-const IS_HARMONY = true
-// #endif
-// #ifndef APP-HARMONY
-const IS_HARMONY = false
-// #endif
 
 const loginState = useLoginState()
 const loginUserInfo = loginState.loginUserInfo
@@ -247,7 +243,6 @@ const windowHeight: Ref<number> = ref<number>(0)
 const bottomPanelHeight: Ref<number> = ref<number>(BOTTOM_BAR_HEIGHT_ANDROID_PX)
 
 const canvasSize: Ref<CanvasSize | null> = ref<CanvasSize | null>(null)
-// 加载遮罩只属于观众端：主播端看自己的预览画面，不需要遮罩
 const isMaskVisible: Ref<boolean> = ref<boolean>(!props.isAnchor)
 let maskTimer = -1
 let revealTimer = -1
@@ -275,7 +270,6 @@ const coreViewStyle = computed<string>((): string => sizeStyle(dispWidth.value, 
 
 const defaultAvatarStyle = computed<string>((): string => 'top: ' + toRpxText(streamHeight.value / 2) + ';')
 
-// uni-app x 的 image 自带默认尺寸，absolute + left/right/top/bottom 不会拉伸，必须显式给出整窗宽高
 const stageBackgroundStyle = computed<string>((): string => sizeStyle(viewWidth.value, windowHeight.value))
 
 const templateID = computed<number>((): number => {
@@ -290,7 +284,6 @@ watch((): number => props.templateLayout, (layout: number) => {
 })
 
 const isGridLayout = computed<boolean>((): boolean => templateID.value == GRID_TEMPLATE)
-const isFixedSeatLayout = computed<boolean>((): boolean => templateID.value == FIXED_TEMPLATE)
 const isEmptySeatLayout = computed<boolean>((): boolean => EMPTY_SEAT_TEMPLATES.some((id: number): boolean => id == templateID.value))
 
 const hostID = computed<string>((): string => {
@@ -308,8 +301,6 @@ const guestCount = computed<number>((): number => {
   return count
 })
 
-// 布局未下发时 seatList 为空、视频层自己铺满，此时 templateID 只能回退到 props 的初值（600），
-// 会让"非浮窗模板"这条判据在开播瞬间误命中，整屏连麦背景图盖住推流画面
 const isStageActive = computed<boolean>((): boolean => {
   if (!props.isAnchor || !props.isInRoom) return false
   if (canvasSize.value == null) return false
@@ -317,7 +308,6 @@ const isStageActive = computed<boolean>((): boolean => {
 })
 
 const seatCount = computed<number>((): number => seatList.value.length)
-// 主播端单席位就是自己，由 showAnchorAvatar 处理，不渲染席位层
 const isSingleAudienceSeat = computed<boolean>((): boolean => !props.isAnchor && canvasSize.value != null && seatCount.value == 1)
 const isMultiSeat = computed<boolean>((): boolean => canvasSize.value != null && seatCount.value > 1)
 const hasGuests = computed<boolean>((): boolean => guestCount.value > 0)
@@ -355,21 +345,6 @@ const selfSeat = computed<SeatInfo | null>((): SeatInfo | null => {
 const selfSeatRect = computed<Rect | null>((): Rect | null => {
   const seat = selfSeat.value
   return seat != null ? getSeatRect(seat!) : null
-})
-const useHarmonySelfSeatFrame = computed<boolean>((): boolean => {
-  if (!IS_HARMONY || !props.isAnchor || (!isGridLayout.value && !isFixedSeatLayout.value) || hasGuests.value) return false
-  const seat = selfSeat.value
-  const rect = selfSeatRect.value
-  if (seat == null || rect == null) return false
-  return !isFullCanvasSeat(seat!) && (rect!.width < dispWidth.value || rect!.height < streamHeight.value)
-})
-const anchorCoreFrameStyle = computed<string>((): string => {
-  const rect = selfSeatRect.value
-  return useHarmonySelfSeatFrame.value && rect != null ? rectStyle(rect!) : coreViewStyle.value
-})
-const anchorCoreSizeStyle = computed<string>((): string => {
-  const rect = selfSeatRect.value
-  return useHarmonySelfSeatFrame.value && rect != null ? sizeStyle(rect!.width, rect!.height) : coreViewStyle.value
 })
 
 const logAnchorLayout = (): void => {
@@ -425,15 +400,11 @@ const isSeatVideoOff = (seat: SeatInfo): boolean => {
   return (info.cameraStatus ?? DeviceStatusValue.OFF) == DeviceStatusValue.OFF
 }
 
-// 本地麦克风输入音量：Android 的 LiveSeatState.speakingUsers 只统计远端用户，自己的音量必须读 DeviceState，
-// 与原生 iOS / Android VoiceLoungeSeatStore.isSpeaking 的本地分支一致
 const isLocalSpeaking = computed<boolean>((): boolean => {
   if (microphoneStatus.value != DeviceStatus.ON) return false
   return currentMicVolume.value > 0
 })
 
-// 摄像头关闭、麦克风开启且有声音（音量 > 0）时播放固定涟漪，不随音量大小变化。
-// 远端音量读 LiveSeatState.speakingUsers（userID -> 音量），自己回退到本地麦克风输入音量
 const isSeatSpeaking = (seat: SeatInfo): boolean => {
   if (!props.isInRoom || !isSeatVideoOff(seat)) return false
   const info = seat.userInfo
@@ -484,7 +455,6 @@ const seatAvatarStyle = (seat: SeatInfo): string => {
 
 const waveRingID = (seat: SeatInfo, slot: number): string => 'seat-wave-' + seat.index.toString() + '-' + slot.toString()
 
-// 只统计圆环已渲染的席位，布局就绪与说话状态变化都会触发重新同步
 const speakingSeatKey = computed<string>((): string => {
   if (!isSingleAudienceSeat.value && !isMultiSeat.value) return ''
   const keys: string[] = []
@@ -530,7 +500,6 @@ const syncWaveAnimations = (): void => {
 
 const waveRingSize = (seat: SeatInfo): number => seatAvatarSize(seat) + WAVE_RING_OFFSET * 2
 
-// 外层容器按圆环放大到最大倍数的尺寸撑开，避免扩散的圆环被容器边界裁掉
 const waveBoxSize = (seat: SeatInfo): number => Math.ceil(waveRingSize(seat) * WAVE_MAX_SCALE)
 
 const seatWaveBoxStyle = (seat: SeatInfo): string => {
@@ -544,7 +513,6 @@ const seatWaveRingStyle = (seat: SeatInfo): string => {
   return posStyle(inset, inset) + ' ' + sizeStyle(ring, ring) + ' border-radius: ' + toRpxText(ring / 2) + ';'
 }
 
-// 关摄像头的席位向四周外扩 bleed，盖住宫格线里露出的直播画面
 const seatCellRect = (seat: SeatInfo): Rect => {
   const rect = getSeatRect(seat)
   if (!isSeatVideoOff(seat)) return rect
@@ -588,6 +556,37 @@ const buildVideoOffPatches = (seat: SeatInfo, bleed: number): Rect[] => {
   })
 }
 
+const FLOATING_SEAT_TEMPLATES: number[] = [601, 605]
+const PATCH_GRADIENT_FROM_R = 27
+const PATCH_GRADIENT_FROM_G = 51
+const PATCH_GRADIENT_FROM_B = 80
+const PATCH_GRADIENT_TO_R = 11
+const PATCH_GRADIENT_TO_G = 21
+const PATCH_GRADIENT_TO_B = 35
+
+const clamp01 = (value: number): number => value < 0 ? 0 : (value > 1 ? 1 : value)
+
+const patchGradientColor = (t: number): string => {
+  const r = Math.round(PATCH_GRADIENT_FROM_R + (PATCH_GRADIENT_TO_R - PATCH_GRADIENT_FROM_R) * t)
+  const g = Math.round(PATCH_GRADIENT_FROM_G + (PATCH_GRADIENT_TO_G - PATCH_GRADIENT_FROM_G) * t)
+  const b = Math.round(PATCH_GRADIENT_FROM_B + (PATCH_GRADIENT_TO_B - PATCH_GRADIENT_FROM_B) * t)
+  return 'rgba(' + r.toString() + ', ' + g.toString() + ', ' + b.toString() + ', 1)'
+}
+
+const videoOffPatchGradient = (patch: Rect, seat: SeatInfo, bleed: number): string => {
+  if (!FLOATING_SEAT_TEMPLATES.some((id: number): boolean => id == templateID.value)) return ''
+  if (!isFullCanvasSeat(seat)) return ''
+  const seatRect = getSeatRect(seat)
+  const fullWidth = seatRect.width + bleed * 2
+  const fullHeight = seatRect.height + bleed * 2
+  if (fullWidth <= 0 || fullHeight <= 0) return ''
+  if (patch.left == 0 && patch.top == 0 && patch.width == fullWidth && patch.height == fullHeight) return ''
+  const startT = clamp01(patch.top / fullHeight)
+  const endT = clamp01((patch.top + patch.height) / fullHeight)
+  return ' background-image: linear-gradient(to bottom, ' + patchGradientColor(startT) + ', '
+    + patchGradientColor(endT) + ');'
+}
+
 const hideMask = (): void => {
   isMaskVisible.value = false
 }
@@ -601,7 +600,6 @@ const restartMaskTimer = (): void => {
   if (canvasSize.value != null) maskTimer = setTimeout(hideMask, MASK_HIDE_DELAY_MS)
 }
 
-// function 声明支持自递归；const 箭头函数无法在初始化内引用自身
 function forceRevealMask(attempt: number): void {
   if (!isMaskVisible.value) return
   if (canvasSize.value != null || attempt >= MAX_FORCE_REVEAL_RETRIES) {
@@ -814,7 +812,6 @@ defineExpose({ handleStageTap })
   align-items: center;
 }
 
-/* 双层白色圆环，由 syncWaveAnimations 用 animate() 驱动（uvue 不支持百分比关键帧），对应 Android LiveSeatNoVideoView */
 .seat-wave-ring {
   position: absolute;
   left: 0;
@@ -833,7 +830,6 @@ defineExpose({ handleStageTap })
   bottom: 0;
 }
 
-/* 关摄像头席位的底色：左上亮、右下深，相邻席位的交界处产生明暗差，避免多个席位的纯色底连成一片 */
 .video-off-patch {
   position: absolute;
   background-color: #111f32;

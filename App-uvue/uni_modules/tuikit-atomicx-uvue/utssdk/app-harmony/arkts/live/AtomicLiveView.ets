@@ -35,6 +35,10 @@ import {
   KickedOutReason,
   PusherSummary,
 } from '@tencentcloud/atomicxcore'
+import { AtomicLiveControllerImpl } from '@tencentcloud/atomicxcore/src/main/ets/impl/view/live_view/AtomicLiveControllerImpl'
+import { avSession } from '@kit.AVSessionKit'
+import { common } from '@kit.AbilityKit'
+import { BusinessError } from '@kit.BasicServicesKit'
 
 const TAG = '[UTS-Harmony-Bridge]'
 export const VIEW_TYPE_PLAY = 'PLAY_VIEW'
@@ -99,6 +103,51 @@ function createSdkLiveView(isPush: boolean): SdkAtomicLiveView {
   return new SdkAtomicLiveView(controller)
 }
 
+const AV_SESSION_TAG = 'tuilivekit'
+
+let liveAVSession: avSession.AVSession | undefined = undefined
+let avSessionRefCount: number = 0
+let avSessionPending: boolean = false
+
+function acquireLiveAVSession(context: common.Context | undefined): boolean {
+  if (context == undefined) {
+    console.error(`${TAG} avSession skipped: context unavailable`)
+    return false
+  }
+  avSessionRefCount++
+  if (liveAVSession !== undefined || avSessionPending) return true
+  avSessionPending = true
+  avSession.createAVSession(context, AV_SESSION_TAG, 'video')
+    .then((session: avSession.AVSession): Promise<void> => {
+      avSessionPending = false
+      if (avSessionRefCount <= 0) {
+        return session.destroy()
+      }
+      liveAVSession = session
+      return session.activate().then((): void => {
+        console.info(`${TAG} avSession activated`)
+      })
+    })
+    .catch((e: BusinessError): void => {
+      avSessionPending = false
+      console.error(`${TAG} avSession activate failed: code=${e.code}, message=${e.message}`)
+    })
+  return true
+}
+
+function releaseLiveAVSession(): void {
+  if (avSessionRefCount > 0) avSessionRefCount--
+  if (avSessionRefCount > 0) return
+  const session = liveAVSession
+  liveAVSession = undefined
+  if (session === undefined) return
+  session.deactivate()
+    .then((): Promise<void> => session.destroy())
+    .catch((e: BusinessError): void => {
+      console.error(`${TAG} avSession release failed: code=${e.code}, message=${e.message}`)
+    })
+}
+
 // ================= 业务类（对标 Android kotlin/live/AtomicLiveView.kt） =================
 
 /**
@@ -114,6 +163,12 @@ export class AtomicLiveView {
   private boundViewType: string = ''
   private playingLiveID: string = ''
   private disposed: boolean = false
+  private avSessionHeld: boolean = false
+  private contextProvider: () => common.Context | undefined
+
+  constructor(contextProvider: () => common.Context | undefined) {
+    this.contextProvider = contextProvider
+  }
 
   getHolder(): AtomicLiveViewHolder {
     return this.holder
@@ -163,12 +218,22 @@ export class AtomicLiveView {
     console.log(`${TAG} AtomicLiveView bindPusher done`)
   }
 
+  bindLiveID(liveID: string): void {
+    if (this.disposed || this.liveView == null || liveID.length == 0) return
+    const controller = this.liveView!.controller as AtomicLiveControllerImpl
+    controller.setLiveID(liveID)
+    console.log(`${TAG} AtomicLiveView bindLiveID liveID=${liveID} generation=${controller.getLayoutGeneration()}`)
+  }
+
   /**
    * 拉流：切换 liveID
    */
   startPlay(liveID: string): void {
     if (this.disposed || this.liveView == null) return
     if (liveID.length == 0 || liveID == this.playingLiveID) return
+    if (!this.avSessionHeld) {
+      this.avSessionHeld = acquireLiveAVSession(this.contextProvider())
+    }
     if (this.player == null) {
       this.player = new AtomicPlayer()
       this.player!.setView(this.liveView!)
@@ -221,6 +286,10 @@ export class AtomicLiveView {
       this.pusherListener = null
     }
     this.playingLiveID = ''
+    if (this.avSessionHeld) {
+      this.avSessionHeld = false
+      releaseLiveAVSession()
+    }
   }
 
   destroy(): void {

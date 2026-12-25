@@ -1,0 +1,145 @@
+<template>
+  <view class="music-wave">
+    <view id="music-wave-dot-0" class="music-wave-dot" />
+    <view id="music-wave-dot-1" class="music-wave-dot" />
+    <view id="music-wave-dot-2" class="music-wave-dot" />
+    <view id="music-wave-dot-3" class="music-wave-dot" />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { onMounted, onUnmounted, nextTick } from 'vue'
+
+type WaveParam = {
+  durationMs: number
+  delayMs: number
+  low: number
+  high: number
+}
+
+type WaveSample = {
+  px: number
+  scale: number
+  opacity: number
+}
+
+const WAVE_PARAMS: WaveParam[] = [
+  { durationMs: 620, delayMs: -180, low: 3, high: -4 } as WaveParam,
+  { durationMs: 790, delayMs: -510, low: 2, high: -5 } as WaveParam,
+  { durationMs: 530, delayMs: -340, low: 4, high: -3 } as WaveParam,
+  { durationMs: 710, delayMs: -620, low: 2, high: -4 } as WaveParam,
+]
+const LOW_SCALE = 0.82
+const HIGH_SCALE = 1.08
+const LOW_OPACITY = 0.64
+const HIGH_OPACITY = 1.0
+const SAMPLE_COUNT = 32
+const BEZIER_X1 = 0.37
+const BEZIER_X2 = 0.63
+
+const animations: UniAnimation[] = []
+
+const bezierX = (t: number): number => {
+  const mt = 1 - t
+  return 3 * mt * mt * t * BEZIER_X1 + 3 * mt * t * t * BEZIER_X2 + t * t * t
+}
+const bezierY = (t: number): number => {
+  const mt = 1 - t
+  return 3 * mt * t * t * 1.0 + t * t * t
+}
+const bezierDerivativeX = (t: number): number => {
+  const mt = 1 - t
+  return 3 * mt * mt * BEZIER_X1 + 6 * mt * t * (BEZIER_X2 - BEZIER_X1) + 3 * t * t * (1 - BEZIER_X2)
+}
+const easeStandard = (progress: number): number => {
+  let t = progress
+  for (let i = 0; i < 8; i++) {
+    const dx = bezierX(t) - progress
+    const d = bezierDerivativeX(t)
+    if (Math.abs(d) < 1e-6) break
+    t = t - dx / d
+    if (t < 0) t = 0
+    if (t > 1) t = 1
+  }
+  return bezierY(t)
+}
+
+const sampleAt = (u: number, param: WaveParam): WaveSample => {
+  const forward = u < 0.5
+  const half = forward ? (u / 0.5) : ((u - 0.5) / 0.5)
+  const eased = easeStandard(half)
+  const px = forward
+    ? (param.low + (param.high - param.low) * eased)
+    : (param.high + (param.low - param.high) * eased)
+  const scale = forward
+    ? (LOW_SCALE + (HIGH_SCALE - LOW_SCALE) * eased)
+    : (HIGH_SCALE + (LOW_SCALE - HIGH_SCALE) * eased)
+  const opacity = forward
+    ? (LOW_OPACITY + (HIGH_OPACITY - LOW_OPACITY) * eased)
+    : (HIGH_OPACITY + (LOW_OPACITY - HIGH_OPACITY) * eased)
+  return { px: px, scale: scale, opacity: opacity } as WaveSample
+}
+
+const buildKeyframes = (param: WaveParam): UniAnimationKeyframe[] => {
+  const cycleMs = param.durationMs * 2
+  const phaseMs = ((-param.delayMs) % cycleMs + cycleMs) % cycleMs
+  const frames: UniAnimationKeyframe[] = []
+  for (let k = 0; k <= SAMPLE_COUNT; k++) {
+    const t = k / SAMPLE_COUNT
+    const localMs = (t * cycleMs + phaseMs) % cycleMs
+    const u = localMs / cycleMs
+    const value = sampleAt(u, param)
+    frames.push({
+      transform: 'translateY(' + value.px.toString() + 'px) scale(' + value.scale.toString() + ')',
+      opacity: value.opacity,
+      offset: t,
+    } as UniAnimationKeyframe)
+  }
+  return frames
+}
+
+const startAnimations = (): void => {
+  for (let i = 0; i < WAVE_PARAMS.length; i++) {
+    const el = uni.getElementById('music-wave-dot-' + i.toString())
+    if (el == null) continue
+    const param = WAVE_PARAMS[i]
+    const animation = el!.animate(buildKeyframes(param), {
+      duration: param.durationMs * 2,
+      easing: 'linear',
+      iterations: Infinity,
+    })
+    if (animation != null) animations.push(animation!)
+  }
+}
+
+onMounted(() => {
+  nextTick(() => {
+    startAnimations()
+  })
+})
+
+onUnmounted(() => {
+  animations.forEach((animation: UniAnimation) => {
+    animation.cancel()
+  })
+  animations.length = 0
+})
+</script>
+
+<style>
+.music-wave {
+  width: 50rpx;
+  height: 36rpx;
+  flex-direction: row;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.music-wave-dot {
+  width: 8rpx;
+  height: 8rpx;
+  border-radius: 50%;
+  background-color: #4A9EFF;
+  box-shadow: 0 0 10rpx rgba(74, 158, 255, 0.65);
+}
+</style>

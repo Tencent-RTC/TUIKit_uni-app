@@ -1,19 +1,19 @@
 <template>
   <view class="live-container" :style="containerStyle" @click="hideKeyboard">
-    <!-- 离场时整棵内容子树卸载：live-core-view 随之离开 window，原生侧自行 stopPlay，
-         上层不必再暴露停播接口。页面与本组件实例保留，所以不会触发页面级 destroy。 -->
     <view class="live-content">
-      <template v-if="active">
+      <template v-if="active || standby">
         <LiveStreamView
           v-if="roomID.length > 0"
           :liveID="roomID"
           :templateLayout="templateLayout"
           :isInRoom="isWatching"
+          :playEnabled="active || playEnabled"
         />
-        <PreviewView v-if="roomID.length > 0 && isPreview" :liveID="roomID" @tapEnter="joinRoom" />
+      </template>
+      <template v-if="active">
+        <PreviewView v-if="roomID.length > 0 && isPreview && !isAutoJoining" :liveID="roomID" @tapEnter="joinRoom" />
         <LivingView v-if="isWatching" :liveID="roomID" :barrageVisible="barrageVisible" :leaving="livingLeaving" />
-        <!-- 预览态在缓存宿主里没有侧滑返回，必须有显式退出入口 -->
-        <view v-if="isPreview || isWatching" class="exit-bar" :style="exitBarStyle">
+        <view v-if="(isPreview && !inFeed) || isWatching || isAutoJoining" class="exit-bar" :style="exitBarStyle">
           <view class="exit-button" @click.stop="handleExitTap">
             <image class="exit-icon" src="/uni_modules/livekit-uvue/static/icon/close.png" />
           </view>
@@ -21,7 +21,7 @@
         <LiveEndedView v-if="isEnded" :liveID="roomID" :reason="endedReason" @close="exitLive" />
       </template>
     </view>
-    <Toast :duration="2000" />
+    <Toast v-if="active" :duration="2000" />
   </view>
 </template>
 
@@ -57,23 +57,30 @@ const PLAYER_STAGE_PREVIEW = 'PREVIEW'
 const PLAYER_STAGE_WATCHING = 'WATCHING'
 const PLAYER_STAGE_ENDED = 'ENDED'
 
-// 与原生 PageCell 一致：本组件实例由宿主缓存复用，进场/离场只切 active 与 liveID。
-// active=false 表示离场：离开直播间并卸载内容子树（原生渲染视图离开 window 时自己停播），
-// 但组件实例、所在页面与状态订阅管理都保留，不会走页面级 destroy。
-// liveID 变化表示切换到另一个直播间，此时重置回预览态。
 const props = withDefaults(
   defineProps<{
     liveID?: string
     active?: boolean
+    standby?: boolean
+    playEnabled?: boolean
+    autoJoin?: boolean
+    inFeed?: boolean
+    exitRequest?: number
   }>(),
   {
     liveID: '',
     active: true,
+    standby: false,
+    playEnabled: true,
+    autoJoin: false,
+    inFeed: false,
+    exitRequest: 0,
   }
 )
 
 const emit = defineEmits<{
   (e: 'exit'): void
+  (e: 'stageChange', stage: string): void
 }>()
 
 const safeTopRpx = getSafeTopRpx()
@@ -93,9 +100,11 @@ const stage: Ref<string> = ref<string>(PLAYER_STAGE_PREVIEW)
 const barrageVisible: Ref<boolean> = ref<boolean>(true)
 const livingLeaving: Ref<boolean> = ref<boolean>(false)
 const endedReason: Ref<string> = ref<string>('')
+const isAutoJoining: Ref<boolean> = ref<boolean>(false)
 let isJoining = false
 let isLeaving = false
-// 事件订阅跟着 active 走：隐藏的缓存实例不响应直播间事件
+let ownsSession = false
+let joinSeq = 0
 let listListenersBound = false
 let audienceSubscribedLiveID = ''
 let preloadTimer = -1
@@ -118,9 +127,7 @@ const templateLayout: ComputedRef<number> = computed<number>((): number => {
 })
 
 const hideKeyboard = (): void => {
-  // 点击弹幕输入条时不收键盘，输入条的显示与键盘由 BarrageInput 自行闭环
   if (isBarrageInputTouchedRecently()) return
-  // 与收键盘同步请求关闭输入条，避免等键盘回调造成“键盘先收、输入条后收”
   requestCloseBarrageInput()
   uni.hideKeyboard()
 }
@@ -136,6 +143,7 @@ const releaseCoGuestSession = (): void => {
 
 const resetToPreview = (): void => {
   isJoining = false
+  isAutoJoining.value = false
   endedReason.value = ''
   barrageVisible.value = true
   livingLeaving.value = false
@@ -151,6 +159,7 @@ const leaveBarrageThen = (next: () => void): void => {
 }
 
 const exitRoomAndShowSummary = (reason: string): void => {
+  isAutoJoining.value = false
   releaseCoGuestSession()
   endedReason.value = reason
   leaveBarrageThen(() => {
@@ -162,14 +171,21 @@ const joinRoom = (): void => {
   if (isJoining) return
   if (roomID.value.length == 0) return
   isJoining = true
+  ownsSession = true
+  joinSeq++
+  const seq = joinSeq
   joinLive({
     liveID: roomID.value,
     success: (_liveInfo: string) => {
+      if (seq != joinSeq) return
       isJoining = false
+      isAutoJoining.value = false
       stage.value = PLAYER_STAGE_WATCHING
     },
     fail: (_errCode: number, _errMsg: string) => {
+      if (seq != joinSeq) return
       isJoining = false
+      ownsSession = false
       exitRoomAndShowSummary('')
     },
   } as JoinLiveOptions)
@@ -179,11 +195,25 @@ const rejoinRoom = (): void => {
   if (roomID.value.length > 0) joinRoom()
 }
 
-const handleLiveEnded = (_eventData: string): void => {
+const isEventForThisRoom = (eventData: string): boolean => {
+  try {
+    const payload = JSON.parse<UTSJSONObject>(eventData)
+    if (payload == null) return true
+    const id = payload.getString('liveID') ?? ''
+    return id.length == 0 || id == roomID.value
+  } catch (e) {}
+  return true
+}
+
+const handleLiveEnded = (eventData: string): void => {
+  if (!isEventForThisRoom(eventData)) return
+  ownsSession = false
   if (!isEnded.value) exitRoomAndShowSummary('')
 }
 
 const handleKickedOut = (event: string): void => {
+  if (!isEventForThisRoom(event)) return
+  ownsSession = false
   let code = 0
   try {
     const payload = JSON.parse<UTSJSONObject>(event)
@@ -194,7 +224,6 @@ const handleKickedOut = (event: string): void => {
   showLiveToast(message)
 }
 
-// AudienceView 在 joinLive 成功后才挂载，自己进房的 onAudienceJoined 会先于它到达，所以由根组件订阅再转发
 const handleAudienceJoined = (eventData: string): void => {
   uni.$emit('liveAudienceJoined', eventData)
 }
@@ -230,8 +259,13 @@ const syncAudienceListener = (shouldBind: boolean): void => {
   audienceSubscribedLiveID = ''
 }
 
-// 离开直播间；重复调用由 isLeaving 挡住
 const leaveRoom = (): void => {
+  joinSeq++
+  isJoining = false
+  if (!ownsSession) return
+  ownsSession = false
+  const c = currentLive.value
+  if (c == null || c!.liveID != roomID.value) return
   if (isLeaving) return
   isLeaving = true
   if (localGuest.status == GuestStatus.CONNECTED) {
@@ -263,10 +297,11 @@ const scheduleImagePreload = (): void => {
   }, IMAGE_PRELOAD_DELAY_MS)
 }
 
-// 屏幕常亮的唯一入口。幂等由两侧各自保证：Android 在 uts 内按 tag
-// 去重（onShow 多次触发不会叠加），uni.setKeepScreenOn 本身就是设值语义。
-// Android 加清都在主线程队列里取 Activity，保证落在当前页面窗口上。
+let holdsScreenOn = false
+
 const applyKeepScreenOn = (enabled: boolean): void => {
+  if (enabled == holdsScreenOn) return
+  holdsScreenOn = enabled
   // #ifdef APP-ANDROID
   if (enabled) {
     acquireKeepScreenOn('player')
@@ -280,7 +315,6 @@ const applyKeepScreenOn = (enabled: boolean): void => {
 }
 
 const enterForeground = (): void => {
-  // 组件常驻，标志位不再随页面销毁而重置：进场即新会话，迟到的会话回调不能挡住后续离场
   isJoining = false
   isLeaving = false
   livingLeaving.value = false
@@ -288,9 +322,12 @@ const enterForeground = (): void => {
   syncAudienceListener(true)
   applyKeepScreenOn(true)
   scheduleImagePreload()
+  if (props.autoJoin) {
+    isAutoJoining.value = true
+    joinRoom()
+  }
 }
 
-// 离场只收尾会话与订阅并回到预览态，视图全部保留，下次进场不再重建
 const leaveForeground = (): void => {
   syncLiveListListeners(false)
   syncAudienceListener(false)
@@ -302,26 +339,34 @@ const leaveForeground = (): void => {
   })
 }
 
-// 只交回宿主，不在这里改 stage：active 仍为 true 时改回 PREVIEW 会让 PreviewView 立刻挂载一次又被卸载
 const exitLive = (): void => {
   leaveRoom()
   leaveBarrageThen(() => {
+    if (props.inFeed) resetToPreview()
     emit('exit')
   })
 }
 
 const handleExitTap = (): void => {
-  // 预览态还没进房，直接交回宿主
-  if (isPreview.value) {
+  if (isPreview.value && !isAutoJoining.value) {
     emit('exit')
     return
   }
   exitLive()
 }
 
-// uvue 的 watch 支持 ref / computed 源，用 computed 承接 props
 const propLiveID: ComputedRef<string> = computed<string>((): string => props.liveID)
 const propActive: ComputedRef<boolean> = computed<boolean>((): boolean => props.active)
+const propExitRequest: ComputedRef<number> = computed<number>((): number => props.exitRequest)
+
+watch(stage, (value: string): void => {
+  emit('stageChange', value)
+})
+
+watch(propExitRequest, (): void => {
+  if (!props.active || (isPreview.value && !isAutoJoining.value)) return
+  exitLive()
+})
 
 watch(propLiveID, (newLiveID: string): void => {
   if (newLiveID == roomID.value) return

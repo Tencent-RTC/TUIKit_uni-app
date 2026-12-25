@@ -1,0 +1,61 @@
+import { isGroupCallMessage } from './callMessageUtils.uts'
+
+export type CustomCenterChecker = (message: any, conversationID: string) => boolean
+
+const MSG_STATUS_REVOKED: number = 4
+const MSG_TYPE_TIPS: number = 7
+const MSG_TYPE_CUSTOM: number = 8
+
+function readNumberField(message: any | null, key: string): number {
+  if (message == null) return -1
+  const obj: UTSJSONObject = message as UTSJSONObject
+  const v: any | null = obj[key]
+  return typeof v == 'number' ? (v as number) : -1
+}
+
+export function isSystemTipMessage(message: any | null): boolean {
+  return readNumberField(message, 'messageType') == MSG_TYPE_TIPS
+}
+
+export function isGroupCreateMessage(message: any | null): boolean {
+  if (message == null) return false
+  if (readNumberField(message, 'messageType') != MSG_TYPE_CUSTOM) return false
+  const obj: UTSJSONObject = message as UTSJSONObject
+  const payloadRaw: any | null = obj['messagePayload']
+  if (payloadRaw == null) return false
+  const payload: UTSJSONObject = payloadRaw as UTSJSONObject
+  const cdRaw: any | null = payload['customData']
+  const cd: string = typeof cdRaw == 'string' ? (cdRaw as string) : ''
+  if (cd.length == 0) return false
+  try {
+    const dataRaw: any | null = JSON.parse(cd)
+    const dataObj: UTSJSONObject = (dataRaw ?? new UTSJSONObject()) as UTSJSONObject
+    const businessID: any | null = dataObj['businessID']
+    return businessID == 'group_create'
+  } catch (_e: any) {
+    return false
+  }
+}
+
+export function isCustomCenterMessage(
+  message: any | null,
+  conversationID: string,
+  customCenterChecker: CustomCenterChecker | null
+): boolean {
+  if (message == null) return false
+  if (customCenterChecker != null) {
+    return customCenterChecker(message, conversationID)
+  }
+  return isGroupCallMessage(message, conversationID)
+}
+
+export function isCenterLayoutMessage(
+  message: any | null,
+  conversationID: string,
+  customCenterChecker: CustomCenterChecker | null
+): boolean {
+  if (readNumberField(message, 'status') == MSG_STATUS_REVOKED) return true
+  if (isSystemTipMessage(message)) return true
+  if (isGroupCreateMessage(message)) return true
+  return isCustomCenterMessage(message, conversationID, customCenterChecker)
+}

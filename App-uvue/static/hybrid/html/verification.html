@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>验证码</title>
+    <style>
+        * {
+            margin: 0;
+            padding: 0;
+        }
+    </style>
+</head>
+
+<body>
+
+    <script type="text/javascript" src="uni.webview.1.5.5.js"></script>
+    <script>
+        // 从 URL 参数中读取 CaptchaAppId
+        function getQueryParam(name) {
+            var reg = new RegExp('(^|&)' + name + '=([^&]*)(&|$)', 'i');
+            var r = window.location.search.substr(1).match(reg);
+            if (r != null) return decodeURIComponent(r[2]);
+            return '';
+        }
+
+        var captchaAppId = getQueryParam('appID') || '您的 CaptchaAppId';
+        var hasSentResult = false; // 防止重复发送
+
+        function postToUniApp(data) {
+            uni.webView.postMessage({ data: data });
+        }
+
+        // 验证码回调
+        function captchaCallback(res) {
+            // 防止重复发送（SDK 可能多次回调）
+            if (hasSentResult) return;
+            hasSentResult = true;
+
+            var resultData = {
+                type: 'captchaResult',
+                ret: res.ret,
+                ticket: res.ticket || '',
+                randstr: res.randstr || '',
+                errorCode: res.errorCode,
+                errorMessage: res.errorMessage
+            };
+
+            // 发送结果给父 webview
+            postToUniApp(resultData);
+        }
+
+        // 容灾处理
+        function loadErrorCallback() {
+            var ticket = 'trerror_1001_' + captchaAppId + '_' + Math.floor(new Date().getTime() / 1000);
+            captchaCallback({
+                ret: 0,
+                randstr: '@' + Math.random().toString(36).substr(2),
+                ticket: ticket,
+                errorCode: 1001,
+                errorMessage: 'jsload_error'
+            });
+        }
+
+        // 动态加载 TCaptcha SDK
+        function loadCaptchaSDK() {
+            var script = document.createElement('script');
+            script.src = 'https://turing.captcha.qcloud.com/TCaptcha.js';
+            script.onload = function () {
+                try {
+                    var captcha = new TencentCaptcha(captchaAppId, captchaCallback, {});
+                    captcha.show();
+                } catch (e) {
+                    console.error('TencentCaptcha init error:', e);
+                    loadErrorCallback();
+                }
+            };
+            script.onerror = function () {
+                console.error('TCaptcha.js load failed');
+                loadErrorCallback();
+            };
+            document.head.appendChild(script);
+        }
+
+        // 页面加载完成后启动验证码
+        loadCaptchaSDK();
+    </script>
+</body>
+
+</html>

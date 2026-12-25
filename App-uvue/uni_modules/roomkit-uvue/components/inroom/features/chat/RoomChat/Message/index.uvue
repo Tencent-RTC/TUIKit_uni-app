@@ -1,0 +1,230 @@
+<template>
+  <view v-if="isRenderable" class="room-chat-message-cell-item">
+    <RoomChatRecalledMessage
+      v-if="isRecalled"
+      :label="recalledLabel"
+      :reeditText="reeditText"
+      @reedit="handleReedit"
+    />
+    <view v-else class="room-chat-message-cell" :class="{ 'room-chat-message-cell--self': isSelf }">
+      <view class="room-chat-message-cell__avatar">
+        <RoomAvatar :url="senderAvatarURL" :text="senderName" :size="56" unit="rpx" />
+      </view>
+      <view class="room-chat-message-cell__col">
+        <view class="room-chat-message-cell__head">
+          <text class="room-chat-message-cell__name">{{ senderName }}</text>
+          <text class="room-chat-message-cell__time">{{ timeText }}</text>
+        </view>
+        <view
+          ref="bubble"
+          class="room-chat-message-cell__bubble"
+          :class="{ 'room-chat-message-cell__bubble--self': isSelf, 'room-chat-message-cell__bubble--media': isMediaMessage }"
+          @longpress="handleLongPress"
+        >
+          <RoomChatTextMessage v-if="isTextMessage" :message="message" />
+          <RoomChatImageMessage v-else-if="isImageMessage" :message="message" />
+        </view>
+        <text v-if="isSending" class="room-chat-message-cell__sending">{{ t('RoomChat.Sending', null) }}</text>
+      </view>
+      <view
+        v-if="isFailed"
+        class="room-chat-message-cell__fail"
+        @tap.stop="handleTapFail"
+      >
+        <text class="room-chat-message-cell__fail-mark">!</text>
+      </view>
+    </view>
+
+    <RoomChatMessageActions
+      v-if="showActions"
+      :message="message"
+      :triggerPosition="longPressPosition"
+      @close="handleActionsClose"
+      @action="handleAction"
+    />
+
+    <RoomDialog
+      :modelValue="isRetryDialogVisible"
+      :message="t('RoomChat.ResendConfirmMessage', null)"
+      :primaryButtonText="t('RoomChat.Retry', null)"
+      :secondaryButtonText="t('RoomCommon.Cancel', null)"
+      @update:modelValue="handleRetryDialogVisibleChange"
+      @primaryClick="handleRetryConfirm"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref } from 'vue'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import RoomAvatar from '@/uni_modules/roomkit-uvue/components/base/Avatar/index.uvue'
+import RoomDialog from '@/uni_modules/roomkit-uvue/components/base/Dialog/index.uvue'
+import {
+  MSG_TYPE_TEXT,
+  MSG_TYPE_IMAGE,
+  MSG_STATUS_SENDING,
+  MSG_STATUS_SEND_FAIL,
+  MSG_STATUS_REVOKED,
+  MSG_STATUS_DELETED,
+  MSG_STATUS_VIOLATION,
+} from '@/uni_modules/roomkit-uvue/types/chat'
+import type { RoomChatTriggerPosition } from '@/uni_modules/roomkit-uvue/types/chat'
+import { toChatObject, firstNotBlank } from '@/uni_modules/roomkit-uvue/utils/chatUtils'
+import RoomChatTextMessage from './TextMessage/TextMessage.uvue'
+import RoomChatImageMessage from './ImageMessage/ImageMessage.uvue'
+import RoomChatRecalledMessage from './RecalledMessage/RecalledMessage.uvue'
+import RoomChatMessageActions from './MessageActions.uvue'
+
+const props = withDefaults(
+  defineProps<{
+    message: any
+  }>(),
+  {
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'resend', msgID: string): void
+  (e: 'reedit', text: string): void
+}>()
+
+const bubble = ref<UniElement | null>(null)
+
+const isRetryDialogVisible = ref<boolean>(false)
+const showActions = ref<boolean>(false)
+const longPressPosition = ref<RoomChatTriggerPosition | null>(null)
+
+const rawMessage = computed<UTSJSONObject>((): UTSJSONObject => toChatObject(props.message))
+
+function readString(obj: UTSJSONObject, key: string): string {
+  const v: any | null = obj[key]
+  return typeof v == 'string' ? (v as string) : ''
+}
+
+function readNumber(obj: UTSJSONObject, key: string): number {
+  const v: any | null = obj[key]
+  return typeof v == 'number' ? (v as number) : 0
+}
+
+function readObject(obj: UTSJSONObject, key: string): UTSJSONObject {
+  const v: any | null = obj[key]
+  if (v != null && typeof v == 'object') return v as UTSJSONObject
+  return new UTSJSONObject()
+}
+
+const payload = computed<UTSJSONObject>((): UTSJSONObject => readObject(rawMessage.value, 'messagePayload'))
+const senderInfo = computed<UTSJSONObject>((): UTSJSONObject => readObject(rawMessage.value, 'from'))
+
+function pad2(value: number): string {
+  return value < 10 ? `0${value}` : `${value}`
+}
+
+const msgID = computed<string>((): string => readString(rawMessage.value, 'msgID'))
+const msgType = computed<number>((): number => readNumber(rawMessage.value, 'messageType'))
+const status = computed<number>((): number => readNumber(rawMessage.value, 'status'))
+const isSelf = computed<boolean>((): boolean => rawMessage.value['isSentBySelf'] == true)
+const isSending = computed<boolean>((): boolean => status.value == MSG_STATUS_SENDING)
+const isRecalled = computed<boolean>((): boolean => status.value == MSG_STATUS_REVOKED)
+const isFailed = computed<boolean>((): boolean => isSelf.value && (status.value == MSG_STATUS_SEND_FAIL || status.value == MSG_STATUS_VIOLATION))
+
+const isTextMessage = computed<boolean>((): boolean => msgType.value == MSG_TYPE_TEXT)
+const isImageMessage = computed<boolean>((): boolean => msgType.value == MSG_TYPE_IMAGE)
+const isMediaMessage = computed<boolean>((): boolean => isImageMessage.value)
+const isRenderable = computed<boolean>((): boolean => {
+  if (msgID.value.length == 0) return false
+  if (status.value == MSG_STATUS_DELETED) return false
+  if (isRecalled.value) return true
+  return isTextMessage.value || isImageMessage.value
+})
+
+const senderName = computed<string>((): string => {
+  return firstNotBlank([
+    readString(senderInfo.value, 'nameCard'),
+    readString(senderInfo.value, 'friendRemark'),
+    readString(senderInfo.value, 'nickname'),
+    readString(senderInfo.value, 'userID'),
+  ])
+})
+const senderAvatarURL = computed<string>((): string => {
+  return readString(senderInfo.value, 'avatarURL')
+})
+const timeText = computed<string>((): string => {
+  const seconds: number = readNumber(rawMessage.value, 'timestamp')
+  if (seconds <= 0) return ''
+  const date = new Date(seconds * 1000)
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+})
+
+const reeditText = computed<string>((): string => {
+  if (!isRecalled.value || !isSelf.value) return ''
+  return readString(payload.value, 'text')
+})
+
+const recalledLabel = computed<string>((): string => {
+  if (isSelf.value) return t('RoomChat.YouRecalled', null)
+  return t('RoomChat.Recalled', { name: senderName.value } as UTSJSONObject)
+})
+
+function measureBubblePosition(): RoomChatTriggerPosition | null {
+  const element = bubble.value
+  if (element == null) return null
+  try {
+    const rect: DOMRect = element.getBoundingClientRect()
+    if (rect.width <= 0 || rect.height <= 0) return null
+    const winW: number = uni.getSystemInfoSync().windowWidth
+    const sw: number = winW > 0 ? winW : 375
+    const leftRpx: number = rect.left / sw * 750
+    const widthRpx: number = rect.width / sw * 750
+    return {
+      x: isSelf.value ? 750 - leftRpx - widthRpx : leftRpx,
+      y: rect.top / sw * 750,
+      messageX: leftRpx,
+      messageWidth: widthRpx,
+      messageHeight: rect.height / sw * 750,
+      isSentBySelf: isSelf.value,
+    } as RoomChatTriggerPosition
+  } catch (error: any) {
+    return null
+  }
+}
+
+function handleLongPress(): void {
+  if (isRecalled.value || isSending.value) return
+  const position = measureBubblePosition()
+  if (position == null) return
+  longPressPosition.value = position
+  showActions.value = true
+}
+
+function handleActionsClose(): void {
+  showActions.value = false
+}
+
+function handleAction(key: string): void {
+  if (key == 'retry') {
+    isRetryDialogVisible.value = true
+  }
+}
+
+function handleTapFail(): void {
+  isRetryDialogVisible.value = true
+}
+
+function handleRetryDialogVisibleChange(visible: boolean): void {
+  isRetryDialogVisible.value = visible
+}
+
+function handleRetryConfirm(): void {
+  isRetryDialogVisible.value = false
+  emit('resend', msgID.value)
+}
+
+
+function handleReedit(text: string): void {
+  emit('reedit', text)
+}
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

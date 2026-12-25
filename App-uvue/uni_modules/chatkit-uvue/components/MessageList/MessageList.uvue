@@ -1,0 +1,1465 @@
+<template>
+  <view class="msg-list" ref="messageListContainerViewRef" :style="{ 'padding-top': navbarHeightPx + 'px' }">
+    <scroll-view
+      v-if="!hasLeftChat"
+      ref="messageListRef"
+      class="msg-list__scroll"
+      :class="{ 'msg-list__scroll--hidden': isFirstLoad }"
+      direction="vertical"
+      :bounces="true"
+      :enable-passive="true"
+      :show-scrollbar="false"
+      :scroll-with-animation="true"
+      :refresher-enabled="true"
+      :refresher-triggered="refreshing"
+      :upper-threshold="200"
+      :lower-threshold="200"
+      :scroll-into-view="scrollIntoViewID"
+      @scrolltolower="onLoadMore"
+      @scroll="handleMultiSelectScroll"
+      @refresherrefresh="onRefresh"
+      @tap="handleMessageListTap"
+    >
+      <view
+        v-if="refreshing"
+        class="msg-list__refresh"
+      >
+        <text class="msg-list__refresh-text">{{ refreshText }}</text>
+        <view class="msg-list__refresh-indicator"></view>
+      </view>
+
+      <view
+        v-for="(item, index) in messageItems"
+        :id="item.key"
+      >
+        <view>
+          <MessageTimeDivider
+            v-if="item.type == 'divider'"
+            :timestamp="item.timestamp"
+          />
+
+          <Message
+            v-else-if="item.type == 'message'"
+            :key="item.key"
+            :message="item.message"
+            :conversationID="conversationID"
+            :showAvatar="item.showAvatar"
+            :showNickname="item.showNickname"
+            :highlight="isItemHighlighted(item.message, currentHighlightID)"
+            :customCenterChecker="customCenterChecker"
+            :customMessageRender="customMessageRender"
+            :inputPanelHeight="inputPanelHeight ?? 0"
+            :inputToolbarHeight="inputToolbarHeight ?? 0"
+            :multiSelectMode="isMultiSelectMode"
+            :selected="isMessageSelected(item.message)"
+            @onMessageListTap="handleMessageListTap"
+            @onMessageTap="handleMessageTap"
+            @onEnterMultiSelect="handleEnterMultiSelect"
+            @onToggleSelect="handleToggleSelect"
+          />
+        </view>
+      </view>
+      <view id="list-bottom-anchor" style="height: 1rpx;" />
+    </scroll-view>
+
+    <view
+      v-if="showScrollToBottom && !hasLeftChat"
+      class="msg-list__scroll-btn"
+      @tap="scrollToBottom"
+    >
+      <image
+        src="../../static/icon/down.png"
+        class="msg-list__scroll-btn-icon"
+        mode="aspectFill"
+      />
+      <text class="msg-list__scroll-btn-text">新消息</text>
+    </view>
+
+    <ConfirmDialog
+      v-model="premiumDialogVisible"
+      title="提示"
+      :message="premiumDialogMessage"
+      confirmText="我知道了"
+      cancelText=""
+    />
+
+    <CustomNavbar
+      v-if="isMultiSelectMode"
+      class="msg-list__multi-navbar"
+      position="fixed"
+      :title="multiSelectTitle"
+      :showBack="false"
+      :showShadow="false"
+      backgroundColor="#F9FAFC"
+    >
+      <template #left>
+        <view class="msg-list__multi-cancel" @tap.stop="handleExitMultiSelect">
+          <text class="msg-list__multi-cancel-text">取消</text>
+        </view>
+      </template>
+    </CustomNavbar>
+
+    <view
+      v-if="isMultiSelectMode && showSelectBelowEntry"
+      class="msg-list__select-below"
+      :style="{ top: selectBelowEntryTop + 'px' }"
+      @tap.stop="handleSelectBelow"
+    >
+      <text class="msg-list__select-below-text">选择以下消息</text>
+    </view>
+
+    <view v-if="isMultiSelectMode" class="msg-list__multi-bar">
+      <view class="msg-list__multi-item" :class="hasSelection ? '' : 'msg-list__multi-item--disabled'" @tap.stop="handleMultiForwardSeparate">
+        <image class="msg-list__multi-icon" src="../../static/assets/message-list/msg_multi_forward_separate.png" mode="aspectFit" />
+        <text class="msg-list__multi-text">逐条转发</text>
+      </view>
+      <view class="msg-list__multi-item" :class="hasSelection ? '' : 'msg-list__multi-item--disabled'" @tap.stop="handleMultiForwardMerge">
+        <image class="msg-list__multi-icon" src="../../static/assets/message-list/msg_multi_forward_merge.png" mode="aspectFit" />
+        <text class="msg-list__multi-text">合并转发</text>
+      </view>
+      <view class="msg-list__multi-item" :class="hasSelection ? '' : 'msg-list__multi-item--disabled'" @tap.stop="handleMultiDelete">
+        <image class="msg-list__multi-icon" src="../../static/assets/message-list/msg_multi_delete.png" mode="aspectFit" />
+        <text class="msg-list__multi-text">删除</text>
+      </view>
+    </view>
+
+    <ConfirmDialog
+      v-model="multiDeleteDialogVisible"
+      title="确定删除已选消息"
+      confirmText="删除"
+      @confirm="confirmMultiDelete"
+    />
+
+    <ForwardPicker
+      v-if="multiForwardPickerVisible"
+      :excludeConversationID="conversationID"
+      @select="handleMultiForwardSelect"
+      @close="handleMultiForwardPickerClose"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onBeforeMount, onBeforeUnmount, nextTick, getCurrentInstance, toRaw } from 'vue'
+import Message from './Message/Message.uvue'
+import MessageTimeDivider from './MessageTimeDivider/MessageTimeDivider.uvue'
+import ConfirmDialog from '../ConfirmDialog/ConfirmDialog.uvue'
+import ForwardPicker from './Message/ForwardPicker.uvue'
+import CustomNavbar from '../CustomNavbar/CustomNavbar.uvue'
+import { PREMIUM_REQUIRED_EVENT } from '../../utils/premiumRequired'
+import { LEAVE_CHAT_EVENT } from '../../constants/messageEvents'
+import { useMessageListState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageListState'
+import { useConversationListState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/ConversationListState'
+import { useListTransform } from './useListTransform'
+import type { UseListTransformOptions } from './useListTransform'
+import { MessageStatus, MessageListType, MessageLoadOption } from '../../../tuikit-atomicx-uvue/types/chat/message.uts'
+import { rpxToPx } from '../../utils/unitUtils'
+import { isMessageMultiSelectable } from '../../utils/multiSelect'
+import { isCenterLayoutMessage } from '../../utils/messageLayout'
+import { parseCallMessageData, isVideoCall } from '../../utils/callMessageUtils.uts'
+import { startChatCall } from '../../utils/startChatCall.uts'
+
+const instance = getCurrentInstance();
+
+type Props = {
+  conversationID: string
+  messageListType?: MessageListType
+  alignment?: string
+  messageAggregationTime?: number
+  enableReadReceipt?: boolean
+  messageActionList?: string[]
+  filter?: ((message: any) => boolean) | null
+  locateMessage?: any | null
+  inputToolbarHeight?: number
+  inputPanelHeight?: number
+  customCenterChecker?: ((message: any, conversationID: string) => boolean) | null
+  customMessageRender?: any
+  multiSelectTitle?: string
+  requestExitMultiSelect?: boolean
+}
+
+type MessageListExpose = {
+  scrollToBottom: (animated: boolean | null) => void
+  scrollToMessage: (message: any, animated: boolean | null) => Promise<void>
+  exitMultiSelect: () => void
+}
+
+type AudioConvertStreamGrowData = {
+  msgID: string
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  messageListType: MessageListType.HISTORY,
+  alignment: 'two-sided',
+  messageAggregationTime: 300,
+  enableReadReceipt: false,
+  messageActionList: () => [],
+  filter: null,
+  locateMessage: null,
+  inputToolbarHeight: 0,
+  inputPanelHeight: 0,
+  customCenterChecker: null,
+  customMessageRender: null,
+  multiSelectTitle: '',
+  requestExitMultiSelect: false
+})
+
+const emit = defineEmits<{
+  onMessageListTap: []
+  onMessageTap: [message: any]
+  onMultiSelectModeChange: [isMultiSelectMode: boolean]
+  onExitMultiSelectHandled: []
+}>()
+
+function toUTSJSONObjectOrNull(value: any | null): UTSJSONObject | null {
+  if (value == null) return null
+  const raw: any = toRaw<any>(value)
+  return JSON.parse<UTSJSONObject>(JSON.stringify(raw) ?? '{}') ?? new UTSJSONObject()
+}
+
+function toUTSJSONObject(value: any | null): UTSJSONObject {
+  const raw: any = toRaw<any>(value ?? new UTSJSONObject())
+  return JSON.parse<UTSJSONObject>(JSON.stringify(raw) ?? '{}') ?? new UTSJSONObject()
+}
+
+const navbarHeightPx = ref(0);
+const systemInfo = uni.getSystemInfoSync()
+const isIOSPlatform: boolean = systemInfo.platform === 'ios'
+const isAndroidPlatform: boolean = systemInfo.platform === 'android'
+const isHarmonyPlatform: boolean = systemInfo.platform === 'harmonyos'
+const messageListRef = ref(null)
+const showScrollToBottom = ref(false)
+const refreshing = ref(false)
+const refreshText = ref('下拉加载历史消息')
+const lastScrollTop = ref(0)
+const cellRefs: any[] = []
+const scrollIntoViewID: Ref<string> = ref('')
+const isFirstLoad = ref(true)
+const currentHighlightID = ref('')
+const pendingScrollMessage = ref<any | null>(null)
+const hasLeftChat = ref<boolean>(false)
+let _firstLoadFinalized: boolean = false
+
+const getMsgID = (msg: any | null): string => {
+  if (msg == null) return ''
+  const obj: UTSJSONObject = msg as UTSJSONObject
+  const idRaw: any | null = obj['msgID']
+  return idRaw != null ? `${idRaw}` : ''
+}
+
+const isItemHighlighted = (message: any | null, currentID: string): number => {
+  if (message == null) return 0
+  return getMsgID(message) == currentID ? 1 : 0
+}
+
+const readyCellCount = ref(0)
+
+const timers = new Set<number>()
+
+let _listTransformOnNewMessage: (() => Promise<void>) | null = null
+
+let _handleAudioConvertStreamGrow: ((data: any) => void) | null = null
+
+let _handleScrollToMessageEvent: ((data: any) => void) | null = null
+
+let _handleReactionPremiumRequired: ((data: any) => void) | null = null
+
+let _handleLeaveChat: ((data: any) => void) | null = null
+const premiumDialogVisible = ref<boolean>(false)
+const premiumDialogMessage = ref<string>('')
+
+let _locatingMessageID: string = ''
+
+let _isLocatingMessage: boolean = false
+
+let _pendingFinalizeVisibility: boolean = false
+
+const addTimer = (timer: number): number => {
+  timers.add(timer)
+  return timer
+}
+
+const clearTimer = (timer: number) => {
+  clearTimeout(timer)
+  timers.delete(timer)
+}
+
+const clearAllTimers = () => {
+  timers.forEach(timer => clearTimeout(timer))
+  timers.clear()
+}
+
+const setCellRef = (el: any, index: number) => {
+  if (el == null || index < 0) return
+  while (cellRefs.length <= index) {
+    cellRefs.push(null)
+  }
+  const prev: any | null = cellRefs[index]
+  if (prev !== el) {
+    const isNew: boolean = prev == null
+    cellRefs[index] = el
+    if (isNew) {
+      readyCellCount.value++
+    }
+  }
+}
+
+const buildInitialLoadOption = (locateMessage: any | null): any | null => {
+  if (locateMessage == null) return null
+  const locateMsg: UTSJSONObject | null = toUTSJSONObjectOrNull(locateMessage)
+  if (locateMsg == null) return null
+  const idRaw: any | null = locateMsg['msgID']
+  if (idRaw == null) return null
+  const idStr: string = `${idRaw}`
+  if (idStr.length == 0) return null
+
+  const cursor: UTSJSONObject = new UTSJSONObject()
+  cursor['msgID'] = idStr
+  const seqRaw: any | null = locateMsg['sequence']
+  if (typeof seqRaw === 'number') {
+    cursor['sequence'] = seqRaw
+  }
+  const tsRaw: any | null = locateMsg['timestamp']
+  if (typeof tsRaw === 'number') {
+    cursor['timestamp'] = tsRaw
+  }
+
+  return {
+    cursor: cursor,
+    messageListType: 0,
+    direction: 2,
+    messageTypeList: [] as number[],
+    pageCount: 20
+  }
+}
+
+const { messageList, loadMessages, loadOlderMessages, loadNewerMessages, hasOlderMessages, hasNewerMessages, forwardMessages, deleteMessages, destroyStore } = useMessageListState({
+  conversationID: props.conversationID,
+  initialLoadOption: buildInitialLoadOption(props.locateMessage),
+})
+
+const conversationListState = useConversationListState()
+
+const loadMoreOlderMessage = () => {
+  return loadOlderMessages()
+}
+
+const loadMoreNewerMessage = () => {
+  return loadNewerMessages()
+}
+
+const isMessageInList = (messageID: string): boolean => {
+  if (messageList.value == null || messageList.value.length == 0) {
+    return false
+  }
+  return messageIndexByID.value.has(messageID)
+}
+
+const locateToMessage = async (message: any) => {
+  if (message == null) return
+  const m: UTSJSONObject = toUTSJSONObject(message)
+  const idRaw: any | null = m['msgID']
+  if (idRaw == null) return
+  const idStr: string = `${idRaw}`
+  if (idStr.length == 0) return
+
+  try {
+
+    const cursor: UTSJSONObject = new UTSJSONObject()
+    cursor['msgID'] = idStr
+    const seqRaw: any | null = m['sequence']
+    if (typeof seqRaw === 'number') {
+      cursor['sequence'] = seqRaw
+    }
+    const tsRaw: any | null = m['timestamp']
+    if (typeof tsRaw === 'number') {
+      cursor['timestamp'] = tsRaw
+    }
+    const option: MessageLoadOption = {
+      cursor: cursor,
+      messageListType: 0,
+      direction: 2,
+      messageTypeList: [] as number[],
+      pageCount: 20
+    } as MessageLoadOption
+    await loadMessages(option)
+  } catch (error: any) {
+    console.error('[MessageList] locateToMessage failed:', error)
+  }
+}
+
+type MessageItem = {
+  key: string
+  type: 'divider' | 'message'
+  timestamp?: number
+  message?: any | null
+  showAvatar?: boolean
+  showNickname?: boolean
+}
+
+const messageItems = computed<MessageItem[]>(() => {
+  if (messageList.value == null || messageList.value.length == 0) {
+    return []
+  }
+
+  let filteredMessages: any[]
+  if (props.filter != null) {
+    const customFilter = props.filter
+    filteredMessages = messageList.value.filter((msg: any): boolean => {
+      return customFilter(msg)
+    })
+  } else {
+    filteredMessages = messageList.value.filter((message: any): boolean => {
+      if (message == null) return false
+      const m: UTSJSONObject = toUTSJSONObject(message)
+      return m['status'] !== MessageStatus.DELETED
+    })
+  }
+
+  const items: MessageItem[] = []
+  const aggregationTime = props.messageAggregationTime * 1000
+
+  let prevTimestamp: number | null = null
+  let prevIsNotNull: boolean = false
+
+  filteredMessages.forEach((message: any, index: number) => {
+
+    if (message == null) return
+    const m: UTSJSONObject = toUTSJSONObject(message)
+    const isCenterMessage: boolean = isCenterLayoutMessage(message, props.conversationID, props.customCenterChecker)
+
+    const tsRaw: any | null = m['timestamp']
+    const isCurTsValid: boolean = typeof tsRaw == 'number' && (tsRaw as number) > 0
+    const isPrevTsValid: boolean = prevTimestamp != null
+    const isTimeGap: boolean = isCurTsValid && isPrevTsValid &&
+      ((tsRaw as number) - (prevTimestamp as number)) > aggregationTime
+
+    const showTimeDivider: boolean = index == 0 || (prevIsNotNull && isTimeGap)
+
+    const idRaw: any | null = m['msgID']
+    const idStr: string = idRaw != null ? `${idRaw}` : `idx-${index}`
+
+    if (showTimeDivider) {
+      items.push({
+        key: `divider-${idStr}`,
+        type: 'divider',
+        timestamp: typeof tsRaw == 'number' ? (tsRaw as number) : 0
+      })
+    }
+
+    if (isCenterMessage) {
+      items.push({
+        key: `message-${idStr}`,
+        type: 'message',
+        message: message,
+        showAvatar: false,
+        showNickname: false
+      })
+      prevTimestamp = typeof tsRaw == 'number' ? (tsRaw as number) : null
+      prevIsNotNull = true
+      return
+    }
+
+    const isSelfRaw: any | null = m['isSentBySelf']
+    const isSelf: boolean = isSelfRaw == true
+
+    items.push({
+      key: `message-${idStr}`,
+      type: 'message',
+      message: message,
+      showAvatar: true,
+      showNickname: props.conversationID.startsWith('group_') && !isSelf
+    })
+
+    prevTimestamp = typeof tsRaw == 'number' ? (tsRaw as number) : null
+    prevIsNotNull = true
+  })
+
+  return items
+})
+
+const messageIndexByID = computed<Map<string, number>>((): Map<string, number> => {
+  const map = new Map<string, number>()
+  const items = messageItems.value
+  let msgCount = 0
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    if (item.type === 'message' && item.message != null) {
+      const m: any | null = item.message
+      const id: string = m != null ? getMsgID(m) : ''
+      if (id.length > 0) {
+        map.set(id, i)
+        msgCount++
+      }
+    }
+  }
+  return map
+})
+
+const onPullingDown = (e: any) => {
+  if (refreshing.value) return
+
+  const { pullingDistance, viewHeight } = e
+  if (pullingDistance < viewHeight) {
+    refreshText.value = '下拉加载历史消息'
+    emit('onMessageListTap')
+  } else {
+    refreshText.value = '释放加载历史消息'
+  }
+}
+
+const onRefresh = async (e: any) => {
+  if (refreshing.value) return;
+
+  refreshing.value = true;
+
+  if (!hasOlderMessages.value) {
+    refreshText.value = '没有更多历史消息';
+    let timer: number = 0
+    timer = addTimer(setTimeout(() => {
+      refreshing.value = false
+      const t: number = timer
+      if (t > 0) clearTimer(t)
+    }, 500))
+    return;
+  }
+
+  refreshText.value = '加载中...'
+
+  const firstMessage = messageList.value && messageList.value.length > 0
+    ? messageList.value[0]
+    : null
+
+  if (firstMessage) {
+    pendingScrollMessage.value = firstMessage
+  }
+
+  try {
+    await loadMoreOlderMessage()
+    refreshText.value = '加载完成'
+  } catch (error: any) {
+    refreshText.value = '加载失败'
+    pendingScrollMessage.value = null
+  } finally {
+    let timer: number = 0
+    timer = addTimer(setTimeout(() => {
+      refreshing.value = false
+      const t: number = timer
+      if (t > 0) clearTimer(t)
+    }, 500))
+  }
+}
+
+const onLoadMore = async () => {
+  if (_isLocatingMessage) return
+  if (!hasNewerMessages.value) return
+
+  try {
+    await loadMoreNewerMessage()
+  } catch (error: any) {
+    console.error('[MessageList] loadMoreNewerMessage failed:', error)
+  }
+}
+
+const scrollToKey = (key: string): void => {
+  if (scrollIntoViewID.value !== key) {
+    scrollIntoViewID.value = key
+    return
+  }
+  scrollIntoViewID.value = ''
+  nextTick((): void => {
+    scrollIntoViewID.value = key
+  })
+}
+
+let _highlightClearTimer: number = 0
+const HIGHLIGHT_START_DELAY_ANDROID: number = 150
+const HIGHLIGHT_START_DELAY_ANIMATED: number = 250
+const HIGHLIGHT_START_DELAY_INSTANT: number = 100
+
+const doScrollToMessage = (messageID: string, _animated: boolean | null, _highlight: boolean | null): boolean => {
+  const animated: boolean = _animated == null ? true : _animated
+  const highlight: boolean = _highlight == null ? true : _highlight
+  if (messageItems.value.length == 0) return false
+
+  let targetIndex: number = -1
+  const idxFromMap: number | null = messageIndexByID.value.get(messageID)
+  if (idxFromMap != null) {
+    targetIndex = idxFromMap
+  } else {
+    targetIndex = messageItems.value.findIndex(
+      item => {
+        if (item.type !== 'message') return false
+        return isItemHighlighted(item.message, messageID) > 0
+      }
+    )
+  }
+
+  if (targetIndex == -1) {
+    return false
+  }
+
+  const targetItem = messageItems.value[targetIndex]
+  if (targetItem != null) {
+    scrollToKey(targetItem.key)
+
+    if (highlight) {
+      if (_highlightClearTimer > 0) {
+        clearTimer(_highlightClearTimer)
+        _highlightClearTimer = 0
+      }
+      currentHighlightID.value = ''
+      const startDelay: number = (isAndroidPlatform || isHarmonyPlatform)
+        ? HIGHLIGHT_START_DELAY_ANDROID
+        : (animated ? HIGHLIGHT_START_DELAY_ANIMATED : HIGHLIGHT_START_DELAY_INSTANT)
+      _highlightClearTimer = addTimer(setTimeout(() => {
+        currentHighlightID.value = messageID
+        _highlightClearTimer = addTimer(setTimeout(() => {
+          currentHighlightID.value = ''
+          _highlightClearTimer = 0
+        }, 3000))
+      }, startDelay))
+    }
+    return true
+  }
+  return false
+}
+
+const ANDROID_SCROLL_SETTLE_DELAYS: number[] = [200, 450, 800]
+const LOCATE_SCROLL_START_DELAY: number = isHarmonyPlatform ? 400 : 100
+
+const scrollToMessageWithSettle = (messageID: string, animated: boolean): void => {
+  let highlighted: boolean = doScrollToMessage(messageID, animated, null)
+  if (!isAndroidPlatform && !isHarmonyPlatform) return
+  for (let i = 0; i < ANDROID_SCROLL_SETTLE_DELAYS.length; i++) {
+    let timer: number = 0
+    timer = addTimer(setTimeout(() => {
+      const ok: boolean = doScrollToMessage(messageID, false, !highlighted)
+      if (ok) highlighted = true
+      const t: number = timer
+      if (t > 0) clearTimer(t)
+    }, ANDROID_SCROLL_SETTLE_DELAYS[i] as number))
+  }
+}
+
+const scrollToBottom = (_animated: boolean | null): void => {
+  const animated: boolean = _animated == null ? true : _animated
+  if (messageItems.value.length == 0) return
+  scrollToKey('list-bottom-anchor')
+
+  showScrollToBottom.value = false
+}
+
+const scrollToMessage = async (message: any, _animated: boolean | null): Promise<void> => {
+  const animated: boolean = _animated == null ? true : _animated
+  if (message == null) return
+  const m: UTSJSONObject = toUTSJSONObject(message)
+  const idRaw: any | null = m['msgID']
+  const messageID: string = idRaw != null ? `${idRaw}` : ''
+  if (messageID == null || messageID.length == 0) {
+    return
+  }
+
+  if (!messageIndexByID.value.has(messageID)) {
+    _isLocatingMessage = true
+    await locateToMessage(message)
+
+    await nextTick()
+    let timer: number = 0
+    timer = addTimer(setTimeout(() => {
+      scrollToMessageWithSettle(messageID, animated)
+      const t: number = timer
+      if (t > 0) clearTimer(t)
+      let releaseTimer: number = 0
+      releaseTimer = addTimer(setTimeout(() => {
+        _isLocatingMessage = false
+        const rt: number = releaseTimer
+        if (rt > 0) clearTimer(rt)
+      }, 500))
+    }, LOCATE_SCROLL_START_DELAY))
+    return
+  }
+
+  scrollToMessageWithSettle(messageID, animated)
+}
+
+function finalizeFirstLoad(fromMounted: boolean = false): void {
+  if (_firstLoadFinalized) return
+  _firstLoadFinalized = true
+
+  const locateMsg: UTSJSONObject | null = toUTSJSONObjectOrNull(props.locateMessage)
+  let hasMsgID: boolean = false
+  if (locateMsg != null) {
+    const idRaw: any | null = locateMsg['msgID']
+    if (idRaw != null) {
+      hasMsgID = `${idRaw}`.length > 0
+    }
+  }
+
+  nextTick((): void => {
+    if (hasMsgID) {
+      _pendingFinalizeVisibility = true
+      if (isIOSPlatform || isHarmonyPlatform) {
+        setTimeout(() => {
+          scrollToMessage(locateMsg as UTSJSONObject, false)
+        }, LOCATE_SCROLL_START_DELAY)
+      } else {
+        scrollToMessage(locateMsg as UTSJSONObject, false)
+      }
+    } else {
+      isFirstLoad.value = false
+      if (isIOSPlatform) {
+        setTimeout(() => {
+          scrollToBottom(false)
+        }, 100)
+      } else {
+        scrollToBottom(false)
+      }
+    }
+  })
+}
+
+const handleScroll = (e: any): void => {
+  const eObj: UTSJSONObject = toUTSJSONObject(e)
+
+  const offsetRaw: any | null = eObj['contentOffset']
+  if (offsetRaw != null) {
+    const offset: UTSJSONObject = toUTSJSONObject(offsetRaw)
+    const yRaw: any | null = offset['y']
+    const currentScrollTop: number = typeof yRaw == 'number' ? (yRaw as number) : 0
+    lastScrollTop.value = currentScrollTop
+
+    const contentSizeRaw: any | null = eObj['contentSize']
+    const layoutSizeRaw: any | null = eObj['layoutSize']
+    if (contentSizeRaw != null && layoutSizeRaw != null) {
+      const contentSize: UTSJSONObject = toUTSJSONObject(contentSizeRaw)
+      const layoutSize: UTSJSONObject = toUTSJSONObject(layoutSizeRaw)
+      const chRaw: any | null = contentSize['height']
+      const lhRaw: any | null = layoutSize['height']
+      const contentHeight: number = typeof chRaw == 'number' ? (chRaw as number) : 0
+      const layoutHeight: number = typeof lhRaw == 'number' ? (lhRaw as number) : 0
+      const distanceToBottom: number = contentHeight - currentScrollTop - layoutHeight
+
+      showScrollToBottom.value = distanceToBottom > 200
+    }
+  }
+
+  let isDraggingRaw: any | null = eObj['isDragging']
+  if (isDraggingRaw == null) {
+    const detailRaw: any | null = eObj['detail']
+    if (detailRaw != null) {
+      const detail: UTSJSONObject = toUTSJSONObject(detailRaw)
+      isDraggingRaw = detail['isDragging']
+    }
+  }
+  if (isDraggingRaw == true) {
+    emit('onMessageListTap')
+  }
+}
+
+const handleMessageListTap = () => {
+  emit('onMessageListTap')
+}
+
+const handleMessageTap = (message: any): void => {
+  const callData = parseCallMessageData(message)
+  if (callData != null && props.conversationID.startsWith('c2c_')) {
+    startChatCall(isVideoCall(callData) ? 1 : 0, props.conversationID, null)
+  }
+  emit('onMessageTap', message)
+}
+
+watch(messageList, (newMessages: any[] | null, oldMessages: any[] | null): void => {
+  if (newMessages == null || newMessages.length == 0) return
+
+  if (isFirstLoad.value && newMessages.length > 0) {
+    nextTick((): void => {
+      finalizeFirstLoad(false)
+    })
+    return
+  }
+
+  if (pendingScrollMessage.value != null) {
+    const targetMessage: any | null = pendingScrollMessage.value
+    if (targetMessage == null) return
+    const targetMsgObj: UTSJSONObject = JSON.parse<UTSJSONObject>(JSON.stringify(targetMessage ?? new UTSJSONObject())) ?? new UTSJSONObject()
+    const msgIDRaw: any | null = targetMsgObj['msgID']
+
+    pendingScrollMessage.value = null
+
+    nextTick(() => {
+      let timer: number = 0
+      timer = addTimer(setTimeout(() => {
+        const msgId: string = msgIDRaw != null ? `${msgIDRaw}` : ''
+        doScrollToMessage(msgId, false, false)
+        const t: number = timer
+        if (t > 0) clearTimer(t)
+      }, 600))
+    })
+    return
+  }
+
+  const hasNewMessage = oldMessages == null ||
+    oldMessages.length == 0 ||
+    newMessages.length > oldMessages.length
+
+  if (hasNewMessage) {
+    const lastMessage: any = newMessages[newMessages.length - 1]
+    const lastMsgObj: UTSJSONObject = toUTSJSONObject(lastMessage ?? new UTSJSONObject())
+    const isSelfRaw: any | null = lastMsgObj['isSentBySelf']
+    const isMyMessage: boolean = isSelfRaw == true
+
+    if (!isMyMessage) {
+      conversationListState.clearConversationUnreadCount(props.conversationID)
+    }
+
+    if (isMyMessage || !showScrollToBottom.value) {
+      if (!_isLocatingMessage){
+        nextTick(() => {
+          let timer: number = 0
+          timer = setTimeout(() => {
+            scrollToBottom(null)
+            const t: number = timer
+            if (t > 0) clearTimeout(t)
+          }, 100)
+        })
+      }
+    }
+
+    nextTick(() => {
+      const onNew: (() => Promise<void>) | null = _listTransformOnNewMessage
+      if (onNew != null) {
+        onNew()
+      }
+    });
+  }
+}, { immediate: false })
+
+watch((): UTSJSONObject | null => toUTSJSONObjectOrNull(props.locateMessage), (newMessage: UTSJSONObject | null, _oldMessage: UTSJSONObject | null): void => {
+  const newMsgObj: UTSJSONObject = newMessage ?? new UTSJSONObject()
+  const idRaw: any | null = newMsgObj['msgID']
+  let hasMsgID: boolean = false
+  if (idRaw != null) {
+    hasMsgID = `${idRaw}`.length > 0
+  }
+  if (newMessage != null && hasMsgID && !isFirstLoad.value) {
+    nextTick(() => {
+      scrollToMessage(newMessage, true)
+    })
+  }
+})
+
+onBeforeMount(() => {
+  try {
+    const sysObj = uni.getSystemInfoSync()
+    const nhRaw: any = sysObj.statusBarHeight
+    const nh: number = typeof nhRaw == 'number' ? (nhRaw as number) : 44
+    navbarHeightPx.value = nh + rpxToPx(160);
+  } catch (e: any) {
+    navbarHeightPx.value = 44 + rpxToPx(160);
+  }
+});
+
+onMounted(() => {
+  if (messageList.value != null && messageList.value.length > 0) {
+    nextTick((): void => {
+      finalizeFirstLoad(true)
+    })
+  }
+  const handler: ((data: any) => void) | null = _handleAudioConvertStreamGrow
+  if (handler != null) {
+    uni.$on('audioConvertStreamGrow', handler)
+    uni.$on('messageBoxGrow', handler)
+  }
+  const scrollHandler: ((data: any) => void) | null = _handleScrollToMessageEvent
+  if (scrollHandler != null) {
+    uni.$on('scrollToMessage', scrollHandler)
+  }
+  const premiumHandler: ((data: any) => void) | null = _handleReactionPremiumRequired
+  if (premiumHandler != null) {
+    uni.$on(PREMIUM_REQUIRED_EVENT, premiumHandler)
+  }
+  const leaveHandler: ((data: any) => void) | null = _handleLeaveChat
+  if (leaveHandler != null) {
+    uni.$on(LEAVE_CHAT_EVENT, leaveHandler)
+  }
+})
+
+const handleLeaveChat = (data: any): void => {
+  const dataObj: UTSJSONObject = toUTSJSONObject(data ?? new UTSJSONObject())
+  const cidRaw: any | null = dataObj['conversationID']
+  const cid: string = cidRaw != null ? `${cidRaw}` : ''
+  if (cid.length == 0 || cid != props.conversationID) return
+  hasLeftChat.value = true
+}
+
+_handleLeaveChat = handleLeaveChat
+const handleReactionPremiumRequired = (data: any): void => {
+  premiumDialogMessage.value = `${data}`
+  premiumDialogVisible.value = true
+}
+
+_handleReactionPremiumRequired = handleReactionPremiumRequired
+
+const handleScrollToMessageEvent = (data: any): void => {
+  const dataObj: UTSJSONObject = toUTSJSONObject(data ?? new UTSJSONObject())
+  const msgIDRaw: any | null = dataObj['msgID']
+  const msgID: string = msgIDRaw != null ? `${msgIDRaw}` : ''
+  if (msgID.length == 0) return
+  if (_locatingMessageID == msgID) return
+  _locatingMessageID = msgID
+
+  const cursor: any | null = dataObj['message']
+  const target: UTSJSONObject = cursor != null ? toUTSJSONObject(cursor) : dataObj
+  scrollToMessage(target, true).then((): void => {
+    _locatingMessageID = ''
+  }).catch((e: any | null): void => {
+    console.warn('[MessageList] scrollToMessage failed:', `${e}`)
+    _locatingMessageID = ''
+  })
+}
+
+_handleScrollToMessageEvent = handleScrollToMessageEvent
+
+const handleAudioConvertStreamGrow = (data: any): void => {
+  const dataObj: UTSJSONObject = toUTSJSONObject(data ?? new UTSJSONObject())
+  const msgIDRaw: any | null = dataObj['msgID']
+  const msgID: string = msgIDRaw != null ? `${msgIDRaw}` : ''
+  if (msgID.length == 0) return
+  if (showScrollToBottom.value) return
+
+  const targetIndex = messageItems.value.findIndex(
+    item => {
+      if (item.type !== 'message') return false
+      return isItemHighlighted(item.message, msgID) > 0
+    }
+  )
+  if (targetIndex < 0) return
+
+  const lastIndex = messageItems.value.length - 1
+  if (targetIndex !== lastIndex) return
+
+  setTimeout(() => {
+    const lastItem = messageItems.value[lastIndex]
+    if (lastItem == null) return
+    scrollToKey(lastItem.key)
+  }, 380)
+}
+
+_handleAudioConvertStreamGrow = handleAudioConvertStreamGrow
+
+watch(scrollIntoViewID, (newVal: string, oldVal: string): void => {
+  if (_pendingFinalizeVisibility && newVal.length > 0 && !newVal.startsWith('__')) {
+    _pendingFinalizeVisibility = false
+    isFirstLoad.value = false
+  }
+})
+
+onBeforeUnmount(() => {
+  _isLocatingMessage = false
+  _pendingFinalizeVisibility = false
+  clearAllTimers()
+  conversationListState.clearConversationUnreadCount(props.conversationID)
+  _locatingMessageID = ''
+  const handler: ((data: any) => void) | null = _handleAudioConvertStreamGrow
+  if (handler != null) {
+    uni.$off('audioConvertStreamGrow', handler)
+    uni.$off('messageBoxGrow', handler)
+  }
+  const scrollHandler: ((data: any) => void) | null = _handleScrollToMessageEvent
+  if (scrollHandler != null) {
+    uni.$off('scrollToMessage', scrollHandler)
+  }
+  const premiumHandler: ((data: any) => void) | null = _handleReactionPremiumRequired
+  if (premiumHandler != null) {
+    uni.$off(PREMIUM_REQUIRED_EVENT, premiumHandler)
+  }
+  const leaveHandler: ((data: any) => void) | null = _handleLeaveChat
+  if (leaveHandler != null) {
+    uni.$off(LEAVE_CHAT_EVENT, leaveHandler)
+  }
+  destroyStore()
+})
+
+const getLastMessageCellPosition = async (): Promise<number> => {
+  const lastIndex: number = messageItems.value.length - 1
+  if (lastIndex < 0) return 9999
+  if (lastIndex >= cellRefs.length) return 9999
+  const lastCell = cellRefs[lastIndex]
+  if (lastCell == null) return 9999
+  try {
+    const rect: DOMRect = (lastCell as UniElement).getBoundingClientRect()
+    return rect.bottom
+  } catch (e: any) {
+    return 9999
+  }
+}
+
+const messageListContainerViewRef = ref(null);
+
+const listTransformOptions: UseListTransformOptions = {
+  getInputPanelHeight: (): number => (props.inputPanelHeight ?? 0),
+  getInputToolbarHeight: (): number => (props.inputToolbarHeight ?? 0),
+  getLastMessageBottom: (): Promise<number> => getLastMessageCellPosition(),
+  getMessageCount: (): number => messageItems.value.length,
+  listRef: messageListContainerViewRef,
+  threshold: 10
+}
+const listTransform = useListTransform(listTransformOptions)
+
+_listTransformOnNewMessage = listTransform.onNewMessage
+
+watch((): number | null => props.inputPanelHeight as number | null, async (newHeight: number | null, oldHeight: number | null): Promise<void> => {
+  const isOpening = (oldHeight == null || oldHeight == 0) && newHeight != null && newHeight > 0;
+
+  if (newHeight != null && newHeight > 0) {
+    scrollToBottom(null);
+    await nextTick();
+  }
+
+  listTransform.onPanelHeightChange(isOpening);
+});
+
+const FORWARD_SEPARATE_COUNT_LIMIT: number = 30
+const MERGED_ABSTRACT_MAX_COUNT: number = 4
+const MERGED_TITLE_MAX_SENDER_COUNT: number = 2
+const MERGED_COMPATIBLE_TEXT: string = 'Merged messages'
+const FORWARD_TYPE_SEPARATE: number = 0
+const FORWARD_TYPE_MERGED: number = 1
+const MSG_STATUS_SEND_FAIL: number = 3
+
+const isMultiSelectMode = ref<boolean>(false)
+const selectedMsgIDList = ref<string[]>([])
+const multiDeleteDialogVisible = ref<boolean>(false)
+const multiForwardPickerVisible = ref<boolean>(false)
+const pendingForwardType = ref<number>(FORWARD_TYPE_SEPARATE)
+
+const hasSelection = computed((): boolean => selectedMsgIDList.value.length > 0)
+
+const SELECT_BELOW_ENTRY_HEIGHT_RPX: number = 64
+const listContentHeight = ref<number>(0)
+const listViewportHeight = ref<number>(0)
+const hasScrolledInMultiSelect = ref<boolean>(false)
+const selectBelowEntryTop = computed((): number => navbarHeightPx.value + 8)
+
+const showSelectBelowEntry = computed((): boolean => {
+  if (!isMultiSelectMode.value || !hasScrolledInMultiSelect.value) return false
+  if (listViewportHeight.value <= 0) return false
+  return listContentHeight.value > listViewportHeight.value + 1
+})
+
+const measureListViewport = (): void => {
+  const el: any | null = messageListRef.value
+  if (el == null) return
+  try {
+    const rect: DOMRect = (el as UniElement).getBoundingClientRect()
+    if (rect.height > 0) listViewportHeight.value = rect.height
+  } catch (_e: any) {
+  }
+}
+
+const handleMultiSelectScroll = (e: UniScrollEvent): void => {
+  if (!isMultiSelectMode.value) return
+  hasScrolledInMultiSelect.value = true
+  const h: number = e.detail.scrollHeight
+  if (h > 0 && h != listContentHeight.value) listContentHeight.value = h
+  if (listViewportHeight.value <= 0) measureListViewport()
+}
+
+const isMessageSelected = (message: any | null): boolean => {
+  if (message == null) return false
+  const id: string = getMsgID(message)
+  if (id.length == 0) return false
+  return selectedMsgIDList.value.indexOf(id) >= 0
+}
+
+const getSelectedMessageList = (): any[] => {
+  const selectedIDs: string[] = selectedMsgIDList.value
+  const all: any[] | null = messageList.value
+  if (all == null) return []
+  return all.filter((message: any): boolean => selectedIDs.indexOf(getMsgID(message)) >= 0)
+}
+
+const showMultiSelectToast = (title: string): void => {
+  uni.showToast({ title: title, icon: 'none', duration: 2000 })
+}
+
+const enterMultiSelectMode = (): void => {
+  if (isMultiSelectMode.value) return
+  isMultiSelectMode.value = true
+  hasScrolledInMultiSelect.value = false
+  emit('onMultiSelectModeChange', true)
+}
+
+const exitMultiSelectMode = (): void => {
+  if (!isMultiSelectMode.value) return
+  isMultiSelectMode.value = false
+  selectedMsgIDList.value = []
+  multiDeleteDialogVisible.value = false
+  multiForwardPickerVisible.value = false
+  emit('onMultiSelectModeChange', false)
+}
+
+const addSelected = (msgID: string): void => {
+  if (msgID.length == 0) return
+  if (selectedMsgIDList.value.indexOf(msgID) >= 0) return
+  const next: string[] = selectedMsgIDList.value.slice()
+  next.push(msgID)
+  selectedMsgIDList.value = next
+}
+
+const handleEnterMultiSelect = (message: any): void => {
+  enterMultiSelectMode()
+  if (!isMessageMultiSelectable(message)) return
+  addSelected(getMsgID(message))
+}
+
+const handleExitMultiSelect = (): void => {
+  exitMultiSelectMode()
+}
+
+const handleToggleSelect = (message: any): void => {
+  const msgID: string = getMsgID(message)
+  if (msgID.length == 0) return
+  if (!isMessageMultiSelectable(message)) return
+  if (selectedMsgIDList.value.indexOf(msgID) >= 0) {
+    selectedMsgIDList.value = selectedMsgIDList.value.filter((id: string): boolean => id != msgID)
+  } else {
+    addSelected(msgID)
+  }
+}
+
+const handleSelectBelow = (): void => {
+  const items: MessageItem[] = messageItems.value
+  const total: number = items.length
+  if (total == 0) return
+
+  const boundary: number = selectBelowEntryTop.value + rpxToPx(SELECT_BELOW_ENTRY_HEIGHT_RPX)
+  let startIndex: number = -1
+  for (let i = 0; i < total; i++) {
+    const el: UniElement | null = uni.getElementById(items[i].key)
+    if (el == null) continue
+    const rect: DOMRect = el.getBoundingClientRect()
+    if (rect.height <= 0) continue
+    if (rect.bottom > boundary) {
+      startIndex = i
+      break
+    }
+  }
+  if (startIndex < 0) return
+
+  const ids: string[] = []
+  for (let j = startIndex; j < total; j++) {
+    const item: MessageItem = items[j]
+    if (item.type !== 'message' || item.message == null) continue
+    const msgID: string = getMsgID(item.message)
+    if (msgID.length == 0) continue
+    if (isCenterLayoutMessage(item.message, props.conversationID, props.customCenterChecker)) continue
+    if (!isMessageMultiSelectable(item.message)) continue
+    ids.push(msgID)
+  }
+  if (ids.length == 0) return
+
+  const merged: string[] = selectedMsgIDList.value.slice()
+  for (let k = 0; k < ids.length; k++) {
+    if (merged.indexOf(ids[k]) < 0) merged.push(ids[k])
+  }
+  selectedMsgIDList.value = merged
+}
+
+const validateForward = (selectedList: any[], forwardType: number): boolean => {
+  for (let i = 0; i < selectedList.length; i++) {
+    const m: UTSJSONObject = toUTSJSONObject(selectedList[i])
+    if (m['status'] == MSG_STATUS_SEND_FAIL) {
+      showMultiSelectToast('发送失败的消息不支持转发')
+      return false
+    }
+  }
+  if (forwardType == FORWARD_TYPE_SEPARATE && selectedList.length > FORWARD_SEPARATE_COUNT_LIMIT) {
+    showMultiSelectToast('转发消息过多，暂不支持逐条转发')
+    return false
+  }
+  return true
+}
+
+const startMultiForward = (forwardType: number): void => {
+  if (!hasSelection.value) return
+  if (!validateForward(getSelectedMessageList(), forwardType)) return
+  pendingForwardType.value = forwardType
+  multiForwardPickerVisible.value = true
+}
+
+const handleMultiForwardSeparate = (): void => {
+  startMultiForward(FORWARD_TYPE_SEPARATE)
+}
+
+const handleMultiForwardMerge = (): void => {
+  startMultiForward(FORWARD_TYPE_MERGED)
+}
+
+const handleMultiForwardPickerClose = (): void => {
+  multiForwardPickerVisible.value = false
+}
+
+const readStringField = (obj: UTSJSONObject | null, key: string): string => {
+  if (obj == null) return ''
+  const v: any | null = obj[key]
+  return typeof v == 'string' ? (v as string) : ''
+}
+
+const getSenderObject = (message: UTSJSONObject): UTSJSONObject | null => {
+  const fromRaw: any | null = message['from']
+  return fromRaw != null ? (fromRaw as UTSJSONObject) : null
+}
+
+const getSenderDisplayName = (message: UTSJSONObject): string => {
+  const sender: UTSJSONObject | null = getSenderObject(message)
+  const nickname: string = readStringField(sender, 'nickname')
+  return nickname.length > 0 ? nickname : readStringField(sender, 'userID')
+}
+
+const getMessageAbstractContent = (message: UTSJSONObject): string => {
+  const typeRaw: any | null = message['messageType']
+  const type: number = typeof typeRaw == 'number' ? (typeRaw as number) : 0
+  const payloadRaw: any | null = message['messagePayload']
+  const payload: UTSJSONObject | null = payloadRaw != null ? (payloadRaw as UTSJSONObject) : null
+  if (type == 1) {
+    const text: string = readStringField(payload, 'text')
+    return text.length > 0 ? text : '[文本消息]'
+  }
+  if (type == 2) return '[图片]'
+  if (type == 3) return '[视频]'
+  if (type == 4) return '[语音]'
+  if (type == 5) return '[文件] ' + readStringField(payload, 'fileName')
+  if (type == 6) return '[表情]'
+  if (type == 8) return '[自定义消息]'
+  if (type == 9) return '[聊天记录]'
+  return '[未知消息]'
+}
+
+const buildMergedTitle = (selectedList: any[]): string => {
+  if (props.conversationID.startsWith('group_')) return '群聊的聊天记录'
+
+  const senderNameList: string[] = []
+  const seenUserIDList: string[] = []
+  for (let i = 0; i < selectedList.length; i++) {
+    const m: UTSJSONObject = toUTSJSONObject(selectedList[i])
+    const userID: string = readStringField(getSenderObject(m), 'userID')
+    if (seenUserIDList.indexOf(userID) < 0) {
+      seenUserIDList.push(userID)
+      senderNameList.push(getSenderDisplayName(m))
+    }
+    if (senderNameList.length >= MERGED_TITLE_MAX_SENDER_COUNT) break
+  }
+
+  if (senderNameList.length == MERGED_TITLE_MAX_SENDER_COUNT) {
+    return senderNameList[0] + '和' + senderNameList[1] + '的聊天记录'
+  }
+  if (senderNameList.length == 1) {
+    return senderNameList[0] + '的聊天记录'
+  }
+  return '聊天记录'
+}
+
+const buildMergedForwardInfo = (selectedList: any[]): UTSJSONObject => {
+  const abstractList: string[] = []
+  const max: number = Math.min(selectedList.length, MERGED_ABSTRACT_MAX_COUNT)
+  for (let i = 0; i < max; i++) {
+    const m: UTSJSONObject = toUTSJSONObject(selectedList[i])
+    abstractList.push(getSenderDisplayName(m) + ': ' + getMessageAbstractContent(m))
+  }
+  const info: UTSJSONObject = new UTSJSONObject()
+  info['title'] = buildMergedTitle(selectedList)
+  info['abstractList'] = abstractList
+  info['compatibleText'] = MERGED_COMPATIBLE_TEXT
+  return info
+}
+
+const runMultiForward = async (targetConversationID: string): Promise<void> => {
+  const selectedList: any[] = getSelectedMessageList()
+  if (selectedList.length == 0) return
+
+  const forwardType: number = pendingForwardType.value
+  const forwardOption: UTSJSONObject = new UTSJSONObject()
+  forwardOption['forwardType'] = forwardType
+  if (forwardType == FORWARD_TYPE_MERGED) {
+    forwardOption['mergedForwardInfo'] = buildMergedForwardInfo(selectedList)
+  }
+  try {
+    await forwardMessages(selectedList, forwardOption, targetConversationID)
+    showMultiSelectToast('已转发')
+    exitMultiSelectMode()
+  } catch (error: any) {
+    console.error('[MessageList] multi forwardMessages failed:', `${error}`)
+    showMultiSelectToast('转发失败')
+  }
+}
+
+const handleMultiForwardSelect = (targetConversationID: string): void => {
+  multiForwardPickerVisible.value = false
+  if (targetConversationID.length == 0) return
+  runMultiForward(targetConversationID)
+}
+
+watch((): boolean => props.requestExitMultiSelect, (requested: boolean): void => {
+  if (!requested) return
+  exitMultiSelectMode()
+  emit('onExitMultiSelectHandled')
+})
+
+const handleMultiDelete = (): void => {
+  if (!hasSelection.value) return
+  multiDeleteDialogVisible.value = true
+}
+
+const runMultiDelete = async (): Promise<void> => {
+  const selectedList: any[] = getSelectedMessageList()
+  if (selectedList.length == 0) return
+  try {
+    await deleteMessages(selectedList)
+    exitMultiSelectMode()
+  } catch (error: any) {
+    console.error('[MessageList] multi deleteMessages failed:', `${error}`)
+    showMultiSelectToast('删除失败')
+  }
+}
+
+const confirmMultiDelete = (): void => {
+  runMultiDelete()
+}
+
+defineExpose({
+  scrollToBottom: scrollToBottom,
+  scrollToMessage: scrollToMessage,
+  exitMultiSelect: exitMultiSelectMode,
+})
+</script>
+
+<style>
+.msg-list {
+  flex: 1;
+  position: relative;
+}
+
+.msg-list__scroll {
+  flex: 1;
+  background-color: #F9FAFC;
+}
+
+.msg-list__scroll--hidden {
+  opacity: 0;
+}
+
+.msg-list__refresh {
+  width: 750rpx;
+  align-items: center;
+  justify-content: center;
+  flex-direction: row;
+}
+
+.msg-list__refresh-text {
+  font-size: 28rpx;
+  color: #999999;
+  text-align: center;
+}
+
+.msg-list__refresh-indicator {
+  width: 36rpx;
+  height: 36rpx;
+  margin-left: 12rpx;
+  color: #999999;
+}
+
+.msg-list__scroll-btn {
+  position: absolute;
+  bottom: 30rpx;
+  right: 30rpx;
+  width: 120rpx;
+  height: 80rpx;
+  background-color: #ffffff;
+  border-radius: 40rpx;
+  box-shadow: 0 2rpx 10rpx rgba(0, 0, 0, 0.1);
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+}
+
+.msg-list__scroll-btn-icon {
+  width: 40rpx;
+  height: 40rpx;
+  margin-bottom: 4rpx;
+}
+
+.msg-list__scroll-btn-text {
+  font-size: 20rpx;
+  color: #666;
+}
+
+.msg-list__multi-navbar {
+  z-index: 100;
+}
+
+.msg-list__multi-cancel {
+  width: auto;
+  justify-content: flex-start;
+}
+
+.msg-list__multi-cancel-text {
+  font-size: 32rpx;
+  color: rgba(0, 0, 0, 0.9);
+}
+
+.msg-list__select-below {
+  position: fixed;
+  left: 32rpx;
+  padding: 12rpx 24rpx;
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+  background-color: #FFFFFF;
+  border-radius: 32rpx;
+  border-width: 1rpx;
+  border-style: solid;
+  border-color: #E6E9F0;
+  z-index: 90;
+}
+
+.msg-list__select-below-text {
+  font-size: 24rpx;
+  color: rgba(0, 0, 0, 0.4);
+}
+
+.msg-list__multi-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding: 32rpx 0 60rpx;
+  flex-direction: row;
+  justify-content: space-around;
+  align-items: flex-start;
+  background-color: #F0F2F7;
+  z-index: 100;
+}
+
+.msg-list__multi-item {
+  width: 200rpx;
+  align-items: center;
+}
+
+.msg-list__multi-item--disabled {
+  opacity: 0.4;
+}
+
+.msg-list__multi-icon {
+  width: 80rpx;
+  height: 80rpx;
+}
+
+.msg-list__multi-text {
+  margin-top: 12rpx;
+  font-size: 24rpx;
+  line-height: 32rpx;
+  color: rgba(0, 0, 0, 0.55);
+}
+</style>

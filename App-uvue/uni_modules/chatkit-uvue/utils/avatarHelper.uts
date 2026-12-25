@@ -1,0 +1,85 @@
+
+export const DEFAULT_AVATAR_URL: string = "https://web.sdk.qcloud.com/component/TUIKit/assets/avatar_03.png"
+
+const avatarCache: Map<string, string> = new Map<string, string>()
+
+let _defaultAvatarLocalPath: string = ""
+
+let _defaultAvatarReady: boolean = false
+
+export function getDefaultAvatarPath(): string {
+  return _defaultAvatarLocalPath.length > 0 ? _defaultAvatarLocalPath : ""
+}
+
+export function isDefaultAvatarReady(): boolean {
+  return _defaultAvatarReady
+}
+
+export function downloadAvatar(url: string): Promise<string> {
+  const cached: string | null = avatarCache.get(url)
+  if (cached != null) {
+    return Promise.resolve(cached)
+  }
+  return new Promise<string>((resolve: (value: string) => void) => {
+    uni.downloadFile({
+      url: url,
+      success: (res): void => {
+        if (res.statusCode == 200) {
+          const localPath: string = res.tempFilePath
+          avatarCache.set(url, localPath)
+          resolve(localPath)
+        } else {
+          console.warn('[AvatarHelper] download failed, statusCode:', res.statusCode, url)
+          resolve(getDefaultAvatarPath())
+        }
+      },
+      fail: (err): void => {
+        console.error('[AvatarHelper] download error:', url, err)
+        resolve(getDefaultAvatarPath())
+      }
+    })
+  })
+}
+
+export const defaultAvatarPromise: Promise<string> = downloadAvatar(DEFAULT_AVATAR_URL)
+defaultAvatarPromise.then((localPath: string): void => {
+  _defaultAvatarLocalPath = localPath
+  _defaultAvatarReady = true
+})
+
+export function downloadParticipantAvatars(participants: any[]): Promise<UTSJSONObject> {
+  return new Promise<UTSJSONObject>((resolve: (value: UTSJSONObject) => void) => {
+    if (participants.length == 0) {
+      resolve({} as UTSJSONObject)
+      return
+    }
+    const doDownload = (): void => {
+      const avatarMap: UTSJSONObject = {} as UTSJSONObject
+      const tasks: Promise<void>[] = [] as Promise<void>[]
+      for (let i: number = 0; i < participants.length; i++) {
+        const participant: UTSJSONObject = participants[i] as UTSJSONObject
+        const pid: string = (participant["id"] as string | null) ?? ''
+        const avatarURL: string = (participant["avatarURL"] as string | null) ?? ''
+        if (pid.length > 0 && avatarURL.length > 0) {
+          tasks.push(
+            downloadAvatar(avatarURL).then((localPath: string): void => {
+              avatarMap[pid] = localPath
+            })
+          )
+        } else if (pid.length > 0) {
+          avatarMap[pid] = getDefaultAvatarPath()
+        }
+      }
+      Promise.all(tasks).then((_res): void => {
+        resolve(avatarMap)
+      })
+    }
+    if (!_defaultAvatarReady) {
+      defaultAvatarPromise.then((_path: string): void => {
+        doDownload()
+      })
+    } else {
+      doDownload()
+    }
+  })
+}

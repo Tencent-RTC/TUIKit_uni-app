@@ -1,26 +1,18 @@
 <template>
   <view class="svg-container" :style="containerStyle">
-    <svga-player
+    <tc-live-gift-player
       ref="playerRef"
-      :class="modelValue ? 'svga-player svga-player-visible' : 'svga-player'"
-      @onFinished="handleFinished"
-    ></svga-player>
+      class="player-overlay"
+      @started="handleStarted"
+      @finished="handleFinished"
+      @failed="handleFailed"
+    ></tc-live-gift-player>
   </view>
 </template>
 
 <script setup lang="uts">
-import { ref, computed, onUnmounted, Ref, ComputedRef } from 'vue'
-// #ifdef APP-ANDROID
-import { SvgaPlayerElement } from 'uts.sdk.modules.tuikitAtomicxUvue'
-// #endif
-// #ifndef APP-ANDROID
-type SvgaPlayerElement = {
-  startPlay: (url: string) => void
-  stopPlay: () => void
-}
-// #endif
-import { resolveGiftLocalPath, preloadGiftAnimation } from '../giftService'
-import { toPxText } from '@/uni_modules/livekit-uvue/utils/unit'
+import { ref, computed, watch, onUnmounted, Ref, ComputedRef } from 'vue'
+import { resolveGiftLocalPath, preloadGiftAnimation, giftTypeOf } from '../giftService'
 
 type GiftPlayItem = {
   resourceURL: string
@@ -52,7 +44,7 @@ const START_DELAY_MS = 60
 const NEXT_GIFT_DELAY_MS = 300
 const FINISH_DEBOUNCE_MS = 50
 
-const playerRef = ref<SvgaPlayerElement | null>(null)
+const playerRef = ref<TcLiveGiftPlayerElement | null>(null)
 const localUrl: Ref<string> = ref<string>('')
 const giftQueue: Ref<GiftPlayItem[]> = ref<GiftPlayItem[]>([] as GiftPlayItem[])
 const isPlaying: Ref<boolean> = ref<boolean>(false)
@@ -72,18 +64,26 @@ const playUrl: ComputedRef<string> = computed<string>((): string => {
   return localUrl.value.length > 0 ? localUrl.value : props.url
 })
 
-// 位置调整改父容器而不是 svga-player 本身：父容器是普通 view，inline style 可靠；
-// svga-player 是原生组件，样式支持范围不确定。子节点 bottom: 0 贴的是容器底边，会跟着一起上移。
 const containerStyle: ComputedRef<string> = computed<string>((): string => {
-  // 不播放时收成 0 尺寸并移出屏幕：本节点无条件渲染，整屏 fixed 只靠 pointer-events: none
-  // 在 iOS 上关不掉命中，会吃掉直播间按钮的点击。
   if (!props.modelValue) return 'top: -9999rpx; left: -9999rpx; width: 0rpx; height: 0rpx;'
-  return 'top: 0rpx; left: 0rpx; right: 0rpx; bottom: ' + toPxText(props.bottomPx) + ';'
+  return 'top: 0rpx; left: 0rpx; right: 0rpx; bottom: 0rpx;'
+})
+
+const applyBottomInset = (): void => {
+  const p = playerRef.value
+  if (p != null) p!.updateBottomInset(props.bottomPx)
+}
+
+watch((): number => props.bottomPx, (): void => {
+  if (isPlaying.value) applyBottomInset()
 })
 
 const callStart = (url: string): void => {
+  if (url.length == 0) return
   const p = playerRef.value
-  if (p != null && url.length > 0) p!.startPlay(url)
+  if (p == null) return
+  applyBottomInset()
+  p!.startPlay(url)
 }
 
 const callStop = (): void => {
@@ -178,6 +178,15 @@ function handleFinished(): void {
   }, FINISH_DEBOUNCE_MS)
 }
 
+function handleStarted(): void {
+  console.log('GiftPlayer started')
+}
+
+function handleFailed(message: string): void {
+  console.warn('GiftPlayer failed: ' + message)
+  handleFinished()
+}
+
 playNext = (): void => {
   if (isDestroyed) return
   if (giftQueue.value.length == 0) {
@@ -189,6 +198,11 @@ playNext = (): void => {
   const gift = giftQueue.value[0]
   playingGift.value = gift
   if (gift.resourceURL.length == 0) {
+    finishPlay()
+    return
+  }
+  if (giftTypeOf(gift.resourceURL) == 'UNKNOWN') {
+    console.warn('GiftPlayer skip unknown gift format: ' + gift.resourceURL)
     finishPlay()
     return
   }
@@ -220,45 +234,62 @@ function playGift(resourceURL: string, name: string, giftID: string, isFromSelf:
   if (giftQueue.value.length == 1 && !isPlaying.value) playNext()
 }
 
+function clearAllTimers(): void {
+  clearPlayTimeout()
+  if (finishTimer != -1) {
+    clearTimeout(finishTimer)
+    finishTimer = -1
+  }
+  if (nextTimer != -1) {
+    clearTimeout(nextTimer)
+    nextTimer = -1
+  }
+  if (startTimer != -1) {
+    clearTimeout(startTimer)
+    startTimer = -1
+  }
+}
+
+function reset(): void {
+  playSeq += 1
+  clearAllTimers()
+  isHandlingFinished = false
+  callStop()
+  giftQueue.value = [] as GiftPlayItem[]
+  isPlaying.value = false
+  playingGift.value = null
+  localUrl.value = ''
+  if (props.modelValue) emit('update:modelValue', false)
+}
+
 onUnmounted(() => {
   isDestroyed = true
-  clearPlayTimeout()
-  if (finishTimer != -1) clearTimeout(finishTimer)
-  if (nextTimer != -1) clearTimeout(nextTimer)
-  if (startTimer != -1) clearTimeout(startTimer)
+  clearAllTimers()
   callStop()
   giftQueue.value = [] as GiftPlayItem[]
   isPlaying.value = false
   playingGift.value = null
 })
 
-defineExpose({ playGift })
+defineExpose({ playGift, reset })
 </script>
 
 <style>
-/* bottom 由 containerStyle 覆盖，用于把动画抬到不透明底栏之上。
-   保留 top: 0，使覆盖 bottom 时容器是「底边上移、顶边不动」，动画向上的空间不受影响。 */
 .svg-container {
   position: fixed;
   top: 0;
   left: 0;
   right: 0;
   bottom: 0;
+  z-index: 9000;
   pointer-events: none;
 }
 
-.svga-player {
+.player-overlay {
   position: absolute;
   left: 0;
   top: 0;
-  width: 0;
-  height: 0;
-}
-
-.svga-player-visible {
-  top: 50%;
-  margin-top: -375rpx;
-  width: 750rpx;
-  height: 750rpx;
+  right: 0;
+  bottom: 0;
 }
 </style>

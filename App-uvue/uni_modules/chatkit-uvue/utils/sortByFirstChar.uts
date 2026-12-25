@@ -1,0 +1,198 @@
+type GroupItem<T> = {
+  letter: string
+  friends: T[]
+}
+type SortByFirstCharResult<T> = {
+  sortedList: T[]
+  groupedList: Map<string, T[]>
+  groups: GroupItem<T>[]
+}
+
+import { getChinesePinyinFirstLetter } from './getChinesePinyinFirstLetter';
+
+function strCompare(a: string, b: string): number {
+  if (a < b) return -1
+  if (a > b) return 1
+  return 0
+}
+
+function getFirstChar(str: string): string {
+  if (str.length == 0) return '';
+
+  const firstChar = str.charAt(0);
+
+  if (/\d/.test(firstChar)) {
+    return '0';
+  }
+
+  if (/[a-zA-Z]/.test(firstChar)) {
+    return firstChar.toUpperCase();
+  }
+
+  if (/[\u4e00-\u9fa5]/.test(firstChar)) {
+    const pinyin = getChinesePinyinFirstLetter(firstChar);
+    return pinyin.charAt(0);
+  }
+
+  return 'ZZ';
+}
+
+function getSortPriority(char: string): number {
+  if (/[A-Z]/.test(char)) return 1;
+  if (char == '0') return 2;
+  return 3;
+}
+
+function getGroupKey(firstChar: string): string {
+  if (/[A-Z]/.test(firstChar)) return firstChar;
+  return '#';
+}
+
+function startsWithEnglishLetter(str: string): boolean {
+  return /^[a-zA-Z]/.test(str);
+}
+
+function sortItems<T>(
+  itemList: T[],
+  getDisplayName: (item: T) => string,
+): T[] {
+  const list: T[] = Array.from(itemList ?? ([] as T[])) as T[]
+  return list.sort((a, b) => {
+    const nameA = getDisplayName(a);
+    const nameB = getDisplayName(b);
+
+    const firstCharA = getFirstChar(nameA);
+    const firstCharB = getFirstChar(nameB);
+
+    const priorityA = getSortPriority(firstCharA);
+    const priorityB = getSortPriority(firstCharB);
+
+    if (priorityA !== priorityB) {
+      return priorityA - priorityB;
+    }
+
+    if (firstCharA !== firstCharB) {
+      return strCompare(firstCharA, firstCharB);
+    }
+
+    const isEnglishA = startsWithEnglishLetter(nameA);
+    const isEnglishB = startsWithEnglishLetter(nameB);
+
+    if (isEnglishA !== isEnglishB) {
+      return isEnglishA ? -1 : 1;
+    }
+
+    return strCompare(nameA, nameB);
+  });
+}
+
+function groupItems<T>(
+  sortedList: T[],
+  getDisplayName: (item: T) => string,
+): Map<string, T[]> {
+  return new Map<string, T[]>();
+}
+
+export function sortByFirstChar<T>(
+  list: T[],
+  getDisplayName: (item: T) => string,
+  enableGroup: boolean = true,
+): SortByFirstCharResult<T> {
+  const sortedList = sortItems(list, getDisplayName);
+  const groupedList: Map<string, T[]> = new Map();
+  const groups: GroupItem<T>[] = [];
+  if (enableGroup !== false) {
+    buildGroupArray(sortedList, getDisplayName, groupedList, groups);
+
+    const keysArr: Array<string> = Array.from(groupedList.keys) as Array<string>
+    for (let i = 0; i < keysArr.length; i++) {
+      const groupKey: string = keysArr[i]
+      const groupItemsArr: T[] | null = groupedList.get(groupKey)
+      if (groupItemsArr == null) continue
+      groupItemsArr.sort((a: T, b: T): number => {
+        const nameA = getDisplayName(a);
+        const nameB = getDisplayName(b);
+        const isEnglishA = startsWithEnglishLetter(nameA);
+        const isEnglishB = startsWithEnglishLetter(nameB);
+        if (isEnglishA !== isEnglishB) {
+          return isEnglishA ? -1 : 1;
+        }
+        return strCompare(nameA, nameB);
+      });
+    }
+  }
+  return {
+    sortedList,
+    groupedList,
+    groups,
+  };
+}
+
+function buildGroupArray<T>(
+  sortedList: T[],
+  getDisplayName: (item: T) => string,
+  groupedList: Map<string, T[]>,
+  groups: GroupItem<T>[],
+): void {
+  const safeList: T[] = Array.from(sortedList ?? ([] as T[])) as T[]
+
+  let curLetter: string = ''
+  let curFriends: T[] = []
+
+  for (let i = 0; i < safeList.length; i++) {
+    const item: T = safeList[i] as T
+    const name: string = getDisplayName(item)
+    if (name.length == 0) continue
+    const firstChar = getFirstChar(name)
+    const groupKey = getGroupKey(firstChar)
+
+    if (groupKey != curLetter) {
+      if (curLetter.length > 0 && curFriends.length > 0) {
+        const entry: GroupItem<T> = { letter: curLetter, friends: curFriends }
+        groups.push(entry)
+        appendToMap(groupedList, curLetter, curFriends)
+      }
+      curLetter = groupKey
+      curFriends = [item]
+    } else {
+      curFriends.push(item)
+    }
+  }
+
+  if (curLetter.length > 0 && curFriends.length > 0) {
+    const entry: GroupItem<T> = { letter: curLetter, friends: curFriends }
+    groups.push(entry)
+    appendToMap(groupedList, curLetter, curFriends)
+  }
+
+  groups.sort((a: GroupItem<T>, b: GroupItem<T>): number => {
+    if (a.letter == '#') return 1
+    if (b.letter == '#') return -1
+    return a.letter < b.letter ? -1 : a.letter > b.letter ? 1 : 0
+  })
+
+  for (let i = 0; i < groups.length; i++) {
+    const grp = groups[i]
+    grp.friends.sort((a: T, b: T): number => {
+      const nameA = getDisplayName(a)
+      const nameB = getDisplayName(b)
+      const isEnglishA = startsWithEnglishLetter(nameA)
+      const isEnglishB = startsWithEnglishLetter(nameB)
+      if (isEnglishA !== isEnglishB) {
+        return isEnglishA ? -1 : 1
+      }
+      return strCompare(nameA, nameB)
+    })
+  }
+}
+
+function appendToMap<T>(groupedList: Map<string, T[]>, letter: string, friends: T[]): void {
+  const mapExisting: T[] | null = groupedList.get(letter)
+  if (mapExisting == null) {
+    groupedList.set(letter, friends)
+  } else {
+    for (let k = 0; k < friends.length; k++) {
+      mapExisting.push(friends[k])
+    }
+  }
+}

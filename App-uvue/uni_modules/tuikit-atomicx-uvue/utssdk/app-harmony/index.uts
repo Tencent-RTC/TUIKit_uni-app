@@ -3,6 +3,7 @@ import window from '@ohos.window'
 import display from '@ohos.display'
 import fs from '@ohos.file.fs'
 import abilityAccessCtrl, { Permissions } from '@ohos.abilityAccessCtrl'
+import bundleManager from '@ohos.bundle.bundleManager'
 import { BuilderNode } from '@kit.ArkUI'
 import { startContinuousTask, stopContinuousTask } from './arkts/common/ContinuousTask.ets'
 import { HybridBridge, EngineBridge, SubscriptionToken, RoomStore, DataReport } from '@tencentcloud/atomicxcore'
@@ -59,6 +60,7 @@ import {
   HybridEventListener,
   AtomicApiResultCallback,
   AtomicEventCallback,
+  LivePermissionResultCallback,
 } from '../interface'
 
 export { CallExperimentalAPIOptions, HybridListenerOptions }
@@ -121,6 +123,97 @@ export function requestLivePermissions(callback: (granted: boolean) => void) {
       console.error(`${TAG} requestPermissionsFromUser error:`, JSON.stringify(err))
       callback(false)
     })
+}
+
+// ================= Live 设备权限（单个权限） =================
+
+const LIVE_PERMISSION_CAMERA = 'camera'
+// requestPermissionsFromUser 返回的 authResults：0 已授权，-1 拒绝
+const GRANT_STATUS_GRANTED = 0
+
+function livePermissionNameOf(kind: string): Permissions {
+  return kind == LIVE_PERMISSION_CAMERA ? ('ohos.permission.CAMERA' as Permissions) : ('ohos.permission.MICROPHONE' as Permissions)
+}
+
+/**
+ * 查询单个媒体权限的当前授权态：1 已授权 / 0 未授权 / -1 查询失败（无法判断）。
+ * 走 accessToken 查询，用户在系统设置里中途开关权限能立即反映。
+ */
+export function queryLivePermissionStatus(kind: string): number {
+  try {
+    const info = bundleManager.getBundleInfoForSelfSync(bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION)
+    const atManager = abilityAccessCtrl.createAtManager()
+    const status = atManager.checkAccessTokenSync(info.appInfo.accessTokenId, livePermissionNameOf(kind))
+    return status == abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED ? 1 : 0
+  } catch (e) {
+    console.error(`${TAG} queryLivePermissionStatus failed:`, e)
+    return -1
+  }
+}
+
+class LivePermissionTask {
+  kind: string
+  callback: LivePermissionResultCallback
+
+  constructor(kind: string, callback: LivePermissionResultCallback) {
+    this.kind = kind
+    this.callback = callback
+  }
+}
+
+// 上麦时摄像头与麦克风会同时申请。鸿蒙同一时刻只允许一个系统授权框，
+// 并发调用会互相打断（后一个直接拿到拒绝），因此这里串行执行。
+const livePermissionTasks: LivePermissionTask[] = []
+let isLivePermissionRunning = false
+
+function startNextLivePermission(): void {
+  if (isLivePermissionRunning) return
+  const task = livePermissionTasks.shift()
+  if (task == null) return
+  const current: LivePermissionTask = task!
+  isLivePermissionRunning = true
+  const finish = (result: number): void => {
+    isLivePermissionRunning = false
+    current.callback(result)
+    startNextLivePermission()
+  }
+  const ctx = UTSHarmony.getUIAbilityContext()
+  if (ctx == null) {
+    console.error(`${TAG} requestLivePermission: UIAbilityContext is null`)
+    finish(0)
+    return
+  }
+  const atManager = abilityAccessCtrl.createAtManager()
+  atManager.requestPermissionsFromUser(ctx as common.UIAbilityContext, [livePermissionNameOf(current.kind)])
+    .then((result) => {
+      const authResults: Array<number> = result.authResults
+      const status = authResults.length > 0 ? authResults[0] : -1
+      if (status == GRANT_STATUS_GRANTED) {
+        finish(1)
+        return
+      }
+      // dialogShownResults：本次是否真的弹了系统框；没弹说明已被拒绝且不再询问，只能去系统设置开
+      let dialogShown = true
+      try {
+        const shownResults = result.dialogShownResults
+        if (shownResults != null && shownResults!.length > 0) dialogShown = shownResults![0]
+      } catch (e) {
+      }
+      finish(dialogShown ? 0 : -1)
+    })
+    .catch((err: object | null) => {
+      console.error(`${TAG} requestLivePermission error:`, JSON.stringify(err))
+      finish(0)
+    })
+}
+
+/**
+ * 申请单个媒体权限，语义与 Android 的 ensureMediaPermission 对齐：
+ * 1 已授权（已授权时系统不会弹框）/ 0 本次拒绝（系统框刚弹过）/ -1 已被拒绝且系统不再弹框，只能去设置里开。
+ */
+export function requestLivePermission(kind: string, callback: LivePermissionResultCallback) {
+  livePermissionTasks.push(new LivePermissionTask(kind, callback))
+  startNextLivePermission()
 }
 
 export function hybirdCallExperimentalAPI(options: CallExperimentalAPIOptions) {
@@ -466,6 +559,11 @@ export function initCallEngine(sdkAppID: number, userID: string, userSig: string
   console.log(`${TAG} initCallEngine delegated sdkAppID=${sdkAppID} userID=${userID} sigReady=${userSig.length > 0}`)
 }
 
+/** 鸿蒙侧 atomicxcore 暂无 setCertificateID 入口，先提供空实现对齐三端契约。 */
+export function setCertificateID(configJSON: string) {
+  console.log(`${TAG} setCertificateID not supported on harmony`)
+}
+
 export function setVirtualBackground(enable: boolean) {
   const level = enable ? 3 : 0
   const jsonStr = JSON.stringify({ api: 'setBlurBackground', params: { level: level } })
@@ -484,19 +582,28 @@ export function enableMultiDeviceAbility(enable: boolean) {
   console.warn(`${TAG} enableMultiDeviceAbility not implemented yet, enable=`, enable)
 }
 
-export function showAlbumPicker(configJSON: string, themeJSON: string, sessionId: string,
-  onPickConfirm: (jsonStr: string) => void, onMediaProcessing: (jsonStr: string) => void,
-  onMediaProcessed: () => void, onCancel: () => void): void {
-  console.warn(`${TAG} showAlbumPicker not implemented yet, sessionId=`, sessionId)
-  onCancel()
+export function showAlbumPicker(configJSON : string, themeJSON : string, sessionId : string,
+	onPickConfirm : (jsonStr : string) => void, onMediaProcessing : (jsonStr : string) => void,
+	onMediaProcessed : () => void, onCancel : () => void) : void {
+  console.warn(`${TAG} showAlbumPicker is not supported on HarmonyOS yet`);
+	onCancel();
 }
 
-export function pickSingleImageFromAlbum(
-  onSuccess: (tempFilePath: string) => void,
-  onCancel: () => void
-): void {
-  console.warn(`${TAG} pickSingleImageFromAlbum not implemented yet`)
-  onCancel()
+export function pickSingleImageFromAlbum(onSuccess : (tempFilePath : string) => void, onCancel : () => void) : void {
+	uni.chooseImage({
+		count: 1,
+		success: (res) => {
+			const paths = res.tempFilePaths as string[];
+			if (paths.length > 0) {
+				onSuccess(paths[0]);
+			} else {
+				onCancel();
+			}
+		},
+		fail: () => {
+			onCancel();
+		}
+	});
 }
 
 export function fetchLogFileList(): string {
@@ -646,7 +753,7 @@ type LiveCoreViewParams = {
  */
 export class LiveCoreView {
   private $element: UniNativeViewElement
-  private view: AtomicLiveView = new AtomicLiveView()
+  private view: AtomicLiveView = new AtomicLiveView((): common.Context | undefined => provideContext())
   private builder: BuilderNode<[LiveCoreViewParams]> | null = null
   private params: LiveCoreViewParams
 
@@ -670,6 +777,7 @@ export class LiveCoreView {
       }
       if (viewType == VIEW_TYPE_PUSH) {
         this.view.bindPusher()
+        this.view.bindLiveID(liveID)
       } else if (viewType == VIEW_TYPE_PLAY) {
         this.view.startPlay(liveID)
       }

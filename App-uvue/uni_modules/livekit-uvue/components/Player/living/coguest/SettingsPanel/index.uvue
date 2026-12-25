@@ -12,7 +12,7 @@
     @overlayTap="handleOverlayTap"
   >
     <view class="settings-back" @click="handleBack">
-      <image class="settings-back-icon" src="/uni_modules/livekit-uvue/static/co-mic-back.png" mode="aspectFit" />
+      <image :key="imageKey('back')" class="settings-back-icon" src="/uni_modules/livekit-uvue/static/co-mic-back.png" mode="aspectFit" />
     </view>
     <view class="settings-content">
     <view class="settings-heading">
@@ -20,23 +20,29 @@
       <text class="settings-subtitle">{{ tt('adjust_subtitle') }}</text>
     </view>
     <view v-if="isPreviewShown" class="local-preview">
+      <!-- #ifdef APP-HARMONY -->
+      <camera-test-view
+        v-if="isPreviewReady && isPreviewMounted"
+        class="local-preview-camera"
+        :viewID="PREVIEW_VIEW_ID"
+        :cornerRadius="20"
+      />
+      <!-- #endif -->
       <!-- #ifndef APP-HARMONY -->
       <camera-test-view v-if="isPreviewReady" class="local-preview-camera" :viewID="PREVIEW_VIEW_ID" :cornerRadius="20" />
-      <!-- #endif -->
-      <!-- #ifdef APP-HARMONY -->
-      <view v-if="isPreviewReady" class="local-preview-camera"></view>
       <!-- #endif -->
     </view>
     <view class="settings-actions">
       <view class="settings-action" @click="handleOpenBeauty">
         <view class="cap-icon">
-          <image class="cap-icon-img" src="/uni_modules/livekit-uvue/static/co-mic-beauty.png" mode="aspectFit" />
+          <image :key="imageKey('beauty')" class="cap-icon-img" src="/uni_modules/livekit-uvue/static/co-mic-beauty.png" mode="aspectFit" />
         </view>
         <text class="cap-label">{{ tt('beautify') }}</text>
       </view>
       <view class="settings-action" :style="isFrontCamera ? '' : 'opacity: 0.4;'" @click="handleToggleMirror">
         <view class="cap-icon">
           <image
+            :key="imageKey('mirror')"
             class="cap-icon-img"
             :style="{ transform: isMirrorOn ? 'scaleX(1)' : 'scaleX(-1)' }"
             :src="MIRROR_ICON"
@@ -47,7 +53,7 @@
       </view>
       <view class="settings-action" @click="handleFlipCamera">
         <view class="cap-icon">
-          <image class="cap-icon-img" src="/uni_modules/livekit-uvue/static/co-mic-flip.png" mode="aspectFit" />
+          <image :key="imageKey('flip')" class="cap-icon-img" src="/uni_modules/livekit-uvue/static/co-mic-flip.png" mode="aspectFit" />
         </view>
         <text class="cap-label">{{ tt('flip_camera') }}</text>
       </view>
@@ -77,6 +83,7 @@ import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/L
 import { MirrorType, OpenLocalCameraOptions, StartCameraTestOptions, SwitchCameraOptions, SwitchMirrorOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/device'
 import { ensureMediaPermission } from '@/uni_modules/tuikit-atomicx-uvue/utils/permission'
 import { zhCN, en } from '@/uni_modules/livekit-uvue/components/Common/Coguest/locales/index'
+import { useImageKey } from '@/uni_modules/livekit-uvue/utils/liveUtils'
 
 const localeMessages: Map<string, Map<string, string>> = new Map<string, Map<string, string>>()
 localeMessages.set('zh-CN', zhCN)
@@ -84,6 +91,8 @@ localeMessages.set('zh-Hans', zhCN)
 localeMessages.set('zh', zhCN)
 localeMessages.set('en', en)
 registerComponentLocale(localeMessages)
+
+const imageKey = useImageKey('coguest-player-settings')
 
 const props = withDefaults(
   defineProps<{
@@ -132,6 +141,10 @@ const isVisible = computed<boolean>((): boolean => props.visible)
 const isMirrorOn = computed<boolean>((): boolean => localMirrorType.value == MirrorType.AUTO || localMirrorType.value == MirrorType.ENABLE)
 const isPreviewShown: Ref<boolean> = ref<boolean>(true)
 const isPreviewReady: Ref<boolean> = ref<boolean>(true)
+// #ifdef APP-HARMONY
+
+const isPreviewMounted: Ref<boolean> = ref<boolean>(false)
+// #endif
 const isBeautyVisible: Ref<boolean> = ref<boolean>(false)
 const settingsHeight = computed<number>((): number => (isPreviewShown.value ? PREVIEW_HEIGHT : ADJUST_HEIGHT))
 
@@ -208,7 +221,16 @@ const openSettings = (): void => {
   switchCamera({ isFront: true } as SwitchCameraOptions)
   switchMirror({ mirrorType: MirrorType.ENABLE } as SwitchMirrorOptions)
   startTimer = setTimeout(() => {
-    if (isVisible.value) startPreview()
+    if (!isVisible.value) return
+    // #ifdef APP-HARMONY
+    isPreviewMounted.value = true
+    nextTick(() => {
+      startPreview()
+    })
+    // #endif
+    // #ifndef APP-HARMONY
+    startPreview()
+    // #endif
   }, PREVIEW_START_DELAY_MS)
 }
 
@@ -224,6 +246,9 @@ const closeSettings = (): void => {
   previewRetryCount = 0
   isBeautyVisible.value = false
   if (isPreviewShown.value) stopCameraTest()
+  // #ifdef APP-HARMONY
+  isPreviewMounted.value = false
+  // #endif
 }
 
 const rebuildPreview = (): void => {

@@ -1,5 +1,5 @@
 import { useMessageInputState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageInputState'
-import { MessageInfo, MessageStatus, MessageType } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/message'
+import { SendMessagePayload } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/message'
 import { parseJsonObject } from '@/uni_modules/tuikit-atomicx-uvue/utils/roomParsers'
 
 export const EDU_CLASS_EVENT_ID: string = 'edu_class_event'
@@ -17,11 +17,36 @@ export function buildConversationID(roomID: string): string {
   return 'group_' + roomID
 }
 
-export function parseEnvelope(message: MessageInfo): CustomEnvelope | null {
-  if (message.messageType != MessageType.CUSTOM) {
+export const MESSAGE_TYPE_TEXT: number = 1
+export const MESSAGE_TYPE_TIPS: number = 7
+export const MESSAGE_TYPE_CUSTOM: number = 8
+export const MESSAGE_STATUS_SEND_SUCCESS: number = 2
+export const MESSAGE_STATUS_SEND_FAILED: number = 3
+export const MESSAGE_STATUS_VIOLATION: number = 7
+export const MESSAGE_STATUS_REVOKED: number = 4
+export const MESSAGE_STATUS_DELETED: number = 5
+
+export function toJsonObject(value: any | null): UTSJSONObject {
+  if (value == null) {
+    return new UTSJSONObject()
+  }
+  return JSON.parse<UTSJSONObject>(JSON.stringify(value)) ?? new UTSJSONObject()
+}
+
+export function readNumber(source: UTSJSONObject, key: string): number {
+  return source.getNumber(key) ?? 0
+}
+
+export function parseEnvelope(message: any | null): CustomEnvelope | null {
+  const item: UTSJSONObject = toJsonObject(message)
+  if (readNumber(item, 'messageType') != MESSAGE_TYPE_CUSTOM) {
     return null
   }
-  const raw: UTSJSONObject | null = parseJsonObject(message.customData)
+  const payload: UTSJSONObject | null = item.getJSON('messagePayload')
+  if (payload == null) {
+    return null
+  }
+  const raw: UTSJSONObject | null = parseJsonObject(payload!.getString('customData') ?? '')
   if (raw == null) {
     return null
   }
@@ -38,13 +63,13 @@ export function parseEnvelope(message: MessageInfo): CustomEnvelope | null {
   } as CustomEnvelope
 }
 
-export function isDelivered(message: MessageInfo): boolean {
-  return message.status == MessageStatus.SEND_SUCCESS
+export function isDelivered(message: any | null): boolean {
+  return readNumber(toJsonObject(message), 'status') == MESSAGE_STATUS_SEND_SUCCESS
 }
 
-export function findLatestProtocolEvent(list: MessageInfo[], businessID: string, events: string[]): CustomEnvelope | null {
+export function findLatestProtocolEvent(list: any[], businessID: string, events: string[]): CustomEnvelope | null {
   for (let index = list.length - 1; index >= 0; index--) {
-    const message: MessageInfo = list[index]
+    const message: any = list[index]
     if (!isDelivered(message)) {
       continue
     }
@@ -64,5 +89,10 @@ export function sendProtocolMessage(roomID: string, businessID: string, event: s
   }
   const envelope: UTSJSONObject = { businessID: businessID, event: event, data: data } as UTSJSONObject
   const text: string = JSON.stringify(envelope) ?? '{}'
-  return useMessageInputState(buildConversationID(roomID)).sendCustom(text, '')
+  const input = useMessageInputState({ conversationID: buildConversationID(roomID) })
+  if (input == null) {
+    return Promise.reject(new Error('conversationID is required'))
+  }
+  const payload: SendMessagePayload = { type: 'custom', customData: text }
+  return input!.sendMessage(payload, null)
 }

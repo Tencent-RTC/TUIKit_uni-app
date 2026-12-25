@@ -617,3 +617,6 @@ H5 的 `MicButtonMobile.vue:41` 虽然也读 `microphoneStatus`，但 web adapte
 3. 真机联调：课堂视频（摄像头流、屏幕流）、课前预览。重点确认原生 `RoomParticipantStore` 里能拿到老师，以及 `startCameraTest` 能出画面。
 4. 横竖屏各截一张检测页、课前页、详情页，与设计稿逐项对比（刘海屏安全区也要看）。
 5. 确认学生人数是否应排除老师，确认预约课程事件日志。
+
+- 1v6 画面宫格：classroomMeta 增模式判断；classroomState 席位数组；eduLayout 增 1v6 竖屏/横屏布局；EduStage 遍历 railStudents。未编译、未真机验证。
+- 消息操作：chatSource 增 deleteText（按 msgID 取原始消息调 deleteMessages）；chatState 增 remove；EduChatPanel 长按菜单与 unreadIDs 未读对账；chatRows 增 collectUnreadIDs。未编译、未真机验证。
