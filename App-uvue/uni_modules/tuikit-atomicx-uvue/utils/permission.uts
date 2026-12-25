@@ -12,6 +12,10 @@
 import Activity from 'android.app.Activity'
 // #endif
 
+// #ifdef APP-HARMONY
+import { queryLivePermissionStatus, requestLivePermission } from '@/uni_modules/tuikit-atomicx-uvue'
+// #endif
+
 // #ifdef APP-ANDROID
 // uni-app x Android 每个页面是独立 Activity，UTSAndroid.getUniActivity() 只在 Activity onResume 时更新：
 // 新页面 onMounted 时自身 Activity 尚未 resume（可能尚未创建），getUniActivity() 仍是上一页，
@@ -200,11 +204,11 @@ export function requestAndroidPermission(permissionID: string): Promise<number> 
   })
 }
 
-/**
- * 媒体权限是否被明确拒绝（camera / microphone）。
- * 读 uni.getAppAuthorizeSetting() 的授权态，'denied' 视为拒绝；取值异常放行（返回 false）。
- */
 export function isMediaPermissionDenied(kind: string): boolean {
+  // #ifdef APP-HARMONY
+  return queryLivePermissionStatus(kind) == 0
+  // #endif
+  // #ifndef APP-HARMONY
   try {
     const setting = uni.getAppAuthorizeSetting()
     const value = kind == 'camera' ? setting.cameraAuthorized : setting.microphoneAuthorized
@@ -212,6 +216,7 @@ export function isMediaPermissionDenied(kind: string): boolean {
   } catch (e) {
     return false
   }
+  // #endif
 }
 
 export function ensureAndroidPermission(permissionID: string): Promise<number> {
@@ -257,8 +262,17 @@ let isAuthorizeSettingDeniedReliable = true
 isAuthorizeSettingDeniedReliable = false
 // #endif
 
-/** 读权限态：Android 用系统权限请求的结果，其余平台读系统授权态。 */
 export function getDevicePermission(device: string): DevicePermission {
+  // #ifdef APP-HARMONY
+  if (queryLivePermissionStatus(device) == 1) {
+    grantedDevices.add(device)
+    return 'granted'
+  }
+  grantedDevices.delete(device)
+  if (pendingPermanentDenial.has(device)) return 'undetermined'
+  return (devicePermissionResults.get(device) ?? 0) == -1 ? 'denied' : 'undetermined'
+  // #endif
+  // #ifndef APP-HARMONY
   const setting = uni.getAppAuthorizeSetting()
   const status = device == 'microphone' ? setting.microphoneAuthorized : setting.cameraAuthorized
   if (status == 'authorized') grantedDevices.add(device)
@@ -269,6 +283,7 @@ export function getDevicePermission(device: string): DevicePermission {
     return result == -1 ? 'denied' : 'undetermined'
   }
   return status == 'denied' ? 'denied' : 'undetermined'
+  // #endif
 }
 
 /** 记录系统权限请求结果：1 同意 / 0 本次拒绝 / -1 永久拒绝。 */
@@ -327,11 +342,23 @@ export function ensureMediaPermission(kind: string): Promise<number> {
     return result
   })
   // #endif
+  // #ifdef APP-HARMONY
+  if (queryLivePermissionStatus(kind) == 1) {
+    recordPermissionResult(kind, 1)
+    return Promise.resolve(1)
+  }
+  return new Promise<number>((resolve, _reject) => {
+    requestLivePermission(kind, (result: number) => {
+      recordPermissionResult(kind, result)
+      resolve(result)
+    })
+  })
+  // #endif
   // #ifdef APP-IOS
   if (kind == 'camera' && isMediaPermissionDenied(kind)) return Promise.resolve(-1)
   return Promise.resolve(1)
   // #endif
-  // #ifndef APP-ANDROID || APP-IOS
+  // #ifndef APP-ANDROID || APP-IOS || APP-HARMONY
   return Promise.resolve(1)
   // #endif
 }

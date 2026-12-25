@@ -1,0 +1,412 @@
+<template>
+  <view class="group-management">
+    <view class="navbar" :style="{ paddingTop: statusBarHeight + 'px' }">
+      <view class="navbar__content">
+        <view class="navbar__back" @tap="handleBack">
+          <image class="navbar__back-icon" :src="arrowLeftIcon" />
+        </view>
+        <text class="navbar__title">群管理</text>
+        <view class="navbar__placeholder"></view>
+      </view>
+    </view>
+
+    <scroll-view class="content" scroll-y="true">
+      <view class="member-section">
+        <view class="member-section__header" @tap="handleMemberListClick">
+          <text class="member-section__label">群管理员</text>
+          <view class="member-section__right">
+            <text class="member-section__count">{{ adminAndOwnerMembers.length }}人</text>
+            <image class="member-section__arrow" :src="arrowRightIcon" />
+          </view>
+        </view>
+        <MemberAvatarList
+          :members="adminAndOwnerMembers"
+          :maxDisplay="5"
+          :showAddButton="canPromoteAdmin"
+          :showRemoveButton="canDemoteAdmin"
+          :showName="true"
+          @add="handlePromoteAdmin"
+          @remove="handleDemoteAdmin"
+          @member-click="handleMemberClick"
+        />
+      </view>
+
+      <view class="section-gap"></view>
+
+      <view class="mute-all-section">
+        <SettingRowToggle
+          label="全员禁言"
+          :modelValue="isAllMuted"
+          :disabled="!canMuteAllMembers"
+          @change="handleMuteAllChange"
+        />
+      </view>
+      <text class="mute-all-section__desc">开启后，只允许群主和管理员发言</text>
+
+      <view v-if="canMuteMember && !isAllMuted" class="mute-member-section">
+        <view class="mute-member-section__header">
+          <text class="mute-member-section__label">单独禁言</text>
+        </view>
+        <MemberAvatarList
+          :members="mutedMembers"
+          :maxDisplay="500"
+          :showAddButton="true"
+          :showRemoveButton="mutedMembers.length > 0"
+          :showName="true"
+          @add="handleAddMuteMember"
+          @remove="handleRemoveMuteMember"
+          @member-click="handleMutedMemberClick"
+        />
+      </view>
+    </scroll-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+
+import { ref, computed, onMounted, onUnmounted } from 'vue'
+import MemberAvatarList from './components/MemberAvatarList.uvue'
+import SettingRowToggle from './components/SettingRowToggle.uvue'
+import { useGroupMemberState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/GroupMemberState'
+import { useGroupState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/GroupState'
+import { GroupMemberRole, GroupMemberFilterRole, GroupType, type GroupInfo } from '../../../tuikit-atomicx-uvue/types/chat/group.uts'
+import { hasPermission, GroupPermission } from './utils/groupPermission.uts'
+import arrowRightIcon from '../../static/assets/chat-setting/nvue_arrow-right.png'
+import arrowLeftIcon from '../../static/assets/navbar/nvue_arrow-left.png'
+
+type Props = {
+	conversationID: string
+}
+
+const props = defineProps<Props>()
+
+const groupID: string = props.conversationID.startsWith('group_') ? props.conversationID.replace('group_', '') : ''
+
+const groupMemberState = useGroupMemberState({
+	groupID: groupID,
+})
+const allMembers = groupMemberState.memberList
+const muteMember = groupMemberState.muteMember
+const fetchAllMembers = groupMemberState.loadMembers
+
+const { getGroupInfo, muteAllMembers } = useGroupState()
+
+const groupInfo = ref<any | null>(null)
+
+const toGroupType = (v: any | null): GroupType => {
+  if (v != null && typeof v == 'string') {
+    if (v == 'Work') return GroupType.WORK
+    if (v == 'Public') return GroupType.PUBLIC
+    if (v == 'Meeting') return GroupType.MEETING
+    if (v == 'AVChatRoom') return GroupType.AV_CHAT_ROOM
+    if (v == 'Community') return GroupType.COMMUNITY
+  }
+  return GroupType.WORK
+}
+const groupType = computed((): GroupType => {
+	const gi = groupInfo.value
+	if (gi == null) return GroupType.WORK
+	const giObj: UTSJSONObject = gi as UTSJSONObject
+	const v: any | null = giObj['groupType']
+	return toGroupType(v)
+})
+const isAllMuted = computed((): boolean => {
+	const gi = groupInfo.value
+	if (gi == null) return false
+	const giObj: UTSJSONObject = gi as UTSJSONObject
+	return giObj['isAllMuted'] == true
+})
+const toMemberRole = (n: number): GroupMemberRole => {
+  if (n == 0) return GroupMemberRole.UNDEFINED
+  if (n == 200) return GroupMemberRole.MEMBER
+  if (n == 300) return GroupMemberRole.ADMIN
+  if (n == 400) return GroupMemberRole.OWNER
+  return GroupMemberRole.MEMBER
+}
+const selfRole = computed((): GroupMemberRole => {
+	const gi = groupInfo.value
+	if (gi == null) return GroupMemberRole.MEMBER
+	const giObj: UTSJSONObject = gi as UTSJSONObject
+	const v: any | null = giObj['selfRole']
+	const n: number = typeof v == 'number' ? v as number : 200
+	return toMemberRole(n)
+})
+const memberCount = computed((): number => {
+	const gi = groupInfo.value
+	if (gi == null) return 0
+	const giObj: UTSJSONObject = gi as UTSJSONObject
+	const v: any | null = giObj['memberCount']
+	return typeof v == 'number' ? v as number : 0
+})
+
+const statusBarHeight = ref<number>(44)
+
+const memberRoleValue = (role: GroupMemberRole): number => {
+  if (role == GroupMemberRole.UNDEFINED) return 0
+  if (role == GroupMemberRole.MEMBER) return 200
+  if (role == GroupMemberRole.ADMIN) return 300
+  if (role == GroupMemberRole.OWNER) return 400
+  return 200
+}
+
+const canPromoteAdmin = computed((): boolean => {
+	return memberRoleValue(selfRole.value) == 400
+})
+
+const canDemoteAdmin = computed((): boolean => {
+	return memberRoleValue(selfRole.value) == 400
+})
+
+const toFilterRole = (role: GroupMemberRole): GroupMemberFilterRole => {
+  if (role == GroupMemberRole.UNDEFINED) return GroupMemberFilterRole.ALL
+  if (role == GroupMemberRole.MEMBER) return GroupMemberFilterRole.MEMBER
+  if (role == GroupMemberRole.ADMIN) return GroupMemberFilterRole.ADMIN
+  if (role == GroupMemberRole.OWNER) return GroupMemberFilterRole.OWNER
+  return GroupMemberFilterRole.ALL
+}
+const canMuteMember = computed((): boolean => {
+	return hasPermission(groupType.value, toFilterRole(selfRole.value), GroupPermission.MUTE_MEMBER)
+})
+
+const canMuteAllMembers = computed((): boolean => {
+	return hasPermission(groupType.value, toFilterRole(selfRole.value), GroupPermission.MUTE_ALL_MEMBERS)
+})
+
+const adminAndOwnerMembers = computed((): any[] => {
+	const seenUserIDs: Set<string> = new Set()
+	const out: any[] = []
+	for (let i: number = 0; i < allMembers.value.length; i++) {
+		const m: any = allMembers.value[i] as any
+		if (m == null) continue
+		const mObj: UTSJSONObject = m as UTSJSONObject
+		const uidRaw: any | null = mObj['userID']
+		const uid: string = typeof uidRaw === 'string' ? uidRaw as string : ''
+		if (uid.length === 0 || seenUserIDs.has(uid)) continue
+		const roleRaw: any | null = mObj['role']
+		const r: number = typeof roleRaw === 'number' ? roleRaw as number : 0
+		if (r == 400 || r == 300) {
+			seenUserIDs.add(uid)
+			out.push(m)
+		}
+	}
+	return out
+})
+
+const mutedMembers = computed((): any[] => {
+	const now: number = Date.now() / 1000
+	return (allMembers.value ?? []).filter((member: any): boolean => {
+		const mObj: UTSJSONObject = member as UTSJSONObject
+		const muteRaw: any | null = mObj['muteUntil']
+		const muteNum: number = typeof muteRaw === 'number' ? muteRaw as number : 0
+		return muteNum > now
+	})
+})
+
+async function loadGroupInfo(): Promise<void> {
+	if (groupID.length == 0) return
+	try {
+		const info = await getGroupInfo(groupID)
+		if (info != null) {
+			groupInfo.value = info
+		}
+	} catch (error: any) {
+		console.error('[GroupManagement] Failed to fetch group info:', `${error}`)
+	}
+}
+
+onMounted((): void => {
+	const systemInfo = uni.getSystemInfoSync()
+	const sb = systemInfo.statusBarHeight
+	statusBarHeight.value = typeof sb == 'number' ? sb : 44
+
+	loadGroupInfo()
+	fetchAllMembers([0])
+})
+
+const handleBack = (): void => {
+	uni.navigateBack()
+}
+
+const handleMemberListClick = (): void => {
+	uni.navigateTo({
+		url: `/pages/chat/groupMemberList/index?conversationID=${props.conversationID}&hideMember=true`,
+	})
+}
+
+const handlePromoteAdmin = (): void => {
+	uni.navigateTo({
+		url: `/pages/chat/userPicker/userPicker?businessType=${5}&conversationID=${props.conversationID}`,
+	})
+}
+
+const handleDemoteAdmin = (): void => {
+	uni.navigateTo({
+		url: `/pages/chat/userPicker/userPicker?businessType=${6}&conversationID=${props.conversationID}`,
+	})
+}
+
+const handleMemberClick = (member: any): void => {
+	const mObj: UTSJSONObject = member as UTSJSONObject
+	const _uidRaw: any | null = mObj['userID']
+}
+
+const handleMuteAllChange = (value: boolean): void => {
+	muteAllMembers(groupID, value).then((): void => {
+		loadGroupInfo()
+	})
+}
+
+const handleAddMuteMember = (): void => {
+	uni.navigateTo({
+		url: `/pages/chat/userPicker/userPicker?businessType=${7}&conversationID=${props.conversationID}`,
+	})
+}
+
+const handleRemoveMuteMember = (): void => {
+	uni.navigateTo({
+		url: `/pages/chat/userPicker/userPicker?businessType=${8}&conversationID=${props.conversationID}`,
+	})
+}
+
+const handleMutedMemberClick = (member: any): void => {
+	const mObj: UTSJSONObject = member as UTSJSONObject
+	const _uidRaw: any | null = mObj['userID']
+}
+</script>
+
+<style scoped>
+.group-management {
+  flex: 1;
+  background-color: #F0F2F7;
+}
+
+.navbar {
+  background-color: #FFFFFF;
+  border-bottom-width: 1rpx;
+  border-bottom-style: solid;
+  border-bottom-color: #E5E5E5;
+}
+
+.navbar__content {
+  height: 88rpx;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 32rpx;
+}
+
+.navbar__back {
+  width: 60rpx;
+  height: 60rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.navbar__back-icon {
+  width: 54rpx;
+  height: 54rpx;
+}
+
+.navbar__title {
+  font-size: 36rpx;
+  font-weight: 500;
+  color: #333333;
+}
+
+.navbar__placeholder {
+  width: 60rpx;
+}
+
+.content {
+  flex: 1;
+}
+
+.section-gap {
+  height: 20rpx;
+  background-color: #F0F2F7;
+}
+
+.member-section {
+  background-color: #FFFFFF;
+}
+
+.member-section__header {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 24rpx 32rpx 0;
+}
+
+.member-section__label {
+  font-size: 32rpx;
+  color: rgba(0, 0, 0, 0.5);
+}
+
+.member-section__right {
+  flex-direction: row;
+  align-items: center;
+}
+
+.member-section__count {
+  font-size: 28rpx;
+  color: rgba(0, 0, 0, 0.55);
+}
+
+.member-section__arrow {
+  width: 28rpx;
+  height: 28rpx;
+}
+
+.mute-all-section {
+  background-color: #FFFFFF;
+}
+
+.mute-all-section__row {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.mute-all-section__label {
+  font-size: 28rpx;
+  color: #333333;
+}
+
+.mute-all-section__switch {
+  transform: scale(0.8);
+}
+
+.mute-all-section__desc {
+  padding: 8rpx 32rpx 32rpx 32rpx;
+  font-size: 28rpx;
+  background-color: #F0F2F7;
+  color: rgba(0, 0, 0, 0.4);
+}
+
+.mute-member-section {
+  background-color: #FFFFFF;
+}
+
+.mute-member-section__header {
+  padding: 24rpx 32rpx 0;
+}
+
+.mute-member-section__label {
+  font-size: 32rpx;
+  color: rgba(0, 0, 0, 0.55);
+}
+
+.mute-member-section__empty {
+  padding: 40rpx 32rpx;
+  align-items: center;
+}
+
+.mute-member-section__empty-text {
+  font-size: 26rpx;
+  color: #999999;
+}
+
+.safe-area-bottom {
+  height: 68rpx;
+}
+</style>

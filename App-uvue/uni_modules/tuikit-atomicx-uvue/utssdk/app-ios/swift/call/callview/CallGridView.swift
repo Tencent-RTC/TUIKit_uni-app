@@ -7,9 +7,8 @@ import UIKit
 ///     与 `CallFloatView` 同套；格子铺满时被盖住，仅在空隙/等待/无画面时露出。
 ///   · 深蓝灰渐变底（--bg-dark：#1D222A → #0E0F13）：模糊图未就绪/无头像时的二级兜底；
 ///     uniapp nvue 宿主不提供页面渐变，留透明会透出纯黑。
-/// - self 占首格，聚焦格保持首位
-/// - 点击规则：2..4 人点非首格移动置顶并聚焦，点首格切换聚焦；其余点击切换该格聚焦
-/// - 新聚焦格 zoom-pop 反馈；成员增删 fade/scale 过渡
+/// - 本人默认占首格；2–4 人点击非首格时置首并聚焦，5 人起只切换聚焦对象
+/// - 聚焦切换使用宫格布局过渡；成员增删仍使用淡入淡出和缩放过渡
 /// - 点击格子空隙触发 `onViewTap`（驱动宿主切换控制栏显隐）
 final class CallGridView: UIView {
 
@@ -159,7 +158,7 @@ final class CallGridView: UIView {
 
     private func applyParticipantOrder(_ orderedIds: [String]) {
         let currentIds = participants.map { $0.getParticipantId() }
-        if currentIds == orderedIds { return }
+        if Set(currentIds) == Set(orderedIds) { return }
 
         let leaving = participants.filter { !orderedIds.contains($0.getParticipantId()) }
         var reordered: [CallParticipantView] = []
@@ -182,7 +181,7 @@ final class CallGridView: UIView {
         }
 
         gridLayout.submitOrder(participants)
-        syncFocusIndex(animated: false, previousFocused: focusedUserId)
+        syncFocusIndex()
         beginGridTransition()
     }
 
@@ -199,50 +198,22 @@ final class CallGridView: UIView {
 
     private func handleTapOnParticipant(_ id: String) {
         guard let index = participants.firstIndex(where: { $0.getParticipantId() == id }) else { return }
-        let count = participants.count
-        let previousFocused = focusedUserId
-        if count >= 2 && count <= 4 {
-            if index == 0 {
-                focusedUserId = previousFocused == id ? "" : id
-            } else {
-                firstSlotUserId = id
-                focusedUserId = id
-                let mover = participants.remove(at: index)
-                participants.insert(mover, at: 0)
-                gridLayout.submitOrder(participants)
-            }
+        if (2...4).contains(participants.count), index != 0 {
+            firstSlotUserId = id
+            focusedUserId = id
+            let mover = participants.remove(at: index)
+            participants.insert(mover, at: 0)
+            gridLayout.submitOrder(participants)
         } else {
-            focusedUserId = previousFocused == id ? "" : id
+            focusedUserId = focusedUserId == id ? "" : id
         }
-        syncFocusIndex(animated: true, previousFocused: previousFocused)
+        syncFocusIndex()
+        beginGridTransition()
     }
 
-    private func syncFocusIndex(animated: Bool, previousFocused: String?) {
-        let targetIndex = participants.firstIndex(where: { $0.getParticipantId() == focusedUserId }) ?? -1
-        let newIndex = targetIndex >= 0 ? targetIndex : CallGridLayout.defaultIndex
-        let changed = gridLayout.showLargeViewIndex != newIndex
-        gridLayout.showLargeViewIndex = newIndex
-        if animated && changed {
-            beginGridTransition()
-        }
-        if targetIndex >= 0, let previous = previousFocused, previous != focusedUserId {
-            playZoomPop(targetIndex)
-        }
-    }
-
-    private func playZoomPop(_ cellIndex: Int) {
-        guard cellIndex < participants.count else { return }
-        let targetUserId = participants[cellIndex].getParticipantId()
-        DispatchQueue.main.async {
-            guard let cell = self.participants.first(where: { $0.getParticipantId() == targetUserId }) else { return }
-            cell.layer.removeAllAnimations()
-            cell.transform = CGAffineTransform(scaleX: 0.88, y: 0.88)
-            cell.alpha = 0.6
-            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseOut], animations: {
-                cell.transform = .identity
-                cell.alpha = 1
-            })
-        }
+    private func syncFocusIndex() {
+        gridLayout.showLargeViewIndex = participants.firstIndex { $0.getParticipantId() == focusedUserId }
+            ?? CallGridLayout.defaultIndex
     }
 
     private func animateIn(_ view: UIView) {
@@ -267,7 +238,7 @@ final class CallGridView: UIView {
 
     private func beginGridTransition() {
         gridLayout.setNeedsLayout()
-        UIView.animate(withDuration: 0.25) {
+        UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
             self.gridLayout.layoutIfNeeded()
         }
     }

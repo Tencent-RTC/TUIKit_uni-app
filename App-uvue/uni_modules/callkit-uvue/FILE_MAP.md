@@ -59,7 +59,8 @@
 | `utssdk/app-harmony/arkts/call/CallViewSupport.ets` | `normalizeImageSource`（`file://` / 绝对沙箱路径 / http(s)）、`readScreenSizeVp`、`readTopInsetVp`（`getWindowAvoidArea(TYPE_SYSTEM)` 按 density 换算，供 `FloatBanner` 顶部安全区）、`parseStringMap`（最多解 3 层字符串嵌套），以及 `rpxToVp`（750rpx ≈ 375vp，仅 `FloatBanner` 使用）。已完成，未编译 | 无源参考 |
 | `utssdk/app-harmony/callcoreview.vue` + `arkts/call/CallRenderView.ets` | `CallRenderHolder` / `buildCallRender` / `CallRenderImpl` + `index.uts::CallCoreView` 桥壳（5 个 `set*` 转发 + `dispatchTapAt`）；Grid / Float 两个控制器，模板自动切换，`viewtap` / `captiontopchange`；`getPipController()` 在 Grid 优先非本人格、Float 优先远端画面。2026-12-08 按 iOS 对齐重写、12-09 补 PiP，未编译 | iOS `swift/call/CallRenderView.swift`、`callview/CallGridView.swift`、`CallFloatView.swift`；Float 交换参照 Android |
 | `utssdk/app-harmony/arkts/call/callview/CallStateStore.ets` | `EngineBridge` 订阅 `CallModule.stateChanged` / `DeviceModule.*` 的通话与设备快照，`CallObservable` 立即回调 + 去重。2026-12-08 新增，未编译 | iOS `swift/call/callview/CallStateStore.swift` |
-| `utssdk/app-harmony/arkts/call/callview/CallGridGeometry.ets` | 宫格几何：矩阵/聚焦排布、外轮廓四角圆角、`captionTop`。2026-12-08 新增，未编译 | iOS `callview/CallGridGeometry.swift`、`CallGridLayout.swift` |
+| 三端 `callview/CallGridGeometry`（Swift / Kotlin / ArkTS） | 计算普通与聚焦格子的实际边界：2–4 人放大时上方一大格、下方最多三小格；5 人起每三人一段，聚焦段内的大格占两列两行，同段其余成员（最多两人）在对侧竖叠，其余段保持原排布。`captionTop` 仍由最终画面底边计算。 | 原生 `AtomicEngine/impl/view/call/grid/CallGridFlowLayout.swift`（`e973cc2d`） |
+| iOS / Android `callview/CallGridView`、HarmonyOS `CallRenderView.ets` 的 `CallGridController` | 2–4 人点击非首格时置首并聚焦；5 人起只切换聚焦对象，再点恢复且不交换成员。按用户 ID 保持聚焦，可见成员集合不变时保留显示顺序；聚焦使用整体布局过渡。 | 原生 `AtomicEngine/impl/view/call/grid/CallGirdView.swift` |
 | `utssdk/app-harmony/arkts/call/callview/CallParticipantView.ets` | `CallCellModel` + `CallParticipantController` + `CallParticipantCell`：视频绑定/释放引用计数、头像、模糊背景、等待动画、昵称、音量/网络角标；模块级 `pipControllers` 按 viewId 存 XComponentController（不进 `@Observed` 模型），`getPipController()` / `isSelf()` 供 PiP 选画面。2026-12-08 新增、12-09 补 PiP，未编译 | iOS `callview/CallParticipantView.swift` |
 | `utssdk/app-harmony/callcontrolview.vue` + `arkts/call/CallControlView.ets` | 读同一份 `panelData`；内容块贴底、白 8% 上圆角背景、按 key 逐 cell 增删，底圆颜色走 `If` 分支常量色，`update()` 用 `lastPanelData` 去重；**无 `animateTo`**，布局 / chrome / 透明度与点按反馈全部同步赋值（并发显式动画会打断透明度，见 `ALIGNMENT_PLAN.md` 完成记录「并发 animateTo 打断透明度动画」）；`hidden` 下移 60rpx；rpx 按组件宽度换算；`insetchange` 在挂载和尺寸变化时由注入的 reader 重新读取并上报。2026-12-08 按 iOS 对齐重写，2026-12-09 用户真机确认按钮颜色问题已修复 | iOS `swift/call/CallControlView.swift` |
 | `utssdk/app-harmony/arkts/call/FloatBanner.ets` + 5 个横幅桥接 | `FloatBannerManager` 单例：`window.getLastWindow` → `UIContext.getOverlayManager()` → `ComponentContent`；9 个 options 字段与 `constants/floatBanner.uts` 一致。已完成，未编译 | 无源参考 |
@@ -130,7 +131,7 @@
 |---|---|---|---|
 | `Top/TopBarView/index.uvue` + `.scss` + `locales/` | `CallView/Top/TopBarView/*` | 顶栏：画中画、计时、邀请；鸿蒙点最小化只弹 `call.minimizeUnsupported`（「暂不支持最小化」）并停止 `pip` 事件，与源端 `requestMinimize()` 一致；Android / iOS 仍 `emit('pip')` 走最小化 | 完成（2026-12-09 鸿蒙降级，未编译） |
 | `Top/InviteMemberSheet/index.uvue` + `.scss` + `locales/` | `CallView/Top/InviteMemberSheet/*`（17.5KB） | 邀请成员弹层，接 P3 联系人层 | 完成（未编译） |
-| `Bottom/CallControlPanel/index.uvue` + `.scss` + `locales/` | `CallView/Bottom/CallControlPanel/*`（nvue 329 行 + 组件逻辑） | 底部控制面板壳：组装 `panelData`、分发按钮动作、底部安全区计算、对外事件转发。界面由 native `call-control-view` 绘制 | 完成（未编译） |
+| `Bottom/CallControlPanel/index.uvue` + `.scss` + `locales/` | `CallView/Bottom/CallControlPanel/*`（nvue 329 行 + 组件逻辑） | 底部控制面板壳：组装 `panelData`、分发按钮动作、底部安全区计算、对外事件转发。界面由 native `call-control-view` 绘制。`background` 由宿主按 `isMulti` 下发，多人通话展开态从首次进入就有 native 半透明底（对齐交互稿 `#g3[data-party="multi"]:not(.immersive) .g-controls`），单人不带 | 完成（2026-12-16 多人常驻背景，未编译） |
 | `Bottom/AudioRouteBubble/index.uvue` + `.scss` + `locales/` | `CallView/Bottom/AudioRouteBubble/*` | 音频路由气泡 | 完成（未编译） |
 | `MoreMenuBubble/locales/` | `CallView/MoreMenuBubble/locales/*` | 更多菜单词条。源工程无独立视图，保持原样 | 完成（未编译） |
 | `CallView/index.uvue` + `.scss` | `CallView/CallView/index.nvue` + `.ts` | 通话界面总装：按 `selfInfo.status` 切来电/通话中，悬浮窗最小化；监听 `CALL_AUTO_MINIMIZE_EVENT` 复用同一最小化链路处理 Android 进后台自动最小化 | 完成（未编译） |
@@ -188,6 +189,8 @@
 | `static/ringtones/` | 源端铃声资源位置 | 待核实具体路径 |
 
 共 60 个源端资源文件按原目录结构复制，另有 G1 新增的 10 个图标 PNG。
+
+`static/icons/badge_mute.png` 于 2026-12-16 按最新交互稿把图形改成白色（交互稿 `.g-cell-mic` 取 `#fff`，仅用于多人宫格按人静音角标；原源端为红色）。同目录其他图标仍保持源端原样，唯一消费方是 `utils/icons.uts::getVolumeLevelIcons()` 的 `Mute`。
 
 ### 8. 宿主 `pages/call/`（不进模块）
 

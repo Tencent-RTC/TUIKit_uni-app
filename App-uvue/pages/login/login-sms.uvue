@@ -1,0 +1,369 @@
+<template>
+  <view class="login-page">
+    <image class="login-bg" src="/static/images/login/login-bg.svg" mode="widthFix" />
+
+    <view class="status-bar" :style="statusBarStyle"></view>
+    <view class="top-bar"></view>
+
+    <view class="logo-section">
+      <image class="logo-image" src="/static/images/logo.png" mode="aspectFit" />
+    </view>
+
+    <view class="form-container">
+      <view class="login-form-section">
+        <view class="login-form">
+          <view class="form-item">
+            <text class="phone-prefix">+86</text>
+            <image class="form-icon" src="/static/images/login/phone.svg" mode="aspectFit" />
+            <input
+              class="form-input"
+              type="number"
+              :maxlength="11"
+              placeholder="请输入手机号"
+              placeholder-class="input-placeholder"
+              v-model="phone"
+            />
+          </view>
+
+          <view class="form-item">
+            <input
+              class="form-input"
+              type="number"
+              :maxlength="6"
+              placeholder="请输入验证码"
+              placeholder-class="input-placeholder"
+              v-model="code"
+            />
+            <text class="code-btn" @tap="handleGetCode">{{ codeButtonText }}</text>
+          </view>
+        </view>
+
+        <view
+          class="login-btn"
+          :class="{ 'login-btn--active': canLogin, 'login-btn--loading': isLoading }"
+          @tap="handleLogin"
+        >
+          <text class="login-btn-text">{{ isLoading ? '登录中...' : '登录' }}</text>
+        </view>
+      </view>
+    </view>
+
+    <web-view
+      v-if="showCaptcha"
+      class="captcha-view"
+      :src="CAPTCHA_URL"
+      @message="handleCaptchaMessage"
+    ></web-view>
+  </view>
+</template>
+
+<script setup lang="uts">
+// 更新官网体验 demo 专用
+// 使用时替换 login.uvue
+import { ref, computed, onUnmounted } from 'vue'
+import { onLoad } from '@dcloudio/uni-app'
+import { useLoginState } from '@/uni_modules/tuikit-atomicx-uvue/state/common/LoginState'
+
+const SDK_APP_ID: number = 1400187352
+const CAPTCHA_APP_ID: string = '2079625916'
+const APAAS_APP_ID: string = '1026227964'
+const VERIFY_CODE_URL: string = 'https://demos.trtc.tencent-cloud.com/prod/base/v1/auth_users/user_verify_by_picture'
+const LOGIN_URL: string = 'https://demos.trtc.tencent-cloud.com/prod/base/v1/auth_users/user_login_code'
+const COUNTDOWN_SECONDS: number = 60
+const CAPTCHA_URL: string = '/static/hybrid/html/verification.html?appID=' + CAPTCHA_APP_ID
+
+const statusBarHeight = ref<number>(0)
+const phone = ref<string>('')
+const code = ref<string>('')
+const sessionId = ref<string>('')
+const isLoading = ref<boolean>(false)
+const countdown = ref<number>(0)
+const showCaptcha = ref<boolean>(false)
+let countdownTimer: number = 0
+
+const loginState = useLoginState()
+const login = loginState.login
+
+const statusBarStyle = computed<string>((): string => {
+  return 'height: ' + statusBarHeight.value.toString() + 'px;'
+})
+
+const codeButtonText = computed<string>((): string => {
+  return countdown.value > 0 ? countdown.value.toString() + 's' : '获取验证码'
+})
+
+const canLogin = computed<boolean>((): boolean => {
+  return phone.value.length == 11 && code.value.length == 6 && !isLoading.value
+})
+
+const showToast = (msg: string): void => {
+  uni.showToast({ title: msg, icon: 'none', duration: 1500 })
+}
+
+const phoneWithPrefix = (): string => {
+  return '86' + phone.value
+}
+
+function startCountdown(): void {
+  countdown.value = COUNTDOWN_SECONDS
+  if (countdownTimer > 0) clearInterval(countdownTimer)
+  countdownTimer = setInterval((): void => {
+    countdown.value = countdown.value - 1
+    if (countdown.value <= 0) {
+      clearInterval(countdownTimer)
+      countdownTimer = 0
+    }
+  }, 1000)
+}
+
+function requestVerifyCode(ticket: string, randstr: string): void {
+  uni.request<UTSJSONObject>({
+    url: VERIFY_CODE_URL,
+    method: 'POST',
+    header: { 'content-type': 'application/x-www-form-urlencoded' } as UTSJSONObject,
+    data: {
+      appId: CAPTCHA_APP_ID,
+      phone: phoneWithPrefix(),
+      ticket: ticket,
+      randstr: randstr,
+      apaasAppId: APAAS_APP_ID,
+    } as UTSJSONObject,
+    success: (res: RequestSuccess<UTSJSONObject>): void => {
+      const body: UTSJSONObject = res.data ?? new UTSJSONObject()
+      if (body.getNumber('errorCode') != 0) {
+        showToast('发送验证码失败')
+        return
+      }
+      const data = body.getJSON('data') ?? new UTSJSONObject()
+      sessionId.value = data.getString('sessionId') ?? ''
+      startCountdown()
+      showToast('验证码发送成功')
+    },
+    fail: (): void => {
+      showToast('发送验证码失败')
+    },
+  })
+}
+
+function handleGetCode(): void {
+  if (countdown.value > 0) return
+  if (phone.value.length != 11) {
+    showToast('请输入正确的手机号')
+    return
+  }
+  showCaptcha.value = true
+}
+
+function handleCaptchaMessage(event: UniWebViewMessageEvent): void {
+  if (event.detail.data.length == 0) return
+  showCaptcha.value = false
+  const info: UTSJSONObject = JSON.parse<UTSJSONObject>(JSON.stringify(event.detail.data[0])) ?? new UTSJSONObject()
+  const ticket = info.getString('ticket') ?? ''
+  const randstr = info.getString('randstr') ?? ''
+  if (info.getString('type') != 'captchaResult' || info.getNumber('ret') != 0 || ticket.length == 0 || randstr.length == 0) {
+    showToast('验证码获取失败')
+    return
+  }
+  requestVerifyCode(ticket, randstr)
+}
+
+const handleLogin = (): void => {
+  if (phone.value.length != 11) {
+    showToast('请输入正确的手机号')
+    return
+  }
+  if (code.value.length != 6) {
+    showToast('请输入验证码')
+    return
+  }
+  if (!canLogin.value) return
+  isLoading.value = true
+
+  uni.request<UTSJSONObject>({
+    url: LOGIN_URL,
+    method: 'GET',
+    data: {
+      method: 'login',
+      phone: phoneWithPrefix(),
+      code: code.value,
+      sessionId: sessionId.value,
+      type: 'im',
+      apaasAppId: APAAS_APP_ID,
+    } as UTSJSONObject,
+    success: (res: RequestSuccess<UTSJSONObject>): void => {
+      const body: UTSJSONObject = res.data ?? new UTSJSONObject()
+      if (body.getNumber('errorCode') != 0) {
+        isLoading.value = false
+        showToast('登录失败，错误的验证码')
+        return
+      }
+      const data = body.getJSON('data') ?? new UTSJSONObject()
+      const userID = data.getString('userId') ?? ''
+      const userSig = data.getString('sdkUserSig') ?? ''
+      if (userID.length == 0 || userSig.length == 0) {
+        isLoading.value = false
+        showToast('登录失败')
+        return
+      }
+      login({
+        sdkAppID: SDK_APP_ID,
+        userID: userID,
+        userSig: userSig,
+        success: (): void => {
+          uni.reLaunch({ url: '/pages/index/index' })
+        },
+        fail: (_code: number, msg: string): void => {
+          isLoading.value = false
+          showToast(msg)
+        },
+      })
+    },
+    fail: (): void => {
+      isLoading.value = false
+      showToast('登录失败')
+    },
+  })
+}
+
+onLoad((_options: OnLoadOptions): void => {
+  statusBarHeight.value = uni.getSystemInfoSync().statusBarHeight
+})
+
+onUnmounted((): void => {
+  if (countdownTimer > 0) clearInterval(countdownTimer)
+})
+</script>
+
+<style>
+.login-page {
+  flex: 1;
+  flex-direction: column;
+  position: relative;
+  background-color: #FFFFFF;
+}
+
+.login-bg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  width: 750rpx;
+  height: 600rpx;
+}
+
+.status-bar {
+  width: 100%;
+}
+
+.top-bar {
+  padding-top: 32rpx;
+  padding-bottom: 32rpx;
+  padding-left: 40rpx;
+  padding-right: 40rpx;
+}
+
+.logo-section {
+  flex-direction: column;
+  align-items: center;
+  padding-top: 60rpx;
+  padding-bottom: 80rpx;
+}
+
+.logo-image {
+  width: 426rpx;
+  height: 96rpx;
+}
+
+.form-container {
+  flex: 1;
+  padding-left: 60rpx;
+  padding-right: 60rpx;
+}
+
+.login-form-section {
+  flex: 1;
+  flex-direction: column;
+}
+
+.login-form {
+  flex-direction: column;
+}
+
+.form-item {
+  flex-direction: row;
+  align-items: center;
+  padding-top: 28rpx;
+  padding-bottom: 28rpx;
+  padding-left: 28rpx;
+  padding-right: 28rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: #E4E8EE;
+  border-radius: 16rpx;
+  margin-bottom: 40rpx;
+}
+
+.phone-prefix {
+  font-size: 32rpx;
+  color: #1C1B1C;
+}
+
+.form-icon {
+  width: 40rpx;
+  height: 40rpx;
+}
+
+.form-input {
+  flex: 1;
+  font-size: 32rpx;
+  line-height: 48rpx;
+  padding-top: 4rpx;
+  padding-bottom: 4rpx;
+  padding-left: 16rpx;
+  padding-right: 16rpx;
+}
+
+.input-placeholder {
+  color: #BBBBBB;
+  font-size: 32rpx;
+}
+
+.code-btn {
+  font-size: 28rpx;
+  color: #1C66E5;
+  padding-left: 16rpx;
+}
+
+.login-btn {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 96rpx;
+  background-color: #1C66E5;
+  border-radius: 48rpx;
+  opacity: 0.5;
+}
+
+.login-btn--active {
+  opacity: 1;
+}
+
+.login-btn--loading {
+  opacity: 0.7;
+}
+
+.login-btn-text {
+  font-weight: 500;
+  font-size: 34rpx;
+  color: #FFFFFF;
+}
+
+.captcha-view {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+}
+</style>

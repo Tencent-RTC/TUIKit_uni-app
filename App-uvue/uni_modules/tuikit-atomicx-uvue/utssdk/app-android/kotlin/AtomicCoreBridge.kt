@@ -4,6 +4,7 @@ import com.google.gson.Gson
 import com.google.gson.GsonBuilder
 import com.google.gson.ToNumberPolicy
 import com.google.gson.reflect.TypeToken
+import org.json.JSONObject
 
 /**
  * uniapp 侧的参数转换。
@@ -48,5 +49,22 @@ object AtomicCoreBridge {
             }
         }
         return params
+    }
+
+    /** 把证书 JSON 转成 LoginStore.setCertificateID 要求的 `Map<String, String>`。 */
+    @JvmStatic
+    fun parseCertificateMap(json: String): Map<String, String> {
+        val result = mutableMapOf<String, String>()
+        try {
+            val obj = JSONObject(json)
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                result[key] = obj.get(key).toString()
+            }
+        } catch (e: Exception) {
+            Logger.w("AtomicCoreBridge parseCertificateMap failed, error:$e")
+        }
+        return result
     }
 }

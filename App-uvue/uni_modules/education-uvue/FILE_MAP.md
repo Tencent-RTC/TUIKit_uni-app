@@ -1,6 +1,6 @@
 # education-uvue 文件职责表
 
-教育场景学生端 1v1（含横竖屏）的 uni-app x 模块。范围不含白板和 1v6 小班。代码按 `components`、`pages`、`state`、`utils`、`i18n`、`locales`、`theme`、`static` 分层。每个文件只做表里写的那一件事。
+教育场景学生端 1v1 与 1v6 小班画面宫格（含横竖屏）的 uni-app x 模块。范围不含白板、举手与上台授权；1v6 按成员列表（房主以外）取最多 6 名学生，不含上台语义。课中模式由 `classroomMeta.isSmallRoom(roomID)` 判定，`eduLayout.computeEduLayout(box, small, count)` 的 `railStudents` 长度即要画的学生格数。代码按 `components`、`pages`、`state`、`utils`、`i18n`、`locales`、`theme`、`static` 分层。每个文件只做表里写的那一件事。
 
 ## 一、分层与依赖方向
 
@@ -70,7 +70,7 @@
 | `ClassroomScreen/Stage/EduParticipantTile/EduParticipantTile.uvue` | 单个成员画面卡片。视频、关摄像头时的首字圆标、姓名、麦克风状态、奖杯数、等待态 |
 | `ClassroomScreen/Stage/EduVideoSurface/EduVideoSurface.uvue` | 原生视频视图的封装，按成员流状态决定是否渲染 |
 | `ClassroomScreen/ChatDock/EduChatDock/EduChatDock.uvue` | 聊天区容器。竖屏把聊天面板与悬浮输入条平级渲染，横屏渲染弹幕条 |
-| `ClassroomScreen/ChatDock/EduChatPanel/EduChatPanel.uvue` | 竖屏聊天面板。消息列表、输入条占位与贴底跟随 |
+| `ClassroomScreen/ChatDock/EduChatPanel/EduChatPanel.uvue` | 竖屏聊天面板。消息列表、输入条占位与贴底跟随；长按文本气泡弹出复制 / 删除菜单 |
 | `ClassroomScreen/ChatDock/EduChatComposer/EduChatComposer.uvue` | 输入框。自读禁言态与占位文案并发送；用组件事件与全局监听维护 `keyboardState`，按聊天区位置悬浮在键盘正上方 |
 | `ClassroomScreen/ChatDock/EduBarrage/EduBarrage.uvue` | 横屏弹幕条。折叠按钮与未读角标、展开后的消息列表与输入，随键盘上移 |
 | `ClassroomScreen/overlays/EduTrophyFx/EduTrophyFx.uvue` | 收到奖杯时的原地祝贺特效（1.5 秒，圆底、杯子、丝带横幅，文案「恭喜{name}！」，自己显示「你」；名字比其他字大一号并着深橙色，整行过长时按估算宽度等比缩小） |
@@ -107,10 +107,10 @@
 |---|---|
 | `PrecheckScreen/PrecheckScreen.uvue` | 检测页骨架。返回与标题、提示语、预览与设备列表、底部提示和「进入课堂」；竖屏上下排，横屏左右排并按窗口高度算预览尺寸。预览固定不滚，只有设备列表在自己的 `scroll-view` 里滚；预览在两种方向下位置不变，避免旋转时被重建 |
 | `PrecheckScreen/EduPrecheckPreview/EduPrecheckPreview.uvue` | 摄像头预览卡片。原生预览视图，未出画面时显示头像与姓名，右上角上课倒计时，左下角「仅自己可见」 |
-| `PrecheckScreen/EduPrecheckDevices/EduPrecheckDevices.uvue` | 摄像头、麦克风、扬声器三张设备卡。开关、设备选择、音浪条、扬声器测试 |
+| `PrecheckScreen/EduPrecheckDevices/EduPrecheckDevices.uvue` | 摄像头、麦克风、扬声器三张设备卡。开关、音浪条、扬声器测试（设备下拉组件保留，当前未挂载） |
 | `PrecheckScreen/EduPrecheckSelect/EduPrecheckSelect.uvue` | 设备下拉的触发字段。点击时量出自身位置，交给 `precheckMenu` 打开菜单；展开时描品牌色边 |
 | `PrecheckScreen/EduPrecheckMenu/EduPrecheckMenu.uvue` | 设备下拉的菜单层。铺满检测页的透明遮罩加浮动面板，选中项带品牌色底和对勾，点遮罩或横竖屏切换收起；全页只挂一份 |
-| `PrecheckScreen/EduSwitch/EduSwitch.uvue` | 开关。32×18 轨道，开为品牌色，关随主题；触摸区比轨道大。只有检测页用，所以随检测页放在这里 |
+| `PrecheckScreen/EduSwitch/EduSwitch.uvue` | 开关。32×18 轨道，开为品牌色，关随主题；滑块为流内布局，用 translateX 位移加 0.18s 过渡；触摸区比轨道大。只有检测页用，所以随检测页放在这里 |
 
 ### 5. `shared/` 公共
 
@@ -132,7 +132,7 @@
 | 文件 | 职责 |
 |---|---|
 | `roomSource.uts` | 房间数据源。进房、退房、成员列表加载与重试、设备开关、进退房通知、退出原因。其他状态文件都从这里取房间事实 |
-| `chatSource.uts` | 聊天数据源。订阅消息列表，识别自定义协议消息（全员静音、聊天禁用、课堂事件）并转成系统消息行 |
+| `chatSource.uts` | 聊天数据源。订阅消息列表，识别自定义协议消息（全员静音、聊天禁用、课堂事件）并转成系统消息行；消息状态为发送失败（status 3）时本人消息带 `sendFailed`，聊天与弹幕在气泡旁显示失败图标；按 msgID 取原始消息调用 `MessageListState.deleteMessages` |
 | `courseSource.uts` | 课前数据源。拉取预约课程列表（合并并发请求）、成员缓存、登录用户、退出登录；订阅预约新增、移除、取消与房间结束事件，事件后立即与 2 秒后各拉一次。不再包含设备预览，预览归 `precheckState` |
 | `sourceTypes.uts` | 房间、聊天、课程三个数据源的对外类型 |
 
@@ -156,7 +156,7 @@
 | `leaveGuard.uts` | 记录进行中的退房任务，供课前设备检测等它结束后再开设备 |
 | `precheckMenu.uts` | 设备下拉菜单的共享状态。当前打开的是哪一个字段、选项、位置、宽度和选中回调，保证同一时刻只开一个；含菜单高度计算 |
 | `precheckState.uts` | 课前设备检测状态。摄像头与麦克风开关默认开，启动前先 `updateVideoQuality`（720P，方向跟随窗口方向，旋转时重启预览），摄像头走 `startCameraTest`（延迟启动加占用重试），麦克风走 `openLocalMicrophone` 并换算音浪条，扬声器测试播放 `speaker-test.mp3`，前后置与听筒切换，上课倒计时；`end()` 停掉全部检测并返回两个开关值 |
-| `chatState.uts` | 聊天视图状态。消息列表、是否全员禁言、输入框是否禁用与占位文案、发送 |
+| `chatState.uts` | 聊天视图状态。消息列表、是否全员禁言、输入框是否禁用与占位文案、发送、删除 |
 | `trophyState.uts` | 奖杯视图状态。当前获奖人、是否自己、事件序号，触发祝贺音效 |
 | `trophy.uts` | 奖杯业务。写入成员奖杯数、发送庆祝协议消息、接收后的去抖与提示 |
 | `keyboardState.uts` | 软键盘高度的全局状态，供竖屏输入条定位、列表末尾占位与横屏弹幕条上移使用 |
@@ -183,7 +183,7 @@
 |---|---|
 | `trophyBanner.uts` | 奖杯横幅文字的字号常量，和按估算宽度算出的缩放系数（超过可用宽度时整行等比缩小，不截断） |
 | `awardChime.uts` | 奖杯音效。懒创建一个 `InnerAudioContext`，每次从头播放，失败只打日志 |
-| `chatRows.uts` | 把消息列表转成聊天行，处理系统消息的文案与名字；统计新到的他人文字消息数 |
+| `chatRows.uts` | 把消息列表转成聊天行，处理系统消息的文案与名字；收集新到的他人文字消息 id（未读计数由其派生） |
 | `chatScroll.uts` | 聊天列表贴底判断与可视区高度测量 |
 | `clock.uts` | 把秒数格式化为计时文案，并导出补零函数 `padTwoDigits` 给 `scheduleTime` 复用 |
 | `statusBar.uts` | 状态栏策略的纯函数。判定横竖屏、系统状态栏在横屏是否隐藏（仅 Android）、据此算顶部安全留白与横屏最小侧边距，`syncStatusBarByOrientation` 用 `setPageStyle` 应用到当前页（鸿蒙为空实现，状态栏始终显示） |

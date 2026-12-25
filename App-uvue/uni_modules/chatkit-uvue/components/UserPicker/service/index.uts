@@ -1,0 +1,103 @@
+import { computed } from 'vue'
+import { type User, type UserPickerHook, type UserPickerHookResult, toMap } from './types'
+
+import { useStartC2CConversation } from './useStartC2CConversation'
+import { useCreateGroup } from './useCreateGroup'
+import { useInviteGroupMember } from './useInviteGroupMember'
+import { useRemoveGroupMember } from './useRemoveGroupMember'
+import { usePromoteAdmin } from './usePromoteAdmin'
+import { useDemoteAdmin } from './useDemoteAdmin'
+import { useMuteGroupMember } from './useMuteGroupMember'
+import { useUnmuteGroupMember } from './useUnmuteGroupMember'
+import { useTransferGroupOwner } from './useTransferGroupOwner'
+import { useSelectGroupMember } from './useSelectGroupMember'
+
+const hooks: Map<number, UserPickerHook> = new Map<number, UserPickerHook>([
+	[1, (rp?: any): UserPickerHookResult => useStartC2CConversation(rp)],
+	[2, (rp?: any): UserPickerHookResult => useCreateGroup(rp)],
+	[4, (rp?: any): UserPickerHookResult => useInviteGroupMember(rp)],
+	[3, (rp?: any): UserPickerHookResult => useRemoveGroupMember(rp)],
+	[5, (rp?: any): UserPickerHookResult => usePromoteAdmin(rp)],
+	[6, (rp?: any): UserPickerHookResult => useDemoteAdmin(rp)],
+	[7, (rp?: any): UserPickerHookResult => useMuteGroupMember(rp)],
+	[8, (rp?: any): UserPickerHookResult => useUnmuteGroupMember(rp)],
+	[9, (rp?: any): UserPickerHookResult => useTransferGroupOwner(rp)],
+	[10, (rp?: any): UserPickerHookResult => useSelectGroupMember(rp)],
+	[11, (rp?: any): UserPickerHookResult => useSelectGroupMember(rp)],
+])
+
+const atAllDefaults: UTSJSONObject = toMap({
+	singleSelect: true,
+	enableAtAll: true,
+	enableRemoteSearch: true,
+	excludeSelf: true,
+	maxCount: 1,
+	title: '选择提醒的人'
+})
+const typeDefaults: UTSJSONObject = toMap({
+	'11': atAllDefaults
+})
+
+const createDefaultHookResult = (): UserPickerHookResult => ({
+	userList: computed((): User[] => [] as User[]),
+	lockedItems: computed((): string[] => []),
+	maxCount: 500,
+	title: '选择用户',
+	hasMore: computed((): boolean => false),
+	handleConfirm: async (_selectedUsers: any[]): Promise<void> => {
+		uni.showToast({ title: '不支持的操作类型', icon: 'none' })
+	},
+	handleCancel: async (): Promise<void> => {}
+})
+
+export function useUserPicker(type: number, routeParams?: any): UserPickerHookResult {
+	const hook = hooks.get(type)
+
+	if (hook == null) {
+		console.warn(`[useUserPicker] Unknown type: ${type}`)
+		return createDefaultHookResult()
+	}
+
+	const defaults = typeDefaults.get(`${type}`) as UTSJSONObject | null
+	const defaultsObj: UTSJSONObject = defaults ?? new UTSJSONObject()
+	const routeParamsObj: UTSJSONObject = routeParams != null ? toMap(routeParams) : new UTSJSONObject()
+	const knownKeys: string[] = [
+		'conversationID', 'groupID',
+		'singleSelect', 'enableAtAll', 'enableRemoteSearch', 'excludeSelf', 'maxCount', 'title',
+		'enableSearch', 'lockedItems'
+	]
+	const mergedParams: UTSJSONObject = new UTSJSONObject()
+	for (let i: number = 0; i < knownKeys.length; i++) {
+		const k: string = knownKeys[i]
+		const vrp: any | null = routeParamsObj.get(k)
+		if (vrp != null) {
+			mergedParams.set(k, vrp)
+			continue
+		}
+		const vd: any | null = defaultsObj.get(k)
+		if (vd != null) {
+			mergedParams.set(k, vd)
+		}
+	}
+	return hook(mergedParams)
+}
+
+const typeNames: UTSJSONObject = new UTSJSONObject()
+typeNames.set(1, '单聊会话')
+typeNames.set(2, '创建群聊')
+typeNames.set(3, '删除群成员')
+typeNames.set(4, '邀请群成员')
+typeNames.set(5, '晋升管理员')
+typeNames.set(6, '降级管理员')
+typeNames.set(7, '禁言群成员')
+typeNames.set(8, '取消禁言群成员')
+typeNames.set(9, '转交群主')
+typeNames.set(10, '选择群成员')
+typeNames.set(11, '选择 @ 群成员')
+
+export function getTypeName(type: number): string {
+	const v = typeNames.get(type)
+	return typeof v == 'string' ? v : `未知类型(${type})`
+}
+
+export { type User, type UserPickerHookResult, type UserPickerHook } from './types'

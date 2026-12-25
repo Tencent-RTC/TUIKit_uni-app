@@ -1,0 +1,136 @@
+
+import { ref } from 'vue'
+import type { Ref } from 'vue'
+import { isInCallNow } from '../utils/callMessageUtils.uts'
+import { t } from '../locales/index'
+
+export type UseAudioPlayerOptions = {
+  messageId: string
+  onComplete?: () => void
+  onError?: (error: any) => void
+}
+
+export type UseAudioPlayerReturn = {
+  isPlaying: Ref<boolean>
+  play: (url: string) => void
+  stop: () => void
+}
+
+type AudioPlayerStartPayload = {
+  messageId: string
+}
+
+let globalPlayer: InnerAudioContext | null = null
+let globalMessageId: string = ''
+
+const playerStates: Map<string, Ref<boolean>> = new Map()
+
+export const RECORDING_PSEUDO_ID: string = '__atomicx_recording__'
+
+export const useAudioPlayer = (options: UseAudioPlayerOptions): UseAudioPlayerReturn => {
+  const isPlaying: Ref<boolean> = ref(false)
+  playerStates.set(options.messageId, isPlaying)
+
+  const destroyPlayer = (): void => {
+    if (globalPlayer != null) {
+      const player: InnerAudioContext = globalPlayer as InnerAudioContext
+      try {
+        player.stop()
+        player.destroy()
+      } catch (e: any) {
+        console.warn(`[useAudioPlayer] destroy player failed: ${e}`)
+      }
+      globalPlayer = null
+    }
+  }
+
+  const stop = (): void => {
+    if (isPlaying.value) {
+      isPlaying.value = false
+    }
+    if (globalMessageId == options.messageId) {
+      destroyPlayer()
+      globalMessageId = ''
+    }
+  }
+
+  const play = (url: string): void => {
+    if (url == null || url.length == 0) return
+    if (isInCallNow()) {
+      uni.showToast({ title: t('ml.voiceBlockedDuringCall', null), icon: 'none' })
+      return
+    }
+
+    if (globalPlayer != null && globalMessageId !== options.messageId) {
+      uni.$emit('audioPlayerStart', { messageId: options.messageId } as AudioPlayerStartPayload)
+      destroyPlayer()
+    }
+
+    if (globalPlayer != null && globalMessageId == options.messageId) {
+      stop()
+      return
+    }
+
+    uni.$emit('audioPlayerStart', { messageId: options.messageId } as AudioPlayerStartPayload)
+
+    const player: InnerAudioContext = uni.createInnerAudioContext()
+    globalPlayer = player
+    globalMessageId = options.messageId
+    isPlaying.value = true
+
+    player.src = url
+    player.onEnded(() => {
+      isPlaying.value = false
+      if (globalMessageId == options.messageId) {
+        globalMessageId = ''
+      }
+      try {
+        player.destroy()
+      } catch (e: any) {
+      }
+      if (globalPlayer == player) {
+        globalPlayer = null
+      }
+      if (options.onComplete != null) {
+        options.onComplete()
+      }
+    })
+    player.onError((err: any) => {
+      isPlaying.value = false
+      if (globalMessageId == options.messageId) {
+        globalMessageId = ''
+      }
+      try {
+        player.destroy()
+      } catch (e: any) {
+      }
+      if (globalPlayer == player) {
+        globalPlayer = null
+      }
+      if (options.onError != null) {
+        options.onError(err)
+      }
+    })
+    player.play()
+  }
+
+  return { isPlaying, play, stop }
+}
+
+export const stopGlobalAudioPlayer = (): void => {
+  if (globalPlayer == null) return
+  const player: InnerAudioContext = globalPlayer as InnerAudioContext
+  try {
+    player.stop()
+    player.destroy()
+  } catch (e: any) {
+    console.warn(`[useAudioPlayer] stopGlobalAudioPlayer failed: ${e}`)
+  }
+  globalPlayer = null
+  globalMessageId = ''
+  playerStates.forEach((stateRef: Ref<boolean>) => {
+    if (stateRef.value) {
+      stateRef.value = false
+    }
+  })
+}
