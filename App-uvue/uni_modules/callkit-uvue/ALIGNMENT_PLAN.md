@@ -398,6 +398,15 @@ P8-4 已完成（未编译）：
 
 最新在上。
 
+### 2026-12-16 静音角标改白 + 多人控制栏常驻背景（未编译、未真机）
+
+- 需求（用户）：按 `uikit_interaction_design/call/mobile/general/index.html` 最新稿对齐两处——① 麦克风静音的 icon 是白色；② 多人通话底部栏首次进入就有背景色。
+- 设计稿依据（`styles/call-general.css`，提交 `c47f48b`「Call 交互更新」）：① `.g-cell-mic { color: #fff }`，注释由「左下角红色 micOff」改为「左下角白色 micOff」；`docs/flow-design.md` §481 / §518 / §516 同步写「白色 `micOff`」，`.g-mini-mic` / `.callee-mini-mic`（1V1 视频小窗）仍是 `var(--red)`。② 上一版靠 G2 `data-barbg="on"` 开关，该提交删掉开关改成 `#g3[data-party="multi"]:not(.immersive) .g-controls` 无条件 `rgba(255,255,255,.10)` + `backdrop-filter: blur(20px)` + 顶角 22px，沉浸态折叠条同款。
+- 改动 1（角标颜色）：`static/icons/badge_mute.png` 由红色（`#F05050`）改为白色（`#F0F0F0`，与本目录 `mic.png` / `camoff.png` 等白色图标同色），只改色彩通道、alpha 原样保留，几何不变。该图标唯一消费方是 `utils/icons.uts::getVolumeLevelIcons()` 的 `Mute`，三端渲染层（`CallParticipantView.kt` / `.swift` / `.ets`）都只在 `isGridCell` 下显示，因此只影响多人宫格按人静音角标；1V1 小窗角标本端尚未实现，不涉及。
+- 改动 2（常驻背景）：`ActiveCallView/index.uvue` 的 `:background` 由 `barBgLatched` 改为 `isMulti`，并删除 `barBgLatched` 这个 ref 与三处写入（`toggleImmersive` 进清屏、`isZoomed` 自动进清屏、`callId` 清空复位）。背景由 native 绘制（Android `0x14FFFFFF` + 顶角 44rpx、iOS `UIColor(white:1, alpha:0.08)`、鸿蒙 `COLOR_PANEL`），展开态与沉浸态折叠条共用同一条 `background`；退出通话时 `panelData` 仍由 `useLastValueWhileLeaving` 保持上一帧，不会在退场动画中掉背景。设计稿另有 `blur(20px)` 毛玻璃，三端 native 仍为纯半透明色，未引入实时模糊。
+- 范围与验证：`static/icons/badge_mute.png`、`components/CallView/CallView/ActiveCallView/index.uvue`、`FILE_MAP.md` 第 133 行与第 7 节、本文档；`ReadLints` 对改动源文件 0 诊断，`git diff --check` 通过。**未编译、未生成 HBuilderX 资源、未装机、未真机验证**；`unpackage/` 下 `badge_mute.png` 的旧红图由 HBuilderX 重新运行时覆盖。
+- 需真机确认：① 三端多人宫格里关麦的人左下角是白色 mic 斜杠角标，红色不再出现，浅色画面上仍能辨认；② 开启实时字幕不影响角标位置；③ 多人通话首次进入（展开态）底部栏就有半透明底 + 顶角圆角，单人 1V1 底部栏仍是透明；④ 多人进清屏（折叠条）背景与展开态一致，退出清屏不闪；⑤ 挂断退场期间背景不消失、下一条通话不被上一条的 latched 状态带走。
+
 ### 2026-12-10 Android 后台点浮窗回通话页再最小化落白屏（UTS 插件 Kotlin 已离线编译，未真机）
 
 - 现象（用户）：安卓全屏通话直接切后台出悬浮窗，点击浮窗回到通话页，再点通话页的悬浮窗按钮，回到的是白屏页面。

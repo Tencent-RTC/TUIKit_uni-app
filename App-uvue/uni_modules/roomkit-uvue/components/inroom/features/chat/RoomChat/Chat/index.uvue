@@ -1,0 +1,342 @@
+<template>
+  <view
+    class="room-chat-popup"
+    style="flex: 1; height: 100%;"
+    @touchstart.stop="noop"
+    @touchmove.stop="noop"
+    @touchend.stop="noop"
+    @touchcancel.stop="noop"
+  >
+    <text class="room-chat-popup__title">{{ t('RoomChat.Title', null) }}</text>
+
+    <view class="room-chat-popup__stage" style="flex: 1; height: 100%;">
+      <scroll-view
+        ref="scrollViewRef"
+        class="room-chat-popup__scroll"
+        :class="{ 'room-chat-popup__scroll--hidden': isFirstLoad }"
+        style="flex: 1; height: 100%;"
+        direction="vertical"
+        :bounces="true"
+        :enable-passive="true"
+        :show-scrollbar="false"
+        :scroll-with-animation="true"
+        :refresher-enabled="true"
+        :refresher-triggered="refreshing"
+        :upper-threshold="200"
+        :lower-threshold="200"
+        :scroll-into-view="scrollIntoView"
+        @scroll="handleScroll"
+        @refresherrefresh="handleRefresh"
+        @touchstart="handleListTouchStart"
+      >
+        <view v-if="refreshing" class="room-chat-popup__refresh">
+          <text class="room-chat-popup__refresh-text">{{ refreshText }}</text>
+        </view>
+        <view class="room-chat-popup__list">
+          <view v-for="(item, index) in messageItems" :id="item.key">
+            <RoomChatMessage
+              :key="item.key"
+              :message="item.message"
+              @resend="handleResend"
+              @reedit="handleReedit"
+            />
+          </view>
+          <view id="room-chat-tail" class="room-chat-popup__tail"></view>
+        </view>
+      </scroll-view>
+
+      <view v-if="isMessagesEmpty" class="room-chat-popup__empty">
+        <RoomIcon class="room-chat-popup__empty-icon" :src="EMPTY_ICON" mode="aspectFit" />
+        <text class="room-chat-popup__empty-text">{{ t('RoomChat.Empty', null) }}</text>
+      </view>
+
+      <view v-if="showJumpToLatest && !isMessagesEmpty" class="room-chat-popup__jump" @tap="scrollToBottom(true)">
+        <RoomIcon class="room-chat-popup__jump-icon" :src="COLLAPSE_ICON" />
+      </view>
+    </view>
+
+    <view class="room-chat-popup__divider"></view>
+
+    <RoomChatInput
+      ref="chatInput"
+      :roomID="roomID"
+      @sendStateChange="handleSendStateChange"
+      @layoutChange="handleLayoutChange"
+    />
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch, nextTick, onMounted } from 'vue'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { useMessageListState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageListState'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+import RoomChatMessage from '../Message/index.uvue'
+import RoomChatInput from '../MessageInput/index.uvue'
+import { MSG_STATUS_DELETED } from '@/uni_modules/roomkit-uvue/types/chat'
+import type { RoomChatRow } from '@/uni_modules/roomkit-uvue/types/chat'
+import { toChatObject } from '@/uni_modules/roomkit-uvue/utils/chatUtils'
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+    visible?: boolean
+  }>(),
+  {
+    roomID: '',
+    visible: false,
+  }
+)
+
+const COLLAPSE_ICON = '/uni_modules/roomkit-uvue/static/room_chat_collapse.png'
+const EMPTY_ICON = '/uni_modules/roomkit-uvue/static/room_chat_empty.png'
+const TAIL_ID = 'room-chat-tail'
+const NEAR_BOTTOM_PX = 32
+const REFRESH_SETTLE_MS = 500
+
+const isIOSPlatform: boolean = uni.getSystemInfoSync().platform === 'ios'
+
+const conversationID = computed<string>((): string => `group_${props.roomID}`)
+
+const listState = useMessageListState({ conversationID: conversationID.value })
+const messageList = listState.messageList
+
+const chatInput = ref<ComponentPublicInstance | null>(null)
+const scrollIntoView = ref<string>('')
+const isPinnedToBottom = ref<boolean>(true)
+const showJumpToLatest = ref<boolean>(false)
+const scrollViewRef = ref<UniElement | null>(null)
+const pendingScrollMessage = ref<any | null>(null)
+const isFirstLoad = ref<boolean>(true)
+const refreshing = ref<boolean>(false)
+const refreshText = ref<string>('下拉加载历史消息')
+const anchorTimers: number[] = []
+let isFirstLoadFinalized: boolean = false
+let hasUserTouchOnList: boolean = false
+
+const messageItems = computed<RoomChatRow[]>((): RoomChatRow[] => {
+  const out: RoomChatRow[] = []
+  const list = messageList.value
+  if (list == null || list.length == 0) return out
+  for (let i = 0; i < list.length; i++) {
+    const message: any = list[i]
+    if (message == null) continue
+    const m: UTSJSONObject = toChatObject(message)
+    if (m['status'] == MSG_STATUS_DELETED) continue
+    const idRaw: any | null = m['msgID']
+    const idStr: string = idRaw != null ? `${idRaw}` : `idx-${i}`
+    out.push({ key: `message-${idStr}`, message: message } as RoomChatRow)
+  }
+  return out
+})
+
+const isMessagesEmpty = computed<boolean>((): boolean => messageItems.value.length == 0)
+
+function jumpToKey(key: string): void {
+  if (scrollIntoView.value == key) {
+    scrollIntoView.value = ''
+    nextTick((): void => {
+      scrollIntoView.value = key
+    })
+    return
+  }
+  scrollIntoView.value = key
+}
+
+function clearAnchorTimers(): void {
+  for (let i = 0; i < anchorTimers.length; i++) {
+    clearTimeout(anchorTimers[i])
+  }
+  anchorTimers.length = 0
+}
+
+function scrollToBottom(animated: boolean): void {
+  isPinnedToBottom.value = true
+  showJumpToLatest.value = false
+  clearAnchorTimers()
+  jumpToKey(TAIL_ID)
+}
+
+const ANCHOR_SETTLE_DELAYS: number[] = [200, 450, 800]
+
+function scrollToKeyWithSettle(key: string): void {
+  clearAnchorTimers()
+  jumpToKey(key)
+  for (let i = 0; i < ANCHOR_SETTLE_DELAYS.length; i++) {
+    const timer = setTimeout((): void => {
+      jumpToKey(key)
+    }, ANCHOR_SETTLE_DELAYS[i])
+    anchorTimers.push(timer)
+  }
+}
+
+function handleScroll(event: UniScrollEvent): void {
+  const detail = event.detail
+  const contentHeight: number = detail.scrollHeight
+  if (contentHeight <= 0) return
+  const el = scrollViewRef.value
+  if (el == null) return
+  let layoutHeight = 0
+  try {
+    layoutHeight = el.getBoundingClientRect().height
+  } catch (e: any) {
+    return
+  }
+  if (layoutHeight <= 0) return
+  const distanceToBottom = contentHeight - detail.scrollTop - layoutHeight
+  const nearBottom = distanceToBottom <= NEAR_BOTTOM_PX
+  isPinnedToBottom.value = nearBottom
+  showJumpToLatest.value = !nearBottom
+}
+
+function handleRefresh(): void {
+  const triggeredByUser: boolean = hasUserTouchOnList
+  hasUserTouchOnList = false
+  if (!triggeredByUser || refreshing.value) return
+  refreshing.value = true
+  if (!listState.hasOlderMessages.value) {
+    refreshText.value = '没有更多历史消息'
+    setTimeout((): void => {
+      refreshing.value = false
+    }, REFRESH_SETTLE_MS)
+    return
+  }
+  refreshText.value = '加载中...'
+  const current = messageList.value
+  const firstMessage: any | null = current != null && current.length > 0 ? current[0] : null
+  if (firstMessage != null) pendingScrollMessage.value = firstMessage
+  listState.loadOlderMessages().then((): void => {
+    refreshText.value = '加载完成'
+    setTimeout((): void => {
+      refreshing.value = false
+    }, REFRESH_SETTLE_MS)
+  }).catch((error: any | null): void => {
+    refreshText.value = '加载失败'
+    pendingScrollMessage.value = null
+    setTimeout((): void => {
+      refreshing.value = false
+    }, REFRESH_SETTLE_MS)
+    console.error('[RoomChat] loadOlderMessages failed:', `${error}`)
+  })
+}
+
+function handleListTouchStart(event: UniTouchEvent): void {
+  if (event.touches.length == 0) return
+  hasUserTouchOnList = true
+  const input = chatInput.value
+  if (input != null) input.$callMethod('hideEmoji')
+  uni.hideKeyboard()
+}
+
+function handleSendStateChange(sending: boolean): void {
+  isPinnedToBottom.value = true
+  if (!sending) {
+    nextTick((): void => {
+      setTimeout((): void => {
+        scrollToBottom(false)
+      }, 0)
+    })
+  }
+}
+
+function handleLayoutChange(): void {
+  if (isPinnedToBottom.value) {
+    nextTick((): void => {
+      scrollToBottom(false)
+    })
+  }
+}
+
+function handleResend(msgID: string): void {
+  if (msgID.length == 0) return
+  const input = chatInput.value
+  if (input != null) input.$callMethod('resend', msgID)
+}
+
+function handleReedit(text: string): void {
+  if (text.length == 0) return
+  const input = chatInput.value
+  if (input != null) input.$callMethod('setDraft', text)
+}
+
+function finalizeFirstLoad(): void {
+  if (isFirstLoadFinalized) return
+  isFirstLoadFinalized = true
+  nextTick((): void => {
+    isFirstLoad.value = false
+    if (isIOSPlatform) {
+      setTimeout((): void => {
+        scrollToBottom(false)
+      }, 100)
+    } else {
+      scrollToBottom(false)
+    }
+  })
+}
+
+onMounted((): void => {
+  if (messageList.value != null && messageList.value.length > 0) {
+    nextTick((): void => {
+      finalizeFirstLoad()
+    })
+  }
+})
+
+watch(messageList, (newMessages: any[] | null, oldMessages: any[] | null): void => {
+  if (newMessages == null || newMessages.length == 0) return
+
+  if (isFirstLoad.value && newMessages.length > 0) {
+    nextTick((): void => {
+      finalizeFirstLoad()
+    })
+    return
+  }
+
+  if (pendingScrollMessage.value != null) {
+    const targetMessage: any | null = pendingScrollMessage.value
+    if (targetMessage == null) return
+    const targetMsgObj: UTSJSONObject = JSON.parse<UTSJSONObject>(JSON.stringify(targetMessage ?? new UTSJSONObject())) ?? new UTSJSONObject()
+    const msgIDRaw: any | null = targetMsgObj['msgID']
+    pendingScrollMessage.value = null
+    nextTick((): void => {
+      setTimeout((): void => {
+        const msgId: string = msgIDRaw != null ? `${msgIDRaw}` : ''
+        if (msgId.length > 0) scrollToKeyWithSettle(`message-${msgId}`)
+      }, 600)
+    })
+    return
+  }
+
+  const hasNewMessage: boolean = oldMessages == null || oldMessages.length == 0 || newMessages.length > oldMessages.length
+  if (!hasNewMessage) return
+
+  const lastMessage: any = newMessages[newMessages.length - 1]
+  const lastMsgObj: UTSJSONObject = toChatObject(lastMessage)
+  const isMyMessage: boolean = lastMsgObj['isSentBySelf'] == true
+
+  if (isMyMessage || !showJumpToLatest.value) {
+    nextTick((): void => {
+      setTimeout((): void => {
+        scrollToBottom(false)
+      }, 100)
+    })
+  }
+}, { immediate: false })
+
+watch(
+  (): boolean => props.visible,
+  (isVisible: boolean) => {
+    if (isVisible) {
+      isPinnedToBottom.value = true
+      scrollToBottom(false)
+    } else {
+      uni.hideKeyboard()
+    }
+  }
+)
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

@@ -1,6 +1,5 @@
 package uts.sdk.modules.atomicx.kotlin.callview
 
-import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -54,122 +53,100 @@ internal object CallGridGeometryCalculator {
             )
         }
 
-        val topAnchor = TOP_ANCHOR_PT * safeHeight / DESIGN_HEIGHT_PT
-        val singleRowBottomAnchor = SINGLE_ROW_BOTTOM_PT * safeHeight / DESIGN_HEIGHT_PT
         val focusMode = focusedIndex in 0 until participantCount
-        val columns = if (focusMode) focusColumns(participantCount) else matrixColumns(participantCount)
-        val rows = if (focusMode) 2 else ceil(participantCount.toFloat() / columns).toInt()
+        val mosaic = mosaicFrames(participantCount, if (focusMode) focusedIndex else -1)
+        val mosaicHeight = mosaic.maxOf { it.bottom }
+        val topAnchor = TOP_ANCHOR_PT * safeHeight / DESIGN_HEIGHT_PT
         val baseGridWidth = min(screenWidth, screenHeight) - SIDE_MARGIN_DP * 2 * density
-        val availableHeight = (safeHeight - topAnchor).coerceAtLeast(0f)
-        val heightLimitedWidth = if (focusMode) {
-            availableHeight / (1f + 1f / columns)
-        } else {
-            availableHeight * columns / rows
+        val gridWidth = minOf(containerWidth.toDouble(), baseGridWidth.toDouble(), (safeHeight - topAnchor) / mosaicHeight)
+            .coerceAtLeast(0.0)
+        val xOffset = (containerWidth - gridWidth) / 2
+        val frames = mosaic.map { frame ->
+            frameFromIdealEdges(
+                left = xOffset + frame.left * gridWidth,
+                top = topAnchor + frame.top * gridWidth,
+                right = xOffset + frame.right * gridWidth,
+                bottom = topAnchor + frame.bottom * gridWidth,
+            )
         }
-        // 竖屏保持设计宽度；横屏/矮容器等比缩小，保证大格与小格行均不被裁切。
-        val gridWidth = min(baseGridWidth, heightLimitedWidth).coerceAtLeast(0f)
-        val xOffset = (containerWidth - gridWidth) / 2f
-        val frames = if (focusMode) {
-            focusFrames(participantCount, focusedIndex, gridWidth, xOffset, topAnchor)
-        } else {
-            matrixFrames(participantCount, gridWidth, xOffset, topAnchor, singleRowBottomAnchor, safeHeight)
+
+        val columns = when {
+            participantCount == 1 -> 1
+            participantCount > 4 || focusMode -> 3
+            else -> 2
         }
-        val left = frames.minOf { it.left }
-        val top = frames.minOf { it.top }
-        val right = frames.maxOf { it.right }
+        val rows = when {
+            participantCount > 4 -> (participantCount + 2) / 3 + if (focusMode) 1 else 0
+            participantCount > 2 || (participantCount == 2 && focusMode) -> 2
+            else -> 1
+        }
         val bottom = frames.maxOf { it.bottom }
-        val captionTop = max(minimumCaptionTop, bottom + CAPTION_GAP_DP * density).roundToInt()
         return CallGridGeometry(
             frames = frames,
             columns = columns,
             rows = rows,
             isFocusMode = focusMode,
-            contentLeft = left,
-            contentTop = top,
-            contentRight = right,
+            contentLeft = frames.minOf { it.left },
+            contentTop = frames.minOf { it.top },
+            contentRight = frames.maxOf { it.right },
             contentBottom = bottom,
-            captionTop = captionTop,
+            captionTop = max(minimumCaptionTop, bottom + CAPTION_GAP_DP * density).roundToInt(),
         )
     }
 
-    private fun matrixFrames(
-        count: Int,
-        gridWidth: Float,
-        xOffset: Float,
-        topAnchor: Float,
-        singleRowBottomAnchor: Float,
-        containerHeight: Int,
-    ): List<CallGridCellFrame> {
-        val columns = matrixColumns(count)
-        val rows = ceil(count.toFloat() / columns).toInt()
-        val cellSide = gridWidth / columns
-        val yStart = if (rows == 1) {
-            val centered = (topAnchor + singleRowBottomAnchor - cellSide) / 2f
-            max(topAnchor, min(centered, containerHeight - cellSide))
-        } else {
-            topAnchor
-        }
-        return (0 until count).map { index ->
-            val row = index / columns
-            val column = index % columns
-            frameFromIdealEdges(
-                left = xOffset + column * cellSide,
-                top = yStart + row * cellSide,
-                right = xOffset + (column + 1) * cellSide,
-                bottom = yStart + (row + 1) * cellSide,
-            )
-        }
-    }
+    private data class MosaicFrame(val left: Double, val top: Double, val right: Double, val bottom: Double)
 
-    private fun focusFrames(
-        count: Int,
-        focusedIndex: Int,
-        gridWidth: Float,
-        xOffset: Float,
-        topAnchor: Float,
-    ): List<CallGridCellFrame> {
-        val smallColumns = focusColumns(count)
-        val smallSide = gridWidth / smallColumns
-        var smallPosition = 0
-        return (0 until count).map { index ->
-            if (index == focusedIndex) {
-                frameFromIdealEdges(
-                    left = xOffset,
-                    top = topAnchor,
-                    right = xOffset + gridWidth,
-                    bottom = topAnchor + gridWidth,
-                )
-            } else {
-                val position = smallPosition++
-                frameFromIdealEdges(
-                    left = xOffset + position * smallSide,
-                    top = topAnchor + gridWidth,
-                    right = xOffset + (position + 1) * smallSide,
-                    bottom = topAnchor + gridWidth + smallSide,
-                )
+    private fun mosaicFrames(count: Int, focusedIndex: Int): List<MosaicFrame> {
+        if (count == 1) return listOf(square(0.0, 0.0, 1.0))
+
+        val third = 1.0 / 3
+        if (count <= 4) {
+            if (focusedIndex >= 0) {
+                return List(count) { index ->
+                    val smallSlot = if (index < focusedIndex) index else index - 1
+                    if (index == focusedIndex) square(0.0, 0.0, 1.0) else square(smallSlot * third, 1.0, third)
+                }
+            }
+            val firstY = if (count == 2) 1.0 / 5 else 0.0
+            return List(count) { index ->
+                val x = if (count == 3 && index == 2) 0.25 else (index % 2) * 0.5
+                square(x, firstY + (index / 2) * 0.5, 0.5)
             }
         }
-    }
 
-    private fun frameFromIdealEdges(left: Float, top: Float, right: Float, bottom: Float): CallGridCellFrame {
-        return CallGridCellFrame(left.roundToInt(), top.roundToInt(), right.roundToInt(), bottom.roundToInt())
-    }
-
-    private fun matrixColumns(count: Int): Int {
-        return when (count) {
-            1 -> 1
-            2 -> 2
-            3 -> 3
-            4 -> 2
-            else -> 3
+        val frames = ArrayList<MosaicFrame>(count)
+        var y = 0.0
+        for (start in 0 until count step 3) {
+            val focusSlot = focusedIndex - start
+            val focusedRow = focusSlot in 0 until 3
+            for (slot in 0 until min(3, count - start)) {
+                frames += when {
+                    !focusedRow -> square(slot * third, y, third)
+                    slot == focusSlot -> square(if (focusSlot == 0) 0.0 else third, y, 2 * third)
+                    else -> {
+                        val smallSlot = if (slot < focusSlot) slot else slot - 1
+                        square(if (focusSlot == 0) 2 * third else 0.0, y + smallSlot * third, third)
+                    }
+                }
+            }
+            y += if (focusedRow) 2 * third else third
         }
+        return frames
     }
 
-    private fun focusColumns(count: Int): Int = if (count <= 5) 4 else count - 1
+    private fun square(x: Double, y: Double, side: Double): MosaicFrame = MosaicFrame(x, y, x + side, y + side)
+
+    private fun frameFromIdealEdges(left: Double, top: Double, right: Double, bottom: Double): CallGridCellFrame {
+        return CallGridCellFrame(
+            (left + 0.000001).roundToInt(),
+            (top + 0.000001).roundToInt(),
+            (right + 0.000001).roundToInt(),
+            (bottom + 0.000001).roundToInt(),
+        )
+    }
 
     private const val SIDE_MARGIN_DP = 24f
     private const val DESIGN_HEIGHT_PT = 852f
     private const val TOP_ANCHOR_PT = 114f
-    private const val SINGLE_ROW_BOTTOM_PT = 456f
     private const val CAPTION_GAP_DP = 12f
 }

@@ -2,7 +2,7 @@ import UIKit
 
 /// 参与者栅格布局（对齐 Android `CallGridLayout`）。
 ///
-/// 格子为正方形、紧密排布，仅内容外轮廓四角做圆角裁剪；聚焦模式下首格放大、其余缩至底部一行。
+/// 以实际格子边界计算内容范围和外轮廓圆角，聚焦排布由几何计算器决定。
 /// 显示顺序由 `submitOrder` 显式提供，与子视图添加顺序解耦，便于复用视频视图。
 final class CallGridLayout: UIView {
 

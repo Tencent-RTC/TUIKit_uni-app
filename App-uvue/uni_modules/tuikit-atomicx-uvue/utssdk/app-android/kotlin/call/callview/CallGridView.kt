@@ -6,7 +6,6 @@ import android.transition.ChangeBounds
 import android.transition.TransitionManager
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.tencent.imsdk.v2.V2TIMManager
@@ -29,9 +28,8 @@ import kotlinx.coroutines.supervisorScope
  *     与 CallFloatView 同套（CallBackgroundBlur）。格子铺满时被盖住，仅在空隙/等待/无画面时露出。
  *   · 深蓝灰渐变底（--bg-dark：#1D222A → #0E0F13）：作为模糊图未就绪/无头像时的二级兜底，
  *     也避免 uniapp nvue 宿主不提供页面渐变、留透明透出 webview 纯黑。
- * - self 占首格，聚焦格保持首位
- * - 点击规则：2..4 人点非首格移动置顶并聚焦，点首格切换聚焦；其余点击切换该格聚焦
- * - 新聚焦格 zoom-pop 反馈；成员增删 fade/scale 过渡
+ * - 本人默认占首格；2–4 人点击非首格时置首并聚焦，5 人起只切换聚焦对象。
+ * - 聚焦切换使用宫格布局过渡；成员增删仍使用淡入淡出和缩放过渡。
  */
 class CallGridView(context: Context) : FrameLayout(context) {
 
@@ -163,8 +161,8 @@ class CallGridView(context: Context) : FrameLayout(context) {
     private fun applyParticipantOrder(pairs: List<Pair<String, CallParticipantStatus>>) {
         val orderedIds = buildOrderedIds(pairs)
         val statusById = pairs.toMap()
-        val currentIds = participants.map { it.getParticipantId() }
-        if (currentIds != orderedIds) {
+        val currentIds = participants.map { it.getParticipantId() }.toSet()
+        if (currentIds != orderedIds.toSet()) {
             beginGridTransition()
 
             val leaving = participants.filter { it.getParticipantId() !in orderedIds }
@@ -196,7 +194,7 @@ class CallGridView(context: Context) : FrameLayout(context) {
         for (view in participants) {
             view.setParticipantStatus(statusById[view.getParticipantId()] ?: CallParticipantStatus.None)
         }
-        syncFocusIndex(animated = false, previousFocused = focusedUserId)
+        syncFocusIndex()
     }
 
     private fun createParticipantView(id: String, status: CallParticipantStatus): CallParticipantView {
@@ -217,54 +215,22 @@ class CallGridView(context: Context) : FrameLayout(context) {
         if (index < 0) {
             return
         }
-        val count = participants.size
-        val previousFocused = focusedUserId
-        if (count in 2..4) {
-            if (index == 0) {
-                focusedUserId = if (previousFocused == id) "" else id
-            } else {
-                firstSlotUserId = id
-                focusedUserId = id
-                beginGridTransition()
-                val mover = participants.removeAt(index)
-                participants.add(0, mover)
-                gridLayout.submitOrder(ArrayList(participants))
-            }
+        beginGridTransition()
+        if (participants.size in 2..4 && index != 0) {
+            firstSlotUserId = id
+            focusedUserId = id
+            val mover = participants.removeAt(index)
+            participants.add(0, mover)
+            gridLayout.submitOrder(ArrayList(participants))
         } else {
-            focusedUserId = if (previousFocused == id) "" else id
+            focusedUserId = if (focusedUserId == id) "" else id
         }
-        syncFocusIndex(animated = true, previousFocused = previousFocused)
+        syncFocusIndex()
     }
 
-    private fun syncFocusIndex(animated: Boolean, previousFocused: String? = null) {
+    private fun syncFocusIndex() {
         val targetIndex = participants.indexOfFirst { it.getParticipantId() == focusedUserId }
-        val changed = gridLayout.showLargeViewIndex != (if (targetIndex >= 0) targetIndex else CallGridLayout.DEFAULT_INDEX)
-        if (animated && changed) {
-            beginGridTransition()
-        }
         gridLayout.showLargeViewIndex = if (targetIndex >= 0) targetIndex else CallGridLayout.DEFAULT_INDEX
-        if (targetIndex >= 0 && previousFocused != null && previousFocused != focusedUserId) {
-            playZoomPop(targetIndex)
-        }
-    }
-
-    private fun playZoomPop(cellIndex: Int) {
-        val targetUserId = participants.getOrNull(cellIndex)?.getParticipantId() ?: return
-        gridLayout.post {
-            // 捕获用户 ID，避免 post 执行前成员增删导致动画落到错格。
-            val cell = participants.firstOrNull { it.getParticipantId() == targetUserId } ?: return@post
-            cell.animate().cancel()
-            cell.scaleX = 0.88f
-            cell.scaleY = 0.88f
-            cell.alpha = 0.6f
-            cell.animate()
-                .scaleX(1f)
-                .scaleY(1f)
-                .alpha(1f)
-                .setDuration(ZOOM_POP_DURATION_MS)
-                .setInterpolator(DecelerateInterpolator())
-                .start()
-        }
     }
 
     private fun animateIn(view: View) {
@@ -349,7 +315,6 @@ class CallGridView(context: Context) : FrameLayout(context) {
 
     companion object {
         private const val GRID_TRANSITION_DURATION_MS = 250L
-        private const val ZOOM_POP_DURATION_MS = 180L
         // 对齐设计稿 general/theme.css：无画面底色 #1D222A → --bg-dark #0E0F13（180deg 渐变）
         private const val COLOR_BG_TOP = 0xFF1D222A.toInt()
         private const val COLOR_BG_BOTTOM = 0xFF0E0F13.toInt()

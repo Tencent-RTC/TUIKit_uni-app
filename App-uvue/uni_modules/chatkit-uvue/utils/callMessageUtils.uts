@@ -1,0 +1,168 @@
+import { useCallState } from '@/uni_modules/tuikit-atomicx-uvue/state/call/CallState'
+import { CallParticipantStatus } from '@/uni_modules/tuikit-atomicx-uvue/types/call/call'
+import { t } from '../locales/index'
+
+export type CallMessageData = {
+  actionType: number
+  groupID: string
+  callType: number
+  callEnd: number
+  cmd: string
+  lineBusy: string
+  message: string
+}
+
+function asObject(value: any | null): UTSJSONObject {
+  return JSON.parse<UTSJSONObject>(JSON.stringify(value ?? new UTSJSONObject())) ?? new UTSJSONObject()
+}
+
+function readString(obj: UTSJSONObject, key: string): string {
+  const raw: any | null = obj[key]
+  return typeof raw == 'string' ? raw as string : ''
+}
+
+function readNumber(obj: UTSJSONObject, key: string): number {
+  const raw: any | null = obj[key]
+  return typeof raw == 'number' ? raw as number : 0
+}
+
+function readObject(obj: UTSJSONObject, key: string): UTSJSONObject | null {
+  const raw: any | null = obj[key]
+  if (raw == null) return null
+  try {
+    if (typeof raw == 'string') {
+      const text: string = raw as string
+      if (text.length == 0) return null
+      return JSON.parse<UTSJSONObject>(text)
+    }
+    return asObject(raw)
+  } catch (e: any) {
+    return null
+  }
+}
+
+function readCustomDataText(message: any | null): string {
+  const payload = readObject(asObject(message), 'messagePayload')
+  if (payload == null) return ''
+  const direct = readString(payload!, 'customData')
+  if (direct.length > 0) return direct
+  const legacy = readObject(payload!, 'customMessage')
+  if (legacy != null) {
+    const legacyData = readString(legacy!, 'customData')
+    if (legacyData.length > 0) return legacyData
+  }
+  return readString(payload!, 'data')
+}
+
+function getSenderName(message: any | null): string {
+  const msg = asObject(message)
+  const from = readObject(msg, 'from')
+  if (from != null) {
+    const remark = readString(from!, 'friendRemark')
+    if (remark.length > 0) return remark
+    const nameCard = readString(from!, 'nameCard')
+    if (nameCard.length > 0) return nameCard
+    const nickname = readString(from!, 'nickname')
+    if (nickname.length > 0) return nickname
+    const userID = readString(from!, 'userID')
+    if (userID.length > 0) return userID
+  }
+  return readString(msg, 'sender')
+}
+
+export function parseCallMessageData(message: any | null): CallMessageData | null {
+  if (message == null) return null
+  const text = readCustomDataText(message)
+  if (text.length == 0) return null
+  let content: UTSJSONObject | null = null
+  try {
+    content = JSON.parse<UTSJSONObject>(text)
+  } catch (e: any) {
+    return null
+  }
+  if (content == null || readNumber(content!, 'businessID') != 1) return null
+  const callInfo = readObject(content!, 'data')
+  const inner = callInfo != null ? readObject(callInfo!, 'data') : null
+  return {
+    actionType: readNumber(content!, 'actionType'),
+    groupID: readString(content!, 'groupID'),
+    callType: callInfo != null ? readNumber(callInfo!, 'call_type') : 0,
+    callEnd: callInfo != null ? readNumber(callInfo!, 'call_end') : 0,
+    cmd: inner != null ? readString(inner!, 'cmd') : '',
+    lineBusy: callInfo != null ? readString(callInfo!, 'line_busy') : '',
+    message: inner != null ? readString(inner!, 'message') : '',
+  } as CallMessageData
+}
+
+export function isCallMessage(message: any | null): boolean {
+  return parseCallMessageData(message) != null
+}
+
+export function isGroupCallMessage(message: any | null, conversationID: string): boolean {
+  return isCallMessage(message) && conversationID.startsWith('group_')
+}
+
+export function isVideoCall(data: CallMessageData | null): boolean {
+  if (data == null) return false
+  return data!.callType == 2 || data!.cmd == 'videoCall' || data!.cmd == 'switchToVideo'
+}
+
+function formatCallDuration(seconds: number): string {
+  if (seconds <= 0) return '00:00'
+  const minutes = Math.floor((seconds % 3600) / 60)
+  const secs = Math.floor(seconds % 60)
+  const mm = minutes < 10 ? '0' + minutes.toString() : minutes.toString()
+  const ss = secs < 10 ? '0' + secs.toString() : secs.toString()
+  return mm + ':' + ss
+}
+
+export function getCallMessageText(message: any | null, showSenderName: boolean = true): string {
+  const data = parseCallMessageData(message)
+  if (data == null) return t('ml.callMessage', null)
+  const senderName = showSenderName ? getSenderName(message) : ''
+  const isGroup = data!.groupID.length > 0
+  const isSelf = asObject(message)['isSentBySelf'] == true
+  const cmd = data!.cmd
+  switch (data!.actionType) {
+    case 1:
+      if (cmd == 'audioCall' || cmd == 'videoCall') {
+        return isGroup && senderName.length > 0 ? t('ml.callGroupStarted', { name: senderName } as UTSJSONObject) : t('ml.callStarted', null)
+      }
+      if (cmd == 'hangup') {
+        return isGroup ? t('ml.callEnded', null) : t('ml.callDuration', { duration: formatCallDuration(data!.callEnd) } as UTSJSONObject)
+      }
+      if (cmd == 'switchToAudio') return t('ml.callSwitchToAudio', null)
+      if (cmd == 'switchToVideo') return t('ml.callSwitchToVideo', null)
+      return t('ml.callStarted', null)
+    case 2:
+      if (isGroup && senderName.length > 0) return t('ml.callGroupCanceled', { name: senderName } as UTSJSONObject)
+      return isSelf ? t('ml.callCanceled', null) : t('ml.callCanceledByPeer', null)
+    case 3:
+      if (cmd == 'switchToAudio') return t('ml.callSwitchToAudio', null)
+      if (cmd == 'switchToVideo') return t('ml.callSwitchToVideo', null)
+      return isGroup && senderName.length > 0 ? t('ml.callGroupAccepted', { name: senderName } as UTSJSONObject) : t('ml.callAccepted', null)
+    case 4:
+      if (isGroup && senderName.length > 0) return t('ml.callGroupRejected', { name: senderName } as UTSJSONObject)
+      if (data!.lineBusy == 'line_busy' || data!.message == 'lineBusy') {
+        return isSelf ? t('ml.callLineBusy', null) : t('ml.callLineBusyMissed', null)
+      }
+      return isSelf ? t('ml.callRejectedByPeer', null) : t('ml.callRejected', null)
+    case 5:
+      if (cmd == 'switchToAudio') return t('ml.callSwitchToAudio', null)
+      if (cmd == 'switchToVideo') return t('ml.callSwitchToVideo', null)
+      if (isGroup && senderName.length > 0) return t('ml.callGroupNoResponse', { name: senderName } as UTSJSONObject)
+      return isSelf ? t('ml.callNoResponse', null) : t('ml.callMissed', null)
+    default:
+      return t('ml.callMessage', null)
+  }
+}
+
+export function getCallAbstract(message: any | null): string {
+  return isVideoCall(parseCallMessageData(message)) ? t('cl.videoCall', null) : t('cl.voiceCall', null)
+}
+
+export function isInCallNow(): boolean {
+  const selfInfo = useCallState().selfInfo.value
+  if (selfInfo == null) return false
+  return selfInfo!.status == CallParticipantStatus.Waiting || selfInfo!.status == CallParticipantStatus.Accept
+}

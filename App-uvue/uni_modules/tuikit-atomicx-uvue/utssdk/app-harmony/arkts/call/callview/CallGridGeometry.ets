@@ -1,7 +1,6 @@
 const SIDE_MARGIN: number = 24
 const DESIGN_HEIGHT: number = 852
 const TOP_ANCHOR: number = 114
-const SINGLE_ROW_BOTTOM: number = 456
 const MIN_CAPTION_TOP: number = 468
 const CAPTION_GAP: number = 12
 const CORNER_RADIUS: number = 12
@@ -40,77 +39,60 @@ export class CallGridGeometry {
   captionTop: number = 0
 }
 
-function matrixColumns(count: number): number {
-  if (count === 1) {
-    return 1
-  }
-  if (count === 2) {
-    return 2
-  }
-  if (count === 3) {
-    return 3
-  }
-  if (count === 4) {
-    return 2
-  }
-  return 3
-}
-
-function focusColumns(count: number): number {
-  return count <= 5 ? 4 : count - 1
-}
-
 function frameFromEdges(left: number, top: number, right: number, bottom: number): CallGridFrame {
   const frame = new CallGridFrame()
-  const l = Math.round(left)
-  const t = Math.round(top)
-  frame.x = l
-  frame.y = t
-  frame.width = Math.round(right) - l
-  frame.height = Math.round(bottom) - t
+  frame.x = Math.round(left + 0.000001)
+  frame.y = Math.round(top + 0.000001)
+  frame.width = Math.round(right + 0.000001) - frame.x
+  frame.height = Math.round(bottom + 0.000001) - frame.y
   return frame
 }
 
-function matrixFrames(count: number, gridWidth: number, xOffset: number, topAnchor: number,
-  singleRowBottom: number, containerHeight: number): CallGridFrame[] {
-  const columns = matrixColumns(count)
-  const rows = Math.ceil(count / columns)
-  const cellSide = gridWidth / columns
-  let yStart = topAnchor
-  if (rows === 1) {
-    const centered = (topAnchor + singleRowBottom - cellSide) / 2
-    yStart = Math.max(topAnchor, Math.min(centered, containerHeight - cellSide))
-  }
-  const frames: CallGridFrame[] = []
-  for (let index = 0; index < count; index++) {
-    const row = Math.floor(index / columns)
-    const column = index % columns
-    frames.push(frameFromEdges(
-      xOffset + column * cellSide,
-      yStart + row * cellSide,
-      xOffset + (column + 1) * cellSide,
-      yStart + (row + 1) * cellSide))
-  }
-  return frames
+function square(x: number, y: number, side: number): CallGridFrame {
+  const frame = new CallGridFrame()
+  frame.x = x
+  frame.y = y
+  frame.width = side
+  frame.height = side
+  return frame
 }
 
-function focusFrames(count: number, focusedIndex: number, gridWidth: number, xOffset: number,
-  topAnchor: number): CallGridFrame[] {
-  const smallSide = gridWidth / focusColumns(count)
-  let smallPosition = 0
+function mosaicFrames(count: number, focusedIndex: number): CallGridFrame[] {
+  if (count === 1) {
+    return [square(0, 0, 1)]
+  }
+
+  const third = 1 / 3
   const frames: CallGridFrame[] = []
-  for (let index = 0; index < count; index++) {
-    if (index === focusedIndex) {
-      frames.push(frameFromEdges(xOffset, topAnchor, xOffset + gridWidth, topAnchor + gridWidth))
-      continue
+  if (count <= 4) {
+    const firstY = count === 2 ? 1 / 5 : 0
+    for (let index = 0; index < count; index++) {
+      if (focusedIndex >= 0) {
+        const smallSlot = index < focusedIndex ? index : index - 1
+        frames.push(index === focusedIndex ? square(0, 0, 1) : square(smallSlot * third, 1, third))
+      } else {
+        const x = count === 3 && index === 2 ? 0.25 : (index % 2) * 0.5
+        frames.push(square(x, firstY + Math.floor(index / 2) * 0.5, 0.5))
+      }
     }
-    const position = smallPosition
-    smallPosition = smallPosition + 1
-    frames.push(frameFromEdges(
-      xOffset + position * smallSide,
-      topAnchor + gridWidth,
-      xOffset + (position + 1) * smallSide,
-      topAnchor + gridWidth + smallSide))
+    return frames
+  }
+
+  let y = 0
+  for (let start = 0; start < count; start += 3) {
+    const focusSlot = focusedIndex - start
+    const focusedRow = focusSlot >= 0 && focusSlot < 3
+    for (let slot = 0; slot < Math.min(3, count - start); slot++) {
+      if (!focusedRow) {
+        frames.push(square(slot * third, y, third))
+      } else if (slot === focusSlot) {
+        frames.push(square(focusSlot === 0 ? 0 : third, y, 2 * third))
+      } else {
+        const smallSlot = slot < focusSlot ? slot : slot - 1
+        frames.push(square(focusSlot === 0 ? 2 * third : 0, y + smallSlot * third, third))
+      }
+    }
+    y += focusedRow ? 2 * third : third
   }
   return frames
 }
@@ -138,43 +120,42 @@ export function calculateCallGridGeometry(containerWidth: number, containerHeigh
   screenHeight: number, participantCount: number, focusedIndex: number): CallGridGeometry {
   const geometry = new CallGridGeometry()
   const safeHeight = containerHeight > 0 ? containerHeight : screenHeight
-  const minimumCaptionTop = MIN_CAPTION_TOP * safeHeight / DESIGN_HEIGHT
+  geometry.captionTop = MIN_CAPTION_TOP * safeHeight / DESIGN_HEIGHT
   if (participantCount <= 0 || containerWidth <= 0 || safeHeight <= 0) {
-    geometry.captionTop = minimumCaptionTop
     return geometry
   }
-  const topAnchor = TOP_ANCHOR * safeHeight / DESIGN_HEIGHT
-  const singleRowBottom = SINGLE_ROW_BOTTOM * safeHeight / DESIGN_HEIGHT
+
   const focusMode = focusedIndex >= 0 && focusedIndex < participantCount
-  const columns = focusMode ? focusColumns(participantCount) : matrixColumns(participantCount)
-  const rows = focusMode ? 2 : Math.ceil(participantCount / columns)
-  const baseGridWidth = Math.min(screenWidth, screenHeight) - SIDE_MARGIN * 2
-  const availableHeight = Math.max(0, safeHeight - topAnchor)
-  const heightLimitedWidth = focusMode ? availableHeight / (1 + 1 / columns) : availableHeight * columns / rows
-  const gridWidth = Math.max(0, Math.min(baseGridWidth, heightLimitedWidth))
-  const xOffset = (containerWidth - gridWidth) / 2
-  const frames = focusMode
-    ? focusFrames(participantCount, focusedIndex, gridWidth, xOffset, topAnchor)
-    : matrixFrames(participantCount, gridWidth, xOffset, topAnchor, singleRowBottom, safeHeight)
-  let left = Number.MAX_VALUE
-  let top = Number.MAX_VALUE
-  let right = -Number.MAX_VALUE
-  let bottom = -Number.MAX_VALUE
-  frames.forEach((frame: CallGridFrame): void => {
-    left = Math.min(left, frame.x)
-    top = Math.min(top, frame.y)
-    right = Math.max(right, frame.x + frame.width)
-    bottom = Math.max(bottom, frame.y + frame.height)
+  const mosaic = mosaicFrames(participantCount, focusMode ? focusedIndex : -1)
+  let mosaicHeight = 0
+  mosaic.forEach((frame: CallGridFrame): void => {
+    mosaicHeight = Math.max(mosaicHeight, frame.y + frame.height)
   })
+  const topAnchor = TOP_ANCHOR * safeHeight / DESIGN_HEIGHT
+  const baseGridWidth = Math.min(screenWidth, screenHeight) - SIDE_MARGIN * 2
+  const gridWidth = Math.max(0, Math.min(containerWidth, baseGridWidth, (safeHeight - topAnchor) / mosaicHeight))
+  const xOffset = (containerWidth - gridWidth) / 2
+  const frames = mosaic.map((frame: CallGridFrame): CallGridFrame => frameFromEdges(
+    xOffset + frame.x * gridWidth,
+    topAnchor + frame.y * gridWidth,
+    xOffset + (frame.x + frame.width) * gridWidth,
+    topAnchor + (frame.y + frame.height) * gridWidth))
+
   geometry.frames = frames
-  geometry.columns = columns
-  geometry.rows = rows
+  geometry.columns = participantCount === 1 ? 1 : (participantCount > 4 || focusMode ? 3 : 2)
+  geometry.rows = participantCount > 4
+    ? Math.ceil(participantCount / 3) + (focusMode ? 1 : 0)
+    : (participantCount > 2 || (participantCount === 2 && focusMode) ? 2 : 1)
   geometry.isFocusMode = focusMode
-  geometry.contentLeft = left
-  geometry.contentTop = top
-  geometry.contentRight = right
-  geometry.contentBottom = bottom
-  geometry.captionTop = Math.max(minimumCaptionTop, bottom + CAPTION_GAP)
+  geometry.contentLeft = frames[0].x
+  geometry.contentTop = frames[0].y
+  frames.forEach((frame: CallGridFrame): void => {
+    geometry.contentLeft = Math.min(geometry.contentLeft, frame.x)
+    geometry.contentTop = Math.min(geometry.contentTop, frame.y)
+    geometry.contentRight = Math.max(geometry.contentRight, frame.x + frame.width)
+    geometry.contentBottom = Math.max(geometry.contentBottom, frame.y + frame.height)
+  })
+  geometry.captionTop = Math.max(geometry.captionTop, geometry.contentBottom + CAPTION_GAP)
   geometry.corners = frames.map((frame: CallGridFrame): CallGridCorners => cornersFor(frame, geometry))
   return geometry
 }

@@ -21,7 +21,6 @@ enum CallGridGeometryCalculator {
     private static let sideMargin: CGFloat = 24
     private static let designHeight: CGFloat = 852
     private static let topAnchorPt: CGFloat = 114
-    private static let singleRowBottomPt: CGFloat = 456
     private static let captionGap: CGFloat = 12
 
     static func calculate(
@@ -33,115 +32,89 @@ enum CallGridGeometryCalculator {
         focusedIndex: Int
     ) -> CallGridGeometry {
         let safeHeight = containerHeight > 0 ? containerHeight : screenHeight
-        let minimumCaptionTop = 468 * safeHeight / designHeight
-        if participantCount <= 0 || containerWidth <= 0 || safeHeight <= 0 {
-            var geometry = CallGridGeometry()
-            geometry.captionTop = minimumCaptionTop
-            return geometry
-        }
+        var geometry = CallGridGeometry()
+        geometry.captionTop = 468 * safeHeight / designHeight
+        guard participantCount > 0, containerWidth > 0, safeHeight > 0 else { return geometry }
+
+        let focusMode = (0..<participantCount).contains(focusedIndex)
+        let mosaic = mosaicFrames(count: participantCount, focusedIndex: focusMode ? focusedIndex : -1)
+        guard let mosaicHeight = mosaic.map(\.maxY).max(), mosaicHeight > 0 else { return geometry }
 
         let topAnchor = topAnchorPt * safeHeight / designHeight
-        let singleRowBottomAnchor = singleRowBottomPt * safeHeight / designHeight
-        let focusMode = focusedIndex >= 0 && focusedIndex < participantCount
-        let columns = focusMode ? focusColumns(participantCount) : matrixColumns(participantCount)
-        let rows = focusMode ? 2 : Int(ceil(CGFloat(participantCount) / CGFloat(columns)))
         let baseGridWidth = min(screenWidth, screenHeight) - sideMargin * 2
-        let availableHeight = max(0, safeHeight - topAnchor)
-        let heightLimitedWidth: CGFloat = focusMode
-            ? availableHeight / (1 + 1 / CGFloat(columns))
-            : availableHeight * CGFloat(columns) / CGFloat(rows)
-        let gridWidth = max(0, min(baseGridWidth, heightLimitedWidth))
+        let gridWidth = max(0, min(containerWidth, baseGridWidth, (safeHeight - topAnchor) / mosaicHeight))
         let xOffset = (containerWidth - gridWidth) / 2
+        let frames = mosaic.map { frame in
+            frameFromEdges(
+                left: xOffset + frame.minX * gridWidth,
+                top: topAnchor + frame.minY * gridWidth,
+                right: xOffset + frame.maxX * gridWidth,
+                bottom: topAnchor + frame.maxY * gridWidth)
+        }
 
-        let frames: [CGRect] = focusMode
-            ? focusFrames(count: participantCount, focusedIndex: focusedIndex, gridWidth: gridWidth, xOffset: xOffset, topAnchor: topAnchor)
-            : matrixFrames(count: participantCount, gridWidth: gridWidth, xOffset: xOffset, topAnchor: topAnchor, singleRowBottomAnchor: singleRowBottomAnchor, containerHeight: safeHeight)
-
-        let left = frames.map { $0.minX }.min() ?? 0
-        let top = frames.map { $0.minY }.min() ?? 0
-        let right = frames.map { $0.maxX }.max() ?? 0
-        let bottom = frames.map { $0.maxY }.max() ?? 0
-        let captionTop = max(minimumCaptionTop, bottom + captionGap)
-
-        var geometry = CallGridGeometry()
         geometry.frames = frames
-        geometry.columns = columns
-        geometry.rows = rows
+        geometry.columns = participantCount == 1 ? 1 : (participantCount > 4 || focusMode ? 3 : 2)
+        if participantCount > 4 {
+            geometry.rows = (participantCount + 2) / 3 + (focusMode ? 1 : 0)
+        } else {
+            geometry.rows = participantCount > 2 || (participantCount == 2 && focusMode) ? 2 : 1
+        }
         geometry.isFocusMode = focusMode
-        geometry.contentLeft = left
-        geometry.contentTop = top
-        geometry.contentRight = right
-        geometry.contentBottom = bottom
-        geometry.captionTop = captionTop
+        geometry.contentLeft = frames.map(\.minX).min() ?? 0
+        geometry.contentTop = frames.map(\.minY).min() ?? 0
+        geometry.contentRight = frames.map(\.maxX).max() ?? 0
+        geometry.contentBottom = frames.map(\.maxY).max() ?? 0
+        geometry.captionTop = max(geometry.captionTop, geometry.contentBottom + captionGap)
         return geometry
     }
 
-    private static func matrixFrames(
-        count: Int, gridWidth: CGFloat, xOffset: CGFloat, topAnchor: CGFloat,
-        singleRowBottomAnchor: CGFloat, containerHeight: CGFloat
-    ) -> [CGRect] {
-        let columns = matrixColumns(count)
-        let rows = Int(ceil(CGFloat(count) / CGFloat(columns)))
-        let cellSide = gridWidth / CGFloat(columns)
-        let yStart: CGFloat
-        if rows == 1 {
-            let centered = (topAnchor + singleRowBottomAnchor - cellSide) / 2
-            yStart = max(topAnchor, min(centered, containerHeight - cellSide))
-        } else {
-            yStart = topAnchor
+    private static func mosaicFrames(count: Int, focusedIndex: Int) -> [CGRect] {
+        if count == 1 { return [square(0, 0, 1)] }
+
+        let third: CGFloat = 1.0 / 3
+        if count <= 4 {
+            if focusedIndex >= 0 {
+                return (0..<count).map { index in
+                    let smallSlot = index < focusedIndex ? index : index - 1
+                    return index == focusedIndex ? square(0, 0, 1) : square(CGFloat(smallSlot) * third, 1, third)
+                }
+            }
+            let firstY: CGFloat = count == 2 ? 1.0 / 5 : 0
+            return (0..<count).map { index in
+                let x: CGFloat = count == 3 && index == 2 ? 0.25 : CGFloat(index % 2) * 0.5
+                return square(x, firstY + CGFloat(index / 2) * 0.5, 0.5)
+            }
         }
-        return (0..<count).map { index in
-            let row = index / columns
-            let column = index % columns
-            return frameFromEdges(
-                left: xOffset + CGFloat(column) * cellSide,
-                top: yStart + CGFloat(row) * cellSide,
-                right: xOffset + CGFloat(column + 1) * cellSide,
-                bottom: yStart + CGFloat(row + 1) * cellSide)
+
+        var frames: [CGRect] = []
+        var y: CGFloat = 0
+        for start in stride(from: 0, to: count, by: 3) {
+            let focusSlot = focusedIndex - start
+            let focusedRow = (0..<3).contains(focusSlot)
+            for slot in 0..<min(3, count - start) {
+                if !focusedRow {
+                    frames.append(square(CGFloat(slot) * third, y, third))
+                } else if slot == focusSlot {
+                    frames.append(square(focusSlot == 0 ? 0 : third, y, 2 * third))
+                } else {
+                    let smallSlot = slot < focusSlot ? slot : slot - 1
+                    frames.append(square(focusSlot == 0 ? 2 * third : 0, y + CGFloat(smallSlot) * third, third))
+                }
+            }
+            y += focusedRow ? 2 * third : third
         }
+        return frames
     }
 
-    private static func focusFrames(
-        count: Int, focusedIndex: Int, gridWidth: CGFloat, xOffset: CGFloat, topAnchor: CGFloat
-    ) -> [CGRect] {
-        let smallColumns = focusColumns(count)
-        let smallSide = gridWidth / CGFloat(smallColumns)
-        var smallPosition = 0
-        return (0..<count).map { index in
-            if index == focusedIndex {
-                return frameFromEdges(
-                    left: xOffset, top: topAnchor,
-                    right: xOffset + gridWidth, bottom: topAnchor + gridWidth)
-            }
-            let position = smallPosition
-            smallPosition += 1
-            return frameFromEdges(
-                left: xOffset + CGFloat(position) * smallSide,
-                top: topAnchor + gridWidth,
-                right: xOffset + CGFloat(position + 1) * smallSide,
-                bottom: topAnchor + gridWidth + smallSide)
-        }
+    private static func square(_ x: CGFloat, _ y: CGFloat, _ side: CGFloat) -> CGRect {
+        return CGRect(x: x, y: y, width: side, height: side)
     }
 
     private static func frameFromEdges(left: CGFloat, top: CGFloat, right: CGFloat, bottom: CGFloat) -> CGRect {
-        let l = left.rounded()
-        let t = top.rounded()
-        let r = right.rounded()
-        let b = bottom.rounded()
+        let l = (left + 0.000001).rounded()
+        let t = (top + 0.000001).rounded()
+        let r = (right + 0.000001).rounded()
+        let b = (bottom + 0.000001).rounded()
         return CGRect(x: l, y: t, width: r - l, height: b - t)
-    }
-
-    private static func matrixColumns(_ count: Int) -> Int {
-        switch count {
-        case 1: return 1
-        case 2: return 2
-        case 3: return 3
-        case 4: return 2
-        default: return 3
-        }
-    }
-
-    private static func focusColumns(_ count: Int) -> Int {
-        return count <= 5 ? 4 : count - 1
     }
 }
