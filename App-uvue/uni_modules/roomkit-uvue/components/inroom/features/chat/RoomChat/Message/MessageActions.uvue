@@ -1,0 +1,313 @@
+<template>
+  <view class="room-chat-actions">
+    <view class="room-chat-actions__mask" @touchend.stop="handleMaskTap"></view>
+    <view
+      ref="panelRef"
+      class="room-chat-actions__panel"
+      :style="panelStyle"
+      @tap.stop="noop"
+      @touchstart.stop
+      @touchend.stop
+    >
+      <view
+        v-for="item in actionConfig"
+        :key="item.key"
+        class="room-chat-actions__action"
+        @touchstart.stop
+        @touchend.stop="handleActionTap(item.key)"
+      >
+        <RoomIcon class="room-chat-actions__icon" :src="item.icon" />
+        <text
+          class="room-chat-actions__label"
+          :class="{ 'room-chat-actions__label--danger': item.isDanger }"
+        >{{ item.label }}</text>
+      </view>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, nextTick, watch } from 'vue'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { useMessageActionState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageActionState'
+import { showToast } from '@/uni_modules/tuikit-atomicx-uvue/utils/toast'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+import { noop } from '@/uni_modules/tuikit-atomicx-uvue/utils/utsUtils'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+import {
+  MSG_TYPE_TEXT,
+  MSG_STATUS_SENDING,
+  MSG_STATUS_SEND_FAIL,
+  MSG_STATUS_REVOKED,
+  MSG_STATUS_VIOLATION,
+} from '@/uni_modules/roomkit-uvue/types/chat'
+import type { RoomChatTriggerPosition } from '@/uni_modules/roomkit-uvue/types/chat'
+import { toChatObject } from '@/uni_modules/roomkit-uvue/utils/chatUtils'
+
+const COPY_ICON = '/uni_modules/roomkit-uvue/static/room_chat_copy.png'
+const RETRY_ICON = '/uni_modules/roomkit-uvue/static/room_chat_retry.png'
+const RECALL_ICON = '/uni_modules/roomkit-uvue/static/room_chat_recall.png'
+const DELETE_ICON = '/uni_modules/roomkit-uvue/static/room_chat_delete.png'
+
+const ACTION_GAP_RPX = 20
+const EDGE_MARGIN_RPX = 8
+const MEASURE_DELAY_MS = 30
+
+type ActionItem = {
+  key: string
+  label: string
+  icon: string
+  isDanger: boolean
+}
+
+type ViewportRpx = {
+  minTop: number
+  maxBottom: number
+}
+
+const props = withDefaults(
+  defineProps<{
+    message: any
+    triggerPosition?: any | null
+  }>(),
+  {
+    triggerPosition: null,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'close'): void
+  (e: 'action', key: string): void
+}>()
+
+const panelRef = ref<UniElement | null>(null)
+const isReady = ref<boolean>(false)
+const panelWidthRpx = ref<number>(0)
+const panelHeightRpx = ref<number>(0)
+const showBelow = ref<boolean>(false)
+const isCentered = ref<boolean>(false)
+
+const rawMessage = computed<UTSJSONObject>((): UTSJSONObject => toChatObject(props.message))
+const msgType = computed<number>((): number => rawMessage.value.getNumber('messageType') ?? 0)
+const status = computed<number>((): number => rawMessage.value.getNumber('status') ?? 0)
+const isSelf = computed<boolean>((): boolean => rawMessage.value.getBoolean('isSentBySelf') ?? false)
+const isFailed = computed<boolean>((): boolean => isSelf.value && (status.value == MSG_STATUS_SEND_FAIL || status.value == MSG_STATUS_VIOLATION))
+
+function readNumber(obj: UTSJSONObject, key: string): number {
+  const v: any | null = obj[key]
+  return typeof v == 'number' ? (v as number) : 0
+}
+
+function readBoolean(obj: UTSJSONObject, key: string): boolean {
+  return obj[key] == true
+}
+
+const triggerRpx = computed<RoomChatTriggerPosition>((): RoomChatTriggerPosition => {
+  const raw: any | null = props.triggerPosition
+  if (raw == null) {
+    return {
+      x: 0,
+      y: 0,
+      messageX: 0,
+      messageWidth: 0,
+      messageHeight: 0,
+      isSentBySelf: false,
+    } as RoomChatTriggerPosition
+  }
+  const obj: UTSJSONObject = JSON.parse<UTSJSONObject>(JSON.stringify(raw)) ?? new UTSJSONObject()
+  return {
+    x: readNumber(obj, 'x'),
+    y: readNumber(obj, 'y'),
+    messageX: readNumber(obj, 'messageX'),
+    messageWidth: readNumber(obj, 'messageWidth'),
+    messageHeight: readNumber(obj, 'messageHeight'),
+    isSentBySelf: readBoolean(obj, 'isSentBySelf'),
+  } as RoomChatTriggerPosition
+})
+
+const actionConfig = computed<ActionItem[]>((): ActionItem[] => {
+  const items: ActionItem[] = []
+  if (msgType.value == MSG_TYPE_TEXT) {
+    items.push({ key: 'copy', label: t('RoomCommon.Copy', null), icon: COPY_ICON, isDanger: false } as ActionItem)
+  }
+  if (isFailed.value) {
+    items.push({ key: 'retry', label: t('RoomChat.Retry', null), icon: RETRY_ICON, isDanger: false } as ActionItem)
+  }
+  if (isSelf.value && status.value != MSG_STATUS_SENDING && !isFailed.value && status.value != MSG_STATUS_REVOKED) {
+    items.push({ key: 'revoke', label: t('RoomChat.Recall', null), icon: RECALL_ICON, isDanger: false } as ActionItem)
+  }
+  items.push({ key: 'delete', label: t('RoomChat.Delete', null), icon: DELETE_ICON, isDanger: true } as ActionItem)
+  return items
+})
+
+const windowWidthPx = (): number => {
+  const width: number = uni.getSystemInfoSync().windowWidth
+  return width > 0 ? width : 375
+}
+
+const viewportRpx = (): ViewportRpx => {
+  const si = uni.getSystemInfoSync()
+  const sw: number = si.windowWidth > 0 ? si.windowWidth : 375
+  const screenH: number = si.screenHeight
+  const sh: number = screenH > 0 ? screenH : si.windowHeight
+  const navH: number = si.platform == 'android' ? 48 : 44
+  const safeTop: number = si.safeArea?.top ?? 0
+  const safeBottomRaw: number = si.safeArea?.bottom ?? sh
+  const safeBottom: number = (sh - safeBottomRaw) > 0 ? (sh - safeBottomRaw) : 0
+  return {
+    minTop: (safeTop + navH + EDGE_MARGIN_RPX) / sw * 750,
+    maxBottom: (sh - safeBottom - EDGE_MARGIN_RPX) / sw * 750,
+  } as ViewportRpx
+}
+
+const panelTopRpx = computed<number>((): number => {
+  const tp: RoomChatTriggerPosition = triggerRpx.value
+  const ph: number = panelHeightRpx.value
+  const want: number = showBelow.value
+    ? (tp.y + tp.messageHeight + ACTION_GAP_RPX)
+    : (tp.y - ph - ACTION_GAP_RPX)
+  if (ph <= 0) return want
+  const vp: ViewportRpx = viewportRpx()
+  if (isCentered.value) return Math.round((vp.minTop + vp.maxBottom - ph) / 2)
+  return Math.max(vp.minTop, Math.min(want, vp.maxBottom - ph))
+})
+
+const panelLeftRpx = computed<number>((): number => {
+  const tp: RoomChatTriggerPosition = triggerRpx.value
+  const pw: number = panelWidthRpx.value
+  if (isCentered.value && pw > 0) return Math.round((750 - pw) / 2)
+  const want: number = tp.messageX + tp.messageWidth / 2 - pw / 2
+  const maxLeft: number = 750 - pw - EDGE_MARGIN_RPX
+  return Math.max(EDGE_MARGIN_RPX, Math.min(want, maxLeft))
+})
+
+const panelStyle = computed<string>((): string => {
+  if (!isReady.value) return 'left: 0rpx; top: -9999rpx; opacity: 0;'
+  return `left: ${panelLeftRpx.value}rpx; top: ${panelTopRpx.value}rpx;`
+})
+
+const measureAndPosition = (): void => {
+  const el = panelRef.value
+  if (el == null) {
+    isReady.value = true
+    return
+  }
+  try {
+    const rect: DOMRect = el.getBoundingClientRect()
+    const sw: number = windowWidthPx()
+    panelWidthRpx.value = Math.round(rect.width / sw * 750)
+    panelHeightRpx.value = Math.round(rect.height / sw * 750)
+  } catch (e: any) {
+    isReady.value = true
+    return
+  }
+  const ph: number = panelHeightRpx.value
+  if (ph <= 0) {
+    showBelow.value = false
+    isCentered.value = false
+    isReady.value = true
+    return
+  }
+  const tp: RoomChatTriggerPosition = triggerRpx.value
+  const vp: ViewportRpx = viewportRpx()
+  const belowTop: number = tp.y + tp.messageHeight + ACTION_GAP_RPX
+  const aboveTop: number = tp.y - ACTION_GAP_RPX - ph
+  const canBelow: boolean = belowTop >= vp.minTop && belowTop + ph <= vp.maxBottom
+  const canAbove: boolean = aboveTop >= vp.minTop && aboveTop + ph <= vp.maxBottom
+  if (canBelow) {
+    showBelow.value = true
+    isCentered.value = false
+  } else if (canAbove) {
+    showBelow.value = false
+    isCentered.value = false
+  } else {
+    showBelow.value = true
+    isCentered.value = true
+  }
+  isReady.value = true
+}
+
+const safeClose = (): void => {
+  emit('close')
+}
+
+const handleMaskTap = (): void => {
+  safeClose()
+}
+
+const handleCopy = (): void => {
+  const payload: UTSJSONObject = rawMessage.value.getJSON('messagePayload') ?? new UTSJSONObject()
+  const text: string = payload.getString('text') ?? ''
+  if (text.length == 0) {
+    showToast(t('RoomCommon.Failure.Copy', null))
+    safeClose()
+    return
+  }
+  uni.setClipboardData({
+    data: text,
+    success: (): void => {
+      showToast(t('RoomCommon.Copied', null))
+    },
+    fail: (): void => {
+      showToast(t('RoomCommon.Failure.Copy', null))
+    }
+  })
+  safeClose()
+}
+
+const handleRetry = (): void => {
+  emit('action', 'retry')
+  safeClose()
+}
+
+const handleRevoke = (): void => {
+  const actionState = useMessageActionState({ message: rawMessage.value })
+  actionState.revoke().catch((error: any | null): void => {
+    console.error('[RoomChatMessageActions] revoke failed:', `${error}`)
+    showSdkError(error)
+  })
+  safeClose()
+}
+
+const handleDelete = (): void => {
+  const actionState = useMessageActionState({ message: rawMessage.value })
+  actionState.delete().catch((error: any | null): void => {
+    console.error('[RoomChatMessageActions] delete failed:', `${error}`)
+    showSdkError(error)
+  })
+  safeClose()
+}
+
+const handleActionTap = (key: string): void => {
+  if (key == 'copy') {
+    handleCopy()
+  } else if (key == 'retry') {
+    handleRetry()
+  } else if (key == 'revoke') {
+    handleRevoke()
+  } else if (key == 'delete') {
+    handleDelete()
+  }
+}
+
+const reposition = (): void => {
+  isReady.value = false
+  nextTick((): void => {
+    setTimeout((): void => {
+      measureAndPosition()
+    }, MEASURE_DELAY_MS)
+  })
+}
+
+watch(
+  (): any | null => props.triggerPosition ?? null,
+  (position: any | null): void => {
+    if (position != null) reposition()
+  },
+  { immediate: true }
+)
+</script>
+
+<style lang="scss">
+@import './MessageActions.scss';
+</style>

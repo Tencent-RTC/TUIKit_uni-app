@@ -1,20 +1,28 @@
 <template>
-  <RoomMeeting
-    v-if="roomID.length > 0"
-    ref="meetingRef"
-    :roomID="roomID"
-    :behavior="behavior"
-    :config="config"
-    @exit="handleExit"
-  />
+  <view class="page">
+    <RoomMeeting v-if="joined" ref="meetingRef" :roomID="roomID" @exit="handleExit" />
+    <MeetingLoadingView ref="loadingView" />
+    <MeetingPasswordDialog
+      v-if="isPasswordDialogVisible"
+      :wrongPassword="isWrongPassword"
+      @submit="handlePasswordSubmit"
+      @cancel="handlePasswordCancel"
+    />
+  </view>
 </template>
 
 <script setup lang="uts">
-import { ref } from 'vue'
+import { ref, onMounted } from 'vue'
 import { onLoad, onBackPress } from '@dcloudio/uni-app'
 import RoomMeeting from '@/uni_modules/roomkit-uvue/components/inroom/views/MeetingView/index.uvue'
-import { RoomBehavior, ConnectConfig } from '@/uni_modules/roomkit-uvue/constants/inRoom'
-import { CreateRoomOptions } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import MeetingLoadingView from '@/uni_modules/roomkit-uvue/components/inroom/views/MeetingLoadingView/index.uvue'
+import MeetingPasswordDialog from '@/uni_modules/roomkit-uvue/components/inroom/views/MeetingPasswordDialog/index.uvue'
+import { ConnectConfig } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { CreateAndJoinRoomParams, JoinRoomParams } from '@/uni_modules/tuikit-atomicx-uvue/state/room/interface/room'
+import { CreateRoomOptions, RoomTypeValue } from '@/uni_modules/tuikit-atomicx-uvue/types/room/room'
+import { applyConnectConfig, resetLocalDevices } from '@/uni_modules/roomkit-uvue/hooks/useLocalDevice'
+import { parseSdkError, showSdkErrorCode, SDK_ERROR_CODES } from '@/uni_modules/roomkit-uvue/utils/sdkError'
 import { decodeQueryValue } from '@/pages/room/utils/roomRouteQuery'
 
 const ROOM_HOME_ROUTE: string = 'pages/room/index'
@@ -22,7 +30,11 @@ const MODE_CREATE: string = 'create'
 const FLAG_ENABLED: string = '1'
 
 const roomID = ref<string>('')
-const behavior = ref<RoomBehavior>({ type: 'Join', options: null } as RoomBehavior)
+const roomName = ref<string>('')
+const isCreateMode = ref<boolean>(false)
+const joined = ref<boolean>(false)
+const isPasswordDialogVisible = ref<boolean>(false)
+const isWrongPassword = ref<boolean>(false)
 const config = ref<ConnectConfig>({
   autoEnableMicrophone: false,
   autoEnableCamera: false,
@@ -30,37 +42,37 @@ const config = ref<ConnectConfig>({
 } as ConnectConfig)
 // 非 easycom 的 .uvue 组件用 ComponentPublicInstance + $callMethod 调用 defineExpose 暴露的方法
 const meetingRef = ref<ComponentPublicInstance | null>(null)
+const loadingView = ref<ComponentPublicInstance | null>(null)
+
+const roomStore = useRoomState()
 
 let isExiting: boolean = false
 
 onLoad((options: OnLoadOptions): void => {
   const query = options as UTSJSONObject
   const resolvedRoomID = decodeQueryValue(query.getString('roomID'))
-  if (query.getString('mode') == MODE_CREATE) {
-    const decodedRoomName = decodeQueryValue(query.getString('roomName'))
-    behavior.value = {
-      type: 'CreateAndJoinRoom',
-      options: { roomName: decodedRoomName.length > 0 ? decodedRoomName : resolvedRoomID } as CreateRoomOptions,
-    } as RoomBehavior
-  } else {
-    behavior.value = { type: 'Join', options: null } as RoomBehavior
-  }
+  const decodedRoomName = decodeQueryValue(query.getString('roomName'))
+  roomID.value = resolvedRoomID
+  roomName.value = decodedRoomName.length > 0 ? decodedRoomName : resolvedRoomID
+  isCreateMode.value = query.getString('mode') == MODE_CREATE
   config.value = {
     autoEnableMicrophone: query.getString('autoEnableMicrophone') == FLAG_ENABLED,
     autoEnableCamera: query.getString('autoEnableCamera') == FLAG_ENABLED,
     autoEnableSpeaker: query.getString('autoEnableSpeaker') == FLAG_ENABLED,
   } as ConnectConfig
-  roomID.value = resolvedRoomID
 })
 
-onBackPress((option: OnBackPressOptions): boolean => {
-  const target = meetingRef.value
-  if (target == null) return false
-  const handled = target!.$callMethod('handleBackPress', option)
-  return handled == true
-})
+function showLoadingView(): void {
+  const view = loadingView.value
+  if (view != null) view.$callMethod('show')
+}
 
-const handleExit = (): void => {
+function hideLoadingView(): void {
+  const view = loadingView.value
+  if (view != null) view.$callMethod('hide')
+}
+
+function handleExit(): void {
   if (isExiting) return
   isExiting = true
   const pages = getCurrentPages()
@@ -77,7 +89,71 @@ const handleExit = (): void => {
   }
   uni.navigateBack({ delta: delta })
 }
+
+async function enterMeeting(password: string = ''): Promise<void> {
+  if (roomID.value.length == 0) {
+    handleExit()
+    return
+  }
+  showLoadingView()
+  resetLocalDevices()
+  try {
+    if (isCreateMode.value) {
+      await roomStore.createAndJoinRoom({
+        roomID: roomID.value,
+        roomType: RoomTypeValue.Standard,
+        options: { roomName: roomName.value } as CreateRoomOptions,
+      } as CreateAndJoinRoomParams)
+    } else {
+      await roomStore.joinRoom({
+        roomID: roomID.value,
+        roomType: RoomTypeValue.Standard,
+        password: password,
+      } as JoinRoomParams)
+    }
+  } catch (error: any) {
+    hideLoadingView()
+    const failure = parseSdkError(error)
+    const isWrongPasswordFailure = failure.code == SDK_ERROR_CODES.WRONG_PASSWORD
+    if (isWrongPasswordFailure || failure.code == SDK_ERROR_CODES.PASSWORD_REQUIRED) {
+      isWrongPassword.value = isWrongPasswordFailure
+      isPasswordDialogVisible.value = true
+      return
+    }
+    showSdkErrorCode(failure.code)
+    handleExit()
+    return
+  }
+  hideLoadingView()
+  applyConnectConfig(config.value).catch((_error: any | null): void => {})
+  joined.value = true
+}
+
+function handlePasswordSubmit(password: string): void {
+  isPasswordDialogVisible.value = false
+  enterMeeting(password)
+}
+
+function handlePasswordCancel(): void {
+  isPasswordDialogVisible.value = false
+  handleExit()
+}
+
+onBackPress((option: OnBackPressOptions): boolean => {
+  const target = meetingRef.value
+  if (target == null) return false
+  const handled = target!.$callMethod('handleBackPress', option)
+  return handled == true
+})
+
+onMounted((): void => {
+  enterMeeting()
+})
 </script>
 
 <style>
+.page {
+  flex: 1;
+  position: relative;
+}
 </style>

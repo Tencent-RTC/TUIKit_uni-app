@@ -1,0 +1,765 @@
+<template>
+  <view class="audio-message-wrapper" :class="{ 'audio-message-wrapper--self': isSentBySelf }">
+    <view
+      class="audio-message"
+      :class="'content-'+ (isSentBySelf ? 'out' : 'in')"
+      :style="{ width: audioWidth + 'rpx' }"
+      @touchstart="handleTouchStart"
+      @tap="handlePlayTap"
+    >
+      <view class="audio-highlight">
+        <view class="audio-wave-container" :class="audioWaveContainerClass">
+          <view class="audio-wave-clip" :class="waveClipClass0">
+            <image
+              src="../../../../static/icon/audio.png"
+              class="audio-wave-icon"
+              mode="aspectFit"
+            />
+          </view>
+          <view class="audio-wave-clip" :class="waveClipClass1">
+            <image
+              src="../../../../static/icon/audio.png"
+              class="audio-wave-icon"
+              mode="aspectFit"
+            />
+          </view>
+          <view class="audio-wave-clip" :class="waveClipClass2">
+            <image
+              src="../../../../static/icon/audio.png"
+              class="audio-wave-icon"
+              mode="aspectFit"
+            />
+          </view>
+        </view>
+        <view class="audio-duration">
+          <text class="duration-text">{{ formatDuration(soundDuration) }}</text>
+        </view>
+      </view>
+    </view>
+
+    <view
+      v-if="convertBoxVisible"
+      :key="curtainKey"
+      class="audio-convert-box"
+      :class="{
+        'audio-convert-box--animate': curtainKey > 0,
+        'audio-convert-box--origin-self': isSentBySelf,
+        'audio-convert-box--origin-other': !isSentBySelf
+      }"
+    >
+      <text v-if="isConverting" class="audio-convert-text">...</text>
+      <text v-else class="audio-convert-text">{{ asrText }}</text>
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { MediaQuality } from '../../../../../tuikit-atomicx-uvue/types/chat/message.uts'
+import { useMessageActionState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageActionState'
+import { useAudioPlayer, stopGlobalAudioPlayer } from '../../../../hooks/useAudioPlayer'
+import {
+  getAudioConvertVisibleMap,
+  setAudioConvertVisibleMapEntry,
+  deleteAudioConvertVisibleMapEntry
+} from '../../../../utils/audioConvertVisibleMapStore.uts'
+
+function toUTSJSONObject(value: any | null): UTSJSONObject {
+  return JSON.parse<UTSJSONObject>(JSON.stringify(value ?? new UTSJSONObject())) ?? new UTSJSONObject()
+}
+
+type Props = {
+  message: any | null
+  conversationID: string}
+
+const props = defineProps<Props>()
+
+const isSentBySelf = computed((): boolean => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const flag: any | null = messageObj['isSentBySelf']
+  return typeof flag == 'boolean' ? (flag as boolean) : false
+})
+
+const isDownloading = ref(false)
+const pendingPlay = ref(false)
+let hasTriedRemoteFallback = false
+
+const LONG_PRESS_THRESHOLD = 350
+const touchStartTime = ref(0)
+
+const asrText = computed<string>(() => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const payload: any | null = messageObj['messagePayload']
+  if (payload == null) return ''
+  const payloadObj: UTSJSONObject = payload as UTSJSONObject
+  const asrTextRaw: any | null = payloadObj['asrText']
+  return typeof asrTextRaw == 'string' ? (asrTextRaw as string) : ''
+})
+const isConverting = ref(false)
+
+const STORAGE_KEY = 'tuikit_audio_convert_visible_v1'
+
+const readVisibleStore = (): UTSJSONObject => {
+  try {
+    const raw: any | null = uni.getStorageSync(STORAGE_KEY)
+    if (raw != null && typeof raw == 'object') {
+      return raw as UTSJSONObject
+    }
+    if (typeof raw == 'string' && (raw as string).length > 0) {
+      const parsed: any | null = JSON.parse(raw)
+      if (parsed != null) {
+        return parsed as UTSJSONObject
+      }
+    }
+  } catch (e: any) {}
+  return new UTSJSONObject()
+}
+
+const writeVisibleStore = (store: UTSJSONObject): void => {
+  try {
+    uni.setStorageSync(STORAGE_KEY, store)
+  } catch (e: any) {
+    console.error('[AudioMessage] writeVisibleStore failed:', e)
+  }
+}
+
+const showConvertedText = ref<boolean>(((): boolean => {
+  const store = readVisibleStore()
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const msgIdRaw: any | null = messageObj['msgID']
+  if (msgIdRaw == null) return true
+  const v: any | null = store.get(`${msgIdRaw}`)
+  return v == false ? false : true
+})())
+const convertBoxVisible = computed((): boolean => {
+  return isConverting.value || (asrText.value.length > 0 && showConvertedText.value)
+})
+
+const curtainKey = ref<number>(0)
+const playCurtainAnimation = (): void => {
+  curtainKey.value += 1
+}
+const syncVisibleMap = (): void => {
+  const visible = asrText.value.length > 0 && showConvertedText.value
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const msgIdRaw: any | null = messageObj['msgID']
+  if (msgIdRaw == null) return
+  setAudioConvertVisibleMapEntry(`${msgIdRaw}`, visible)
+}
+
+const persistShowConvertedText = (visible: boolean): void => {
+  const store = readVisibleStore()
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const msgIdRaw: any | null = messageObj['msgID']
+  if (msgIdRaw == null) return
+  const msgId: string = `${msgIdRaw}`
+    if (visible) {
+    if (store[msgId] != null) {
+      const newStore: UTSJSONObject = new UTSJSONObject()
+      writeVisibleStore(newStore)
+    }
+  } else {
+    if (store[msgId] != false) {
+      store[msgId] = false
+      writeVisibleStore(store)
+    }
+  }
+}
+
+watch(asrText, (newText: string): void => {
+  if (isConverting.value && newText.length > 0) {
+    isConverting.value = false
+    playCurtainAnimation()
+  }
+  if (newText.length > 0) {
+    nextTick(() => {
+      const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+      const msgIdRaw: any | null = messageObj['msgID']
+      uni.$emit('audioConvertStreamGrow', {
+        msgID: msgIdRaw != null ? `${msgIdRaw}` : ''
+      })
+    })
+  }
+  syncVisibleMap()
+})
+
+watch(showConvertedText, (visible: boolean): void => {
+  syncVisibleMap()
+  persistShowConvertedText(visible)
+})
+
+const getRemoteSoundUrl = (): string => {
+  try {
+    const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+    const rawMsg: any | null = messageObj['rawMessage']
+    if (rawMsg == null) return ''
+    const rawMsgObj: UTSJSONObject = rawMsg as UTSJSONObject
+    const innerMsg: any | null = rawMsgObj['message']
+    if (innerMsg == null) return ''
+    const innerMsgObj: UTSJSONObject = innerMsg as UTSJSONObject
+    const elementsRaw: any | null = innerMsgObj['messageBaseElements']
+    if (Array.isArray(elementsRaw) && elementsRaw.length > 0) {
+      const el0: any | null = elementsRaw[0]
+      if (el0 == null) return ''
+      const el0Obj: UTSJSONObject = el0 as UTSJSONObject
+      const url: any | null = el0Obj['soundDownloadUrl']
+      return typeof url == 'string' ? (url as string) : ''
+    }
+  } catch (e: any) {
+    console.error('[AudioMessage] getRemoteSoundUrl error:', e)
+  }
+  return ''
+}
+
+let waveTimer: number | null = null
+const waveStep = ref(0)
+
+function startWaveAnimation(): void {
+  const existingTimer: number | null = waveTimer
+  if (existingTimer != null) {
+    clearInterval(existingTimer)
+  }
+  waveStep.value = 0
+  waveTimer = setInterval((): void => {
+    waveStep.value = (waveStep.value + 1) % 3
+  }, 300)
+}
+
+function stopWaveAnimation(): void {
+  const t: number | null = waveTimer
+  if (t != null) {
+    clearInterval(t)
+    waveTimer = null
+  }
+  waveStep.value = 0
+}
+
+const audioMsgIdObj: UTSJSONObject = toUTSJSONObject(props.message)
+const audioMsgIdRaw: any | null = audioMsgIdObj['msgID']
+const audioMsgId: string = audioMsgIdRaw != null ? `${audioMsgIdRaw}` : ''
+
+let _playHolder: ((url: string) => void) | null = null
+const { isPlaying, play, stop } = useAudioPlayer({
+  messageId: audioMsgId,
+  onComplete: () => {
+    hasTriedRemoteFallback = false
+    stopWaveAnimation()
+  },
+  onError: (error) => {
+    console.error('[AudioMessage] onError:', error)
+
+    if (!hasTriedRemoteFallback) {
+      const remoteUrl = getRemoteSoundUrl()
+      if (remoteUrl.length > 0) {
+        hasTriedRemoteFallback = true
+        if (_playHolder != null) {
+          const fn: (url: string) => void = _playHolder as (url: string) => void
+          fn(remoteUrl)
+        }
+        return
+      }
+    }
+
+    hasTriedRemoteFallback = false
+    stopWaveAnimation()
+    const errObj: UTSJSONObject = toUTSJSONObject(error)
+    const errCodeRaw: any | null = errObj['errCode']
+    const errCode: number = typeof errCodeRaw == 'number' ? (errCodeRaw as number) : 0
+    const tip = errCode == -99 ? '音频格式暂不支持' : '播放失败'
+    uni.showToast({ title: tip, icon: 'none' })
+  }
+})
+
+_playHolder = play
+
+watch(isPlaying, (playing: boolean): void => {
+  if (playing) {
+    startWaveAnimation()
+  } else {
+    stopWaveAnimation()
+  }
+})
+
+const audioWaveContainerClass = computed<string>((): string => {
+  const directionClass = isSentBySelf.value ? 'wave-out' : 'wave-in'
+  const stateClass = isPlaying.value ? 'audio-wave-container--playing' : 'audio-wave-container--idle'
+  return `${directionClass} ${stateClass}`
+})
+
+const waveClipClass0 = computed<string>((): string => {
+  if (!isPlaying.value) {
+    return 'audio-wave-clip--xs audio-wave-clip--hidden'
+  }
+  return waveStep.value == 0 ? 'audio-wave-clip--xs audio-wave-clip--visible' : 'audio-wave-clip--xs audio-wave-clip--hidden'
+})
+
+const waveClipClass1 = computed<string>((): string => {
+  if (!isPlaying.value) {
+    return 'audio-wave-clip--sm audio-wave-clip--hidden'
+  }
+  return waveStep.value == 1 ? 'audio-wave-clip--sm audio-wave-clip--visible' : 'audio-wave-clip--sm audio-wave-clip--hidden'
+})
+
+const waveClipClass2 = computed<string>((): string => {
+  if (!isPlaying.value) {
+    return 'audio-wave-clip--lg audio-wave-clip--visible'
+  }
+  return waveStep.value == 2 ? 'audio-wave-clip--lg audio-wave-clip--visible' : 'audio-wave-clip--lg audio-wave-clip--hidden'
+})
+
+const handleGlobalAudioStart = (data: any) => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const selfMsgIdRaw: any | null = messageObj['msgID']
+  const selfMsgId: string = selfMsgIdRaw != null ? `${selfMsgIdRaw}` : ''
+  const dataObj: UTSJSONObject = toUTSJSONObject(data)
+  const incomingId: any | null = dataObj['messageId']
+  if (incomingId != null && incomingId != selfMsgId && isPlaying.value) {
+    stopWaveAnimation()
+    stop()
+  }
+}
+
+const handleAppHide = () => {
+  if (isPlaying.value) {
+    stopWaveAnimation()
+    stop()
+  }
+}
+
+const handleConvertingStart = (data: any) => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const selfMsgIdRaw: any | null = messageObj['msgID']
+  const selfMsgId: string = selfMsgIdRaw != null ? `${selfMsgIdRaw}` : ''
+  const dataObj: UTSJSONObject = toUTSJSONObject(data)
+  const incomingMsgId: any | null = dataObj['msgID']
+  if (incomingMsgId == selfMsgId) {
+    showConvertedText.value = true
+    if (asrText.value.length > 0) {
+      isConverting.value = false
+      playCurtainAnimation()
+      nextTick(() => {
+        uni.$emit('audioConvertStreamGrow', {
+          msgID: selfMsgId
+        })
+      })
+    } else {
+      isConverting.value = true
+      nextTick(() => {
+        uni.$emit('audioConvertStreamGrow', {
+          msgID: selfMsgId
+        })
+      })
+    }
+  }
+}
+
+const handleConvertingError = (data: any) => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const selfMsgIdRaw: any | null = messageObj['msgID']
+  const selfMsgId: string = selfMsgIdRaw != null ? `${selfMsgIdRaw}` : ''
+  const dataObj: UTSJSONObject = toUTSJSONObject(data)
+  const incomingMsgId: any | null = dataObj['msgID']
+  if (incomingMsgId == selfMsgId) {
+    isConverting.value = false
+  }
+}
+
+const handleConvertHide = (data: any) => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const selfMsgIdRaw: any | null = messageObj['msgID']
+  const selfMsgId: string = selfMsgIdRaw != null ? `${selfMsgIdRaw}` : ''
+  const dataObj: UTSJSONObject = toUTSJSONObject(data)
+  const incomingMsgId: any | null = dataObj['msgID']
+  if (incomingMsgId == selfMsgId) {
+    showConvertedText.value = false
+  }
+}
+
+const soundUrl = computed((): string => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const payload: any | null = messageObj['messagePayload']
+  if (payload == null) return ''
+  const payloadObj: UTSJSONObject = payload as UTSJSONObject
+  const path: any | null = payloadObj['audioPath']
+  return typeof path == 'string' ? (path as string) : ''
+})
+
+const soundDuration = computed((): number => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const payload: any | null = messageObj['messagePayload']
+  if (payload == null) return 0
+  const payloadObj: UTSJSONObject = payload as UTSJSONObject
+  const duration: any | null = payloadObj['audioDuration']
+  return typeof duration == 'number' ? (duration as number) : 0
+})
+
+const audioWidth = computed(() => {
+  const duration = soundDuration.value
+  const minWidth = 220
+  const maxWidth = 474
+  const minDuration = 20
+  const maxDuration = 60
+
+  if (duration <= minDuration) return minWidth
+  if (duration >= maxDuration) return maxWidth
+
+  return minWidth + (maxWidth - minWidth) * ((duration - minDuration) / (maxDuration - minDuration))
+})
+
+const formatDuration = (duration: number) => {
+  if (duration == 0) return `0''`
+
+  const seconds = Math.floor(duration)
+
+  return `${seconds}''`
+}
+
+const handlePlay = async () => {
+  hasTriedRemoteFallback = false
+
+  const localUrl = soundUrl.value
+  const remoteUrl = getRemoteSoundUrl()
+
+  if (localUrl.length == 0 && remoteUrl.length == 0) {
+    uni.showToast({ title: '语音资源不可用', icon: 'none' })
+    return
+  }
+
+  stopGlobalAudioPlayer()
+
+  if (localUrl.length == 0 && remoteUrl.length > 0) {
+    hasTriedRemoteFallback = true
+    await play(remoteUrl)
+    return
+  }
+
+  await play(localUrl)
+}
+
+const preDownloadSound = async () => {
+  const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+  const msgIdRaw: any | null = messageObj['msgID']
+  if (msgIdRaw == null || (typeof msgIdRaw == 'string' && (msgIdRaw as string).length == 0)) {
+    return
+  }
+
+  if (soundUrl.value.length > 0) {
+    if (pendingPlay.value) {
+      pendingPlay.value = false
+      handlePlay()
+    }
+    return
+  }
+
+  if (isDownloading.value) {
+    return
+  }
+
+  isDownloading.value = true
+  try {
+    const msgForAction: UTSJSONObject = toUTSJSONObject(props.message)
+    await useMessageActionState({ message: msgForAction }).downloadMedia(MediaQuality.ORIGINAL)
+    if (pendingPlay.value && soundUrl.value.length > 0) {
+      pendingPlay.value = false
+      handlePlay()
+    }
+  } catch (error: any) {
+    console.error('[AudioMessage] preDownloadSound failed:', error)
+    if (pendingPlay.value) {
+      pendingPlay.value = false
+      const remoteUrl = getRemoteSoundUrl()
+      if (remoteUrl.length > 0) {
+        hasTriedRemoteFallback = true
+        stopGlobalAudioPlayer()
+        play(remoteUrl)
+      } else {
+        uni.showToast({ title: '语音下载失败', icon: 'none' })
+      }
+    }
+  } finally {
+    isDownloading.value = false
+  }
+}
+
+const handleTouchStart = (e: any) => {
+  touchStartTime.value = Date.now()
+}
+
+const handlePlayTap = () => {
+  const startTime = touchStartTime.value
+  touchStartTime.value = 0
+  if (startTime > 0 && Date.now() - startTime >= LONG_PRESS_THRESHOLD) {
+    return
+  }
+
+  if (isPlaying.value) {
+    stop()
+  } else {
+    if (soundUrl.value == '') {
+      pendingPlay.value = true
+      if (!isDownloading.value) {
+        preDownloadSound()
+      }
+    } else {
+      handlePlay()
+    }
+  }
+}
+
+onMounted(() => {
+  uni.$on('audioPlayerStart', handleGlobalAudioStart)
+  uni.$on('audioConvertingStart', handleConvertingStart)
+  uni.$on('audioConvertingError', handleConvertingError)
+  uni.$on('audioConvertHide', handleConvertHide)
+  syncVisibleMap()
+
+  if (soundUrl.value == '') {
+    preDownloadSound()
+  }
+})
+
+onAppHide(() => {
+  handleAppHide();
+})
+
+onUnmounted(() => {
+  handleAppHide();
+  uni.$off('audioPlayerStart', handleGlobalAudioStart)
+  uni.$off('audioConvertingStart', handleConvertingStart)
+  uni.$off('audioConvertingError', handleConvertingError)
+  uni.$off('audioConvertHide', handleConvertHide)
+  try {
+    const messageObj: UTSJSONObject = toUTSJSONObject(props.message)
+    const msgIdRaw: any | null = messageObj['msgID']
+    if (msgIdRaw != null) {
+      deleteAudioConvertVisibleMapEntry(`${msgIdRaw}`)
+    }
+  } catch (e: any) {}
+
+})
+</script>
+
+<style>
+.audio-message-wrapper {
+  flex-direction: column;
+  align-items: flex-start;
+}
+
+.audio-message-wrapper--self {
+  align-items: flex-end;
+}
+
+.audio-message {
+  min-width: 200rpx;
+}
+
+.content-in {
+  background-color: #F0F2F7;
+  border-radius: 4rpx 20rpx 20rpx 20rpx;
+}
+
+.content-out {
+  background-color: #CCE2FF;
+  border-radius: 20rpx 4rpx 20rpx 20rpx;
+}
+
+.audio-highlight {
+  flex: 1;
+  flex-direction: row;
+  align-items: center;
+  padding: 20rpx;
+  background-color: transparent;
+}
+
+.content-out .audio-highlight {
+  flex-direction: row-reverse;
+}
+
+.audio-wave-container {
+  position: relative;
+  width: 40rpx;
+  height: 40rpx;
+}
+
+.audio-wave-container--idle {
+  opacity: 1;
+}
+
+.audio-wave-container--playing {
+  opacity: 1;
+}
+
+.wave-in {
+  transform: scaleX(-1);
+}
+
+.wave-out {
+  transform: scaleX(1);
+}
+
+.audio-wave-clip {
+  position: absolute;
+  right: 0;
+  top: 0;
+  height: 40rpx;
+  overflow: hidden;
+}
+
+.audio-wave-clip--xs {
+  width: 12rpx;
+}
+
+.audio-wave-clip--sm {
+  width: 26rpx;
+}
+
+.audio-wave-clip--lg {
+  width: 40rpx;
+}
+
+.audio-wave-clip--hidden {
+  opacity: 0;
+}
+
+.audio-wave-clip--visible {
+  opacity: 1;
+}
+
+.audio-wave-clip--playing-0 {
+  animation: audioWavePulse0 900ms step-end infinite;
+}
+
+.audio-wave-clip--playing-1 {
+  animation: audioWavePulse1 900ms step-end infinite;
+}
+
+.audio-wave-clip--playing-2 {
+  animation: audioWavePulse2 900ms step-end infinite;
+}
+
+.audio-wave-icon {
+  position: absolute;
+  right: 0;
+  top: 0;
+  width: 40rpx;
+  height: 40rpx;
+}
+
+@keyframes audioWavePulse0 {
+  0% {
+    opacity: 1;
+  }
+  33% {
+    opacity: 1;
+  }
+  34% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes audioWavePulse1 {
+  0% {
+    opacity: 0;
+  }
+  33% {
+    opacity: 0;
+  }
+  34% {
+    opacity: 1;
+  }
+  66% {
+    opacity: 1;
+  }
+  67% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes audioWavePulse2 {
+  0% {
+    opacity: 0;
+  }
+  66% {
+    opacity: 0;
+  }
+  67% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.audio-duration {
+  margin-left: 8rpx;
+  margin-right: 8rpx;
+}
+
+.duration-text {
+  padding: 0 4rpx;
+  font-size: 28rpx;
+  line-height: 32rpx;
+  font-weight: 500;
+  color: rgba(0, 0, 0, 0.9);
+}
+
+.audio-convert-box {
+  max-width: 474rpx;
+  margin-top: 12rpx;
+  padding: 16rpx 20rpx;
+  background-color: rgba(255, 255, 255, 0.95);
+  border-radius: 12rpx;
+  border: 1rpx solid rgba(0, 0, 0, 0.08);
+  opacity: 1;
+  transform: scale(1, 1);
+}
+
+.audio-convert-box--origin-self {
+  transform-origin: 100% 0;
+}
+.audio-convert-box--origin-other {
+  transform-origin: 0 0;
+}
+
+.audio-convert-box--animate {
+  animation: curtainOpen 360ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.audio-convert-box--animate .audio-convert-text {
+  animation: curtainTextFade 240ms ease-out 120ms both;
+}
+
+@keyframes curtainOpen {
+  from {
+    opacity: 0;
+    transform: scale(0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1, 1);
+  }
+}
+
+@keyframes curtainTextFade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.audio-convert-text {
+  font-size: 28rpx;
+  line-height: 40rpx;
+  color: rgba(0, 0, 0, 0.85);
+  lines: 0;
+  opacity: 1;
+}
+</style>
