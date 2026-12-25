@@ -1,0 +1,276 @@
+<template>
+  <view class="image-msg" :style="containerStyle" @touchstart="handleTouchStart">
+    <view class="image-msg__box">
+      <image
+        class="image-msg__image"
+        :style="containerStyle"
+        :class="{ 'image-msg__image--hidden': loadingState != 'loaded' }"
+        :src="imageURL"
+        mode="aspectFill"
+        @load="handleImageLoad"
+        @error="handleImageError"
+        @tap="handleTap"
+      />
+      <view v-if="loadingState == 'loading'" class="image-msg__loading">
+        <text class="image-msg__loading-text">加载中...</text>
+      </view>
+      <view v-if="loadingState == 'error'" class="image-msg__error">
+        <text class="image-msg__error-text">图片加载失败</text>
+      </view>
+    </view>
+    <RoomDialog
+      :modelValue="isPreviewVisible"
+      :title="t('RoomChat.ImagePreview', null)"
+      :hasCloseButton="true"
+      @update:modelValue="handlePreviewVisibleChange"
+    >
+      <template #contentView>
+        <view
+          class="image-msg__preview-box"
+          @touchstart="handlePreviewTouchStart"
+          @touchmove="handlePreviewTouchMove"
+          @touchend="handlePreviewTouchEnd"
+          @touchcancel="handlePreviewTouchCancel"
+        >
+          <image class="image-msg__preview" :style="previewStyle" :src="imageURL" mode="aspectFit" />
+        </view>
+      </template>
+    </RoomDialog>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch } from 'vue'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { useMessageActionState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageActionState'
+import RoomDialog from '@/uni_modules/roomkit-uvue/components/base/Dialog/index.uvue'
+import { MediaQuality } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/message'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { toChatObject, fileUrlOf, firstNotBlank } from '@/uni_modules/roomkit-uvue/utils/chatUtils'
+
+const LONG_PRESS_THRESHOLD = 350
+const MAX_WIDTH = 400
+const MAX_HEIGHT = 600
+const MIN_WIDTH = 120
+const MIN_HEIGHT = 120
+const MAX_PREVIEW_SCALE = 5
+const PREVIEW_WIDTH_RPX = 530
+const PREVIEW_HEIGHT_RPX = 800
+
+const props = defineProps<{
+  message: any
+}>()
+
+const payload = computed<UTSJSONObject>((): UTSJSONObject => {
+  return toChatObject(props.message).getJSON('messagePayload') ?? new UTSJSONObject()
+})
+
+const loadingState = ref<string>('loading')
+const isPreviewVisible = ref<boolean>(false)
+const actualWidth = ref<number>(0)
+const actualHeight = ref<number>(0)
+const touchStartTime = ref<number>(0)
+const previewScale = ref<number>(1)
+const previewOffsetX = ref<number>(0)
+const previewOffsetY = ref<number>(0)
+const startPinchDistance = ref<number>(0)
+const startPinchScale = ref<number>(1)
+const lastPanX = ref<number>(0)
+const lastPanY = ref<number>(0)
+let hasPanBase = false
+
+const previewBoxWidthPx = rpxToPx(PREVIEW_WIDTH_RPX)
+const previewBoxHeightPx = rpxToPx(PREVIEW_HEIGHT_RPX)
+
+const previewStyle = computed<string>((): string => {
+  return 'width: ' + previewBoxWidthPx.toString() + 'px;'
+    + ' height: ' + previewBoxHeightPx.toString() + 'px;'
+    + ' transform: translate(' + previewOffsetX.value.toString() + 'px, ' + previewOffsetY.value.toString() + 'px)'
+    + ' scale(' + previewScale.value.toString() + ');'
+})
+
+const imageURL = computed<string>((): string => {
+  return fileUrlOf(firstNotBlank([
+    payload.value.getString('originalImagePath') ?? '',
+    payload.value.getString('largeImagePath') ?? '',
+    payload.value.getString('thumbImagePath') ?? '',
+    payload.value.getString('originalImageURL') ?? '',
+    payload.value.getString('largeImageURL') ?? '',
+    payload.value.getString('thumbImageURL') ?? '',
+  ]))
+})
+
+watch(
+  imageURL,
+  (newUrl: string, oldUrl: string): void => {
+    if (newUrl.length > 0 && oldUrl.length == 0 && loadingState.value == 'error') {
+      loadingState.value = 'loading'
+    }
+  }
+)
+
+const containerStyle = computed<UTSJSONObject>((): UTSJSONObject => {
+  const w: number = actualWidth.value > 0 ? actualWidth.value : (payload.value.getNumber('originalImageWidth') ?? 0)
+  const h: number = actualHeight.value > 0 ? actualHeight.value : (payload.value.getNumber('originalImageHeight') ?? 0)
+  let width: number = w > 0 ? w : 200
+  let height: number = h > 0 ? h : 200
+  if (width == 200 && height == 200) {
+    return { width: `${MIN_WIDTH}rpx`, height: `${MIN_WIDTH}rpx`, borderRadius: '20rpx' } as UTSJSONObject
+  }
+  if (width > MAX_WIDTH) {
+    height = (height * MAX_WIDTH) / width
+    width = MAX_WIDTH
+  }
+  if (height > MAX_HEIGHT) {
+    width = (width * MAX_HEIGHT) / height
+    height = MAX_HEIGHT
+  }
+  if (width < MIN_WIDTH) {
+    height = (height * MIN_WIDTH) / width
+    width = MIN_WIDTH
+  }
+  if (height < MIN_HEIGHT) {
+    width = (width * MIN_HEIGHT) / height
+    height = MIN_HEIGHT
+  }
+  return { width: `${width}rpx`, height: `${height}rpx`, borderRadius: '20rpx' } as UTSJSONObject
+})
+
+function handleImageLoad(e: UniImageLoadEvent): void {
+  loadingState.value = 'loaded'
+  actualWidth.value = typeof e.detail.width == 'number' ? e.detail.width : 0
+  actualHeight.value = typeof e.detail.height == 'number' ? e.detail.height : 0
+}
+
+function handleImageError(): void {
+  loadingState.value = 'error'
+}
+
+function handleTouchStart(): void {
+  touchStartTime.value = Date.now()
+}
+
+function handleTap(): void {
+  const startTime: number = touchStartTime.value
+  touchStartTime.value = 0
+  if (startTime > 0 && Date.now() - startTime >= LONG_PRESS_THRESHOLD) return
+  if (loadingState.value != 'loaded') return
+  if (imageURL.value.length == 0) return
+  isPreviewVisible.value = true
+}
+
+function pinchDistance(event: UniTouchEvent): number {
+  const touches = event.touches
+  if (touches.length < 2) return 0
+  const dx = touches[0].clientX - touches[1].clientX
+  const dy = touches[0].clientY - touches[1].clientY
+  return Math.sqrt(dx * dx + dy * dy)
+}
+
+function constrainPreviewOffset(): void {
+  const maxX = previewBoxWidthPx * (previewScale.value - 1) / 2
+  const maxY = previewBoxHeightPx * (previewScale.value - 1) / 2
+  previewOffsetX.value = Math.max(-maxX, Math.min(maxX, previewOffsetX.value))
+  previewOffsetY.value = Math.max(-maxY, Math.min(maxY, previewOffsetY.value))
+}
+
+function resetPreviewTransform(): void {
+  previewScale.value = 1
+  previewOffsetX.value = 0
+  previewOffsetY.value = 0
+  startPinchDistance.value = 0
+  startPinchScale.value = 1
+  hasPanBase = false
+}
+
+function handlePreviewTouchStart(event: UniTouchEvent): void {
+  const touches = event.touches
+  if (touches.length == 1) {
+    lastPanX.value = touches[0].clientX
+    lastPanY.value = touches[0].clientY
+    hasPanBase = true
+    startPinchDistance.value = 0
+  } else if (touches.length >= 2) {
+    startPinchDistance.value = pinchDistance(event)
+    startPinchScale.value = previewScale.value
+    hasPanBase = false
+  }
+}
+
+function handlePreviewTouchMove(event: UniTouchEvent): void {
+  const touches = event.touches
+  if (touches.length == 1) {
+    if (!hasPanBase) {
+      lastPanX.value = touches[0].clientX
+      lastPanY.value = touches[0].clientY
+      hasPanBase = true
+      return
+    }
+    if (previewScale.value <= 1) return
+    previewOffsetX.value += touches[0].clientX - lastPanX.value
+    previewOffsetY.value += touches[0].clientY - lastPanY.value
+    lastPanX.value = touches[0].clientX
+    lastPanY.value = touches[0].clientY
+    constrainPreviewOffset()
+    return
+  }
+  if (touches.length < 2) return
+  hasPanBase = false
+  const distance = pinchDistance(event)
+  if (startPinchDistance.value <= 0) {
+    startPinchDistance.value = distance
+    startPinchScale.value = previewScale.value
+    return
+  }
+  const nextScale = Math.max(1, Math.min(MAX_PREVIEW_SCALE, startPinchScale.value * (distance / startPinchDistance.value)))
+  previewScale.value = nextScale
+  constrainPreviewOffset()
+}
+
+function handlePreviewTouchEnd(event: UniTouchEvent): void {
+  startPinchDistance.value = 0
+  const touches = event.touches
+  if (touches.length == 1) {
+    lastPanX.value = touches[0].clientX
+    lastPanY.value = touches[0].clientY
+    hasPanBase = true
+  } else {
+    hasPanBase = false
+  }
+}
+
+function handlePreviewTouchCancel(): void {
+  startPinchDistance.value = 0
+  hasPanBase = false
+}
+
+function handlePreviewVisibleChange(visible: boolean): void {
+  isPreviewVisible.value = visible
+  resetPreviewTransform()
+}
+
+function checkAndDownloadResource(): void {
+  const msgID: string = toChatObject(props.message).getString('msgID') ?? ''
+  if (msgID.length == 0 || imageURL.value.length > 0) return
+  loadingState.value = 'loading'
+  const state = useMessageActionState({ message: toChatObject(props.message) })
+  state.downloadMedia(MediaQuality.ORIGINAL).catch((error: any | null): void => {
+    console.error('[ImageMessage] downloadMedia failed:', `${error}`)
+    loadingState.value = 'error'
+  })
+}
+
+watch(
+  (): string => toChatObject(props.message).getString('msgID') ?? '',
+  (newMsgID: string): void => {
+    if (newMsgID.length > 0 && imageURL.value.length == 0) {
+      checkAndDownloadResource()
+    }
+  },
+  { immediate: true }
+)
+</script>
+
+<style lang="scss">
+@import './ImageMessage.scss';
+</style>

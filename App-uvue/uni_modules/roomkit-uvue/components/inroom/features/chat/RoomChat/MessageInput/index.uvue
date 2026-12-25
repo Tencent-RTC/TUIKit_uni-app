@@ -1,0 +1,359 @@
+<template>
+  <view class="room-chat-input" :style="isChatMuted ? 'opacity: 0.6;' : ''">
+    <view class="room-chat-input__panel" :style="'padding-bottom: ' + bottomPaddingPx.toString() + 'px;'">
+      <view class="room-chat-input__row">
+        <view class="room-chat-input__tool" @tap="handleToggleEmoji">
+          <RoomIcon class="room-chat-input__tool-icon" :src="EMOJI_ICON" />
+        </view>
+        <view class="room-chat-input__tool room-chat-input__tool--attach" @tap="handleTapAttach">
+          <RoomIcon class="room-chat-input__tool-icon" :src="PAPERCLIP_ICON" />
+        </view>
+        <textarea
+          v-model="draft"
+          class="room-chat-input__input"
+          :auto-height="true"
+          :maxlength="-1"
+          :disabled="isInputDisabled"
+          :placeholder="inputPlaceholder"
+          placeholder-style="color: #8E8D8E;"
+          :confirm-type="'send'"
+          :show-confirm-bar="false"
+          :adjust-position="false"
+          :fixed="true"
+          :focus="isInputFocused"
+          @blur="handleInputBlur"
+          @confirm="handleSendText"
+        ></textarea>
+        <view class="room-chat-input__send" :class="{ 'room-chat-input__send--disabled': !canSendText }" @tap="handleSendText">
+          <RoomIcon class="room-chat-input__send-icon" :src="SEND_ICON" />
+        </view>
+      </view>
+
+      <RoomChatEmojiPanel v-if="isEmojiPanelOpen" @select="handlePickEmoji" />
+    </view>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { computed, ref, watch, onUnmounted, toRaw } from 'vue'
+import { t } from '@/uni_modules/roomkit-uvue/locales/index'
+import { useMessageListState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageListState'
+import { useMessageInputState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageInputState'
+import { useMessageActionState } from '@/uni_modules/tuikit-atomicx-uvue/state/chat/MessageActionState'
+import { useRoomState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomState'
+import { useRoomParticipantState } from '@/uni_modules/tuikit-atomicx-uvue/state/room/RoomParticipantState'
+import { ParticipantRoleValue, RoomParticipant } from '@/uni_modules/tuikit-atomicx-uvue/types/room/roomParticipant'
+import type { SendMessagePayload } from '@/uni_modules/tuikit-atomicx-uvue/types/chat/message'
+import { showToast } from '@/uni_modules/tuikit-atomicx-uvue/utils/toast'
+import { applyBottomWindowInsets } from '@/uni_modules/roomkit-uvue/utils/windowInsets'
+import { acceptTap } from '@/uni_modules/roomkit-uvue/utils/tapThrottle'
+import { showSdkError } from '@/uni_modules/roomkit-uvue/utils/sdkError'
+import { rpxToPx } from '@/uni_modules/tuikit-atomicx-uvue/utils/unitUtils'
+import { BOTTOM_FALLBACK_GAP_RPX } from '@/uni_modules/roomkit-uvue/constants/inRoom'
+import RoomIcon from '@/uni_modules/roomkit-uvue/components/base/RoomIcon/index.uvue'
+import RoomChatEmojiPanel from './EmojiPanel.uvue'
+import { MSG_TYPE_TEXT, MSG_TYPE_IMAGE } from '@/uni_modules/roomkit-uvue/types/chat'
+
+const EMOJI_ICON = '/uni_modules/roomkit-uvue/static/room_chat_emoji.png'
+const PAPERCLIP_ICON = '/uni_modules/roomkit-uvue/static/room_chat_paperclip.png'
+const SEND_ICON = '/uni_modules/roomkit-uvue/static/room_chat_send.png'
+const EMOJI_PANEL_HEIGHT_RPX = 360
+
+const props = withDefaults(
+  defineProps<{
+    roomID?: string
+  }>(),
+  {
+    roomID: '',
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'sendStateChange', sending: boolean): void
+  (e: 'layoutChange'): void
+}>()
+
+const conversationID = computed<string>((): string => `group_${props.roomID}`)
+
+const listState = useMessageListState({ conversationID: conversationID.value })
+const inputState = useMessageInputState({ conversationID: conversationID.value })
+const messageList = listState.messageList
+const roomStore = useRoomState()
+const participantState = useRoomParticipantState()
+
+const draft = ref<string>('')
+const isEmojiPanelOpen = ref<boolean>(false)
+const isInputFocused = ref<boolean>(false)
+const isSending = ref<boolean>(false)
+const keyboardHeightPx = ref<number>(0)
+
+const safeBottomPx = applyBottomWindowInsets()
+const bottomInsetPx = rpxToPx(BOTTOM_FALLBACK_GAP_RPX)
+
+const localParticipant = computed<RoomParticipant | null>((): RoomParticipant | null => participantState.localParticipant.value)
+
+const isAllMuted = computed<boolean>((): boolean => {
+  const room = roomStore.currentRoom.value
+  if (room == null || room.roomID != props.roomID) return false
+  return room.isAllMessageDisabled == true
+})
+
+const isLocallyMuted = computed<boolean>((): boolean => {
+  const local = localParticipant.value
+  return local != null && local.isMessageDisabled == true
+})
+
+const isPrivileged = computed<boolean>((): boolean => {
+  const local = localParticipant.value
+  if (local == null) return false
+  return local.role == ParticipantRoleValue.Owner || local.role == ParticipantRoleValue.Admin
+})
+
+const isChatMuted = computed<boolean>((): boolean => isLocallyMuted.value || (isAllMuted.value && !isPrivileged.value))
+
+const isInputDisabled = computed<boolean>((): boolean => isChatMuted.value || isSending.value)
+
+const inputPlaceholder = computed<string>((): string => {
+  if (!isChatMuted.value) return t('RoomChat.InputPlaceholder', null)
+  if (isAllMuted.value && !isPrivileged.value) return t('RoomChat.MutedAllPlaceholder', null)
+  return t('RoomChat.MutedPlaceholder', null)
+})
+
+const canSendText = computed<boolean>((): boolean => draft.value.trim().length > 0 && !isInputDisabled.value)
+
+const emojiPanelHeightPx = computed<number>((): number => isEmojiPanelOpen.value ? rpxToPx(EMOJI_PANEL_HEIGHT_RPX) : 0)
+
+const bottomPaddingPx = computed<number>((): number => {
+  return Math.max(keyboardHeightPx.value - emojiPanelHeightPx.value, bottomInsetPx)
+})
+
+function toJSONObject(value: any | null): UTSJSONObject {
+  const raw: any = toRaw<any>(value ?? new UTSJSONObject())
+  return JSON.parse<UTSJSONObject>(JSON.stringify(raw) ?? '{}') ?? new UTSJSONObject()
+}
+
+function findRawMessage(msgID: string): any | null {
+  const list = messageList.value
+  if (list == null) return null
+  for (let i = 0; i < list.length; i++) {
+    const obj: UTSJSONObject = list[i] as UTSJSONObject
+    const idRaw: any | null = obj['msgID']
+    if (typeof idRaw == 'string' && (idRaw as string) == msgID) return list[i]
+  }
+  return null
+}
+
+function setSending(sending: boolean): void {
+  isSending.value = sending
+  emit('sendStateChange', sending)
+}
+
+function handleSendText(): void {
+  if (!canSendText.value) return
+  const text = draft.value.trim()
+  if (text.length == 0) return
+  if (inputState == null) return
+  draft.value = ''
+  isEmojiPanelOpen.value = false
+  emit('layoutChange')
+  setSending(true)
+  const payload: SendMessagePayload = { type: 'text', text: text }
+  inputState.sendMessage(payload, null).then((): void => {
+    setSending(false)
+  }).catch((error: any | null): void => {
+    setSending(false)
+    console.error('[RoomChatInputView] send text failed:', `${error}`)
+    showSdkError(error)
+  })
+}
+
+function handleInputBlur(): void {
+  isInputFocused.value = false
+}
+
+function handleToggleEmoji(): void {
+  if (isInputDisabled.value) return
+  const next = !isEmojiPanelOpen.value
+  isEmojiPanelOpen.value = next
+  if (next) {
+    isInputFocused.value = false
+    uni.hideKeyboard()
+  } else {
+    isInputFocused.value = true
+  }
+  emit('layoutChange')
+}
+
+function handlePickEmoji(text: string): void {
+  if (isInputDisabled.value) return
+  draft.value = draft.value + text
+  emit('layoutChange')
+}
+
+function removeFilePrefix(path: string): string {
+  return path.startsWith('file:///') ? path.substring(7) : path
+}
+
+function sendImage(path: string): void {
+  if (inputState == null || path.length == 0) return
+  const normalized = removeFilePrefix(path)
+  const infoSrc = normalized.startsWith('/') ? 'file://' + normalized : normalized
+  setSending(true)
+  uni.getImageInfo({
+    src: infoSrc,
+    success: (info: any): void => {
+      const infoObj: UTSJSONObject = toJSONObject(info)
+      const w = infoObj.getNumber('width') ?? 0
+      const h = infoObj.getNumber('height') ?? 0
+      if (w <= 0 || h <= 0) {
+        setSending(false)
+        showToast(t('RoomChat.SendFailed', null))
+        return
+      }
+      const payload: SendMessagePayload = {
+        type: 'image',
+        imagePath: normalized,
+        imageWidth: w,
+        imageHeight: h,
+      } as SendMessagePayload
+      inputState.sendMessage(payload, null).then((): void => {
+        setSending(false)
+      }).catch((error: any | null): void => {
+        setSending(false)
+        console.error('[RoomChatInputView] send image failed:', `${error}`)
+        showSdkError(error)
+      })
+    },
+    fail: (_e: any): void => {
+      setSending(false)
+      showToast(t('RoomChat.SendFailed', null))
+    }
+  })
+}
+
+function handlePickImage(): void {
+  uni.chooseImage({
+    count: 1,
+    sourceType: ['album'],
+    success: (res: any): void => {
+      const resObj: UTSJSONObject = toJSONObject(res)
+      const pathsRaw: any | null = resObj['tempFilePaths']
+      if (pathsRaw == null) return
+      const paths: string[] = pathsRaw as string[]
+      if (paths.length == 0) return
+      sendImage(paths[0] as string)
+    },
+    fail: (_error: any): void => {
+    }
+  })
+}
+
+function handleTapAttach(): void {
+  if (acceptTap('roomChatAttach')) {
+    if (isInputDisabled.value) return
+    isEmojiPanelOpen.value = false
+    uni.hideKeyboard()
+    isInputFocused.value = false
+    emit('layoutChange')
+    handlePickImage()
+  }
+}
+
+function hideEmoji(): void {
+  if (!isEmojiPanelOpen.value) return
+  isEmojiPanelOpen.value = false
+  emit('layoutChange')
+}
+
+function setDraft(text: string): void {
+  if (isChatMuted.value || isSending.value) return
+  if (text.length == 0) return
+  draft.value = text
+  isEmojiPanelOpen.value = false
+  isInputFocused.value = true
+  emit('layoutChange')
+}
+
+function resend(msgID: string): void {
+  if (isChatMuted.value || isSending.value) return
+  const rawMessage = findRawMessage(msgID)
+  if (rawMessage == null) return
+  const obj: UTSJSONObject = rawMessage as UTSJSONObject
+  const msgType = obj.getNumber('messageType') ?? 0
+  const payloadRaw: any | null = obj['messagePayload']
+  if (payloadRaw == null) return
+  const payloadObj: UTSJSONObject = payloadRaw as UTSJSONObject
+  let payload: SendMessagePayload | null = null
+  if (msgType == MSG_TYPE_TEXT) {
+    const textRaw: any | null = payloadObj['text']
+    const text: string = typeof textRaw == 'string' ? textRaw as string : ''
+    if (text.length == 0) return
+    payload = { type: 'text', text: text } as SendMessagePayload
+  } else if (msgType == MSG_TYPE_IMAGE) {
+    const pathRaw: any | null = payloadObj['originalImagePath']
+    const path: string = typeof pathRaw == 'string' ? pathRaw as string : ''
+    if (path.length == 0) return
+    payload = {
+      type: 'image',
+      imagePath: removeFilePrefix(path),
+      imageWidth: payloadObj.getNumber('originalImageWidth') ?? 0,
+      imageHeight: payloadObj.getNumber('originalImageHeight') ?? 0,
+    } as SendMessagePayload
+  }
+  if (payload == null) return
+  const sendPayload: SendMessagePayload = payload as SendMessagePayload
+  setSending(true)
+  const actionState = useMessageActionState({ message: rawMessage as UTSJSONObject })
+  actionState.delete().then((): void => {
+    if (inputState == null) {
+      setSending(false)
+      return
+    }
+    inputState.sendMessage(sendPayload, null).then((): void => {
+      setSending(false)
+    }).catch((error: any | null): void => {
+      setSending(false)
+      console.error('[RoomChatInputView] resend failed:', `${error}`)
+      showSdkError(error)
+    })
+  }).catch((error: any | null): void => {
+    setSending(false)
+    console.error('[RoomChatInputView] delete before resend failed:', `${error}`)
+    showSdkError(error)
+  })
+}
+
+const keyboardListenerID = uni.onKeyboardHeightChange((res: OnKeyboardHeightChangeCallbackResult): void => {
+  keyboardHeightPx.value = res.height > 0 ? res.height : 0
+  emit('layoutChange')
+})
+
+watch(keyboardHeightPx, (height: number) => {
+  if (height > 0 && isEmojiPanelOpen.value) {
+    isEmojiPanelOpen.value = false
+    emit('layoutChange')
+  }
+})
+
+onUnmounted((): void => {
+  uni.offKeyboardHeightChange(keyboardListenerID)
+})
+
+watch(
+  (): boolean => isChatMuted.value,
+  (muted: boolean) => {
+    if (!muted) return
+    if (isEmojiPanelOpen.value) {
+      isEmojiPanelOpen.value = false
+      emit('layoutChange')
+    }
+    uni.hideKeyboard()
+  }
+)
+
+defineExpose({ setDraft, resend, hideEmoji })
+</script>
+
+<style lang="scss">
+@import './index.scss';
+</style>

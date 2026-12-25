@@ -1,6 +1,6 @@
 <template>
   <view class="chat" :class="'chat-' + theme">
-    <view class="chat-body">
+    <view ref="bodyRef" class="chat-body">
       <scroll-view
         ref="scrollRef"
         class="chat-scroll"
@@ -30,14 +30,31 @@
                   <text class="chat-tag-text">{{ teacherText }}</text>
                 </view>
               </view>
-              <view class="chat-bubble" :class="row.isSelf ? 'chat-bubble-self chat-bubble-self-' + theme : 'chat-bubble-other chat-bubble-' + theme" :style="{ maxWidth: colMaxWidth + 'px' }">
-                <text class="chat-bubble-text" :class="'chat-bubble-text-' + theme">{{ row.text }}</text>
+              <view class="chat-bubble-line">
+                <image v-if="row.sendFailed" class="chat-fail-icon" :src="failIcon" mode="aspectFit" @click="askResend(row.id)"></image>
+                <view class="chat-bubble" :class="row.isSelf ? 'chat-bubble-self chat-bubble-self-' + theme : 'chat-bubble-other chat-bubble-' + theme" :style="{ maxWidth: colMaxWidth + 'px' }" @touchstart="recordPress" @longpress="openAction(row.id)">
+                  <text class="chat-bubble-text" :class="'chat-bubble-text-' + theme">{{ row.text }}</text>
+                </view>
               </view>
             </view>
           </view>
         </view>
         <view :id="'row-end'" class="chat-end" :style="{ height: endGap + 'px' }"></view>
       </scroll-view>
+
+      <template v-if="actionID != ''">
+        <view class="chat-mask" @click="closeAction" @touchstart.stop></view>
+        <view class="chat-menu" :class="'chat-menu-' + theme" :style="menuStyle">
+          <view class="chat-menu-item" @click="copyAction">
+            <image class="chat-menu-icon" :src="copyIcon" mode="aspectFit"></image>
+            <text class="chat-menu-text" :class="'chat-menu-text-' + theme">{{ copyLabel }}</text>
+          </view>
+          <view class="chat-menu-item chat-menu-item-last" @click="deleteAction">
+            <image class="chat-menu-icon" :src="deleteIcon" mode="aspectFit"></image>
+            <text class="chat-menu-text chat-menu-text-danger">{{ deleteLabel }}</text>
+          </view>
+        </view>
+      </template>
 
       <view v-if="unread > 0" class="chat-pill" :class="'chat-pill-' + theme" @click="jumpToLatest">
         <text class="chat-pill-text">{{ pillText }}</text>
@@ -48,6 +65,17 @@
       </view>
     </view>
 
+    <EduConfirmDialog
+      :open="resendID != ''"
+      :title="resendTitle"
+      :body="resendBody"
+      :cancelText="cancelText"
+      :confirmText="resendTitle"
+      :fullscreen="true"
+      @cancel="cancelResend"
+      @confirm="confirmResend"
+    />
+
     <view class="chat-composer-gap"></view>
   </view>
 </template>
@@ -56,10 +84,12 @@
 import { computed, nextTick, ref, watch } from 'vue'
 import { t, translateWithParam } from '../../../../i18n/index.uts'
 import { getColoredIcon, getThemedIcon } from '../../../../utils/iconSrc.uts'
-import { buildChatRows, countUnreadMessages } from '../../../../utils/chatRows.uts'
+import { buildChatRows, collectUnreadIDs } from '../../../../utils/chatRows.uts'
 import { isNearBottom, measureHeight } from '../../../../utils/chatScroll.uts'
 import { getInitial } from '../../../../utils/scheduleTime.uts'
-import { type ChatRow } from '../../../../state/types.uts'
+import { type ChatMessage, type ChatRow } from '../../../../state/types.uts'
+import { showEduToast } from '../../../../state/eduToast.uts'
+import EduConfirmDialog from '../../../shared/EduConfirmDialog/EduConfirmDialog.uvue'
 import EduAvatar from '../../../shared/EduAvatar/EduAvatar.uvue'
 import { useEduSettings } from '../../../../state/eduSettings.uts'
 import { useChatState } from '../../../../state/chatState.uts'
@@ -88,16 +118,107 @@ const scrollRef = ref<UniElement | null>(null)
 let touched: boolean = false
 const rows = computed((): ChatRow[] => buildChatRows(chat.messages.value))
 const anchor = ref<string>('')
-const unread = ref<number>(0)
+const unreadIDs = ref<string[]>([] as string[])
+const unread = computed((): number => unreadIDs.value.length)
 const pinned = ref<boolean>(true)
 let lastCount: number = chat.messages.value.length
 
 const emptyArt = computed((): string => getThemedIcon(theme.value, 'chat-empty'))
+const failIcon: string = getColoredIcon('fail')
 const pillIcon: string = getColoredIcon('collapse-accent')
 const jumpIcon = computed((): string => getThemedIcon(theme.value, 'collapse'))
 const emptyText = computed((): string => t('education.chat.empty'))
 const teacherText = computed((): string => t('education.teacher'))
 const pillText = computed((): string => translateWithParam('education.chat.newMessages', 'count', unread.value > 99 ? '99+' : unread.value.toString()))
+
+const bodyRef = ref<UniElement | null>(null)
+const actionID = ref<string>('')
+const actionLeft = ref<number>(0)
+const actionTop = ref<number>(0)
+const menuStyle = computed((): UTSJSONObject => {
+  return { left: actionLeft.value + 'px', top: actionTop.value + 'px' } as UTSJSONObject
+})
+const copyLabel = computed((): string => t('education.chat.copy'))
+const deleteLabel = computed((): string => t('education.chat.delete'))
+const copyIcon = computed((): string => getThemedIcon(theme.value, 'copy'))
+const deleteIcon = computed((): string => getThemedIcon(theme.value, 'delete'))
+
+let pressX: number = 0
+let pressY: number = 0
+
+const resendID = ref<string>('')
+const resendTitle = computed((): string => t('education.chat.resend'))
+const resendBody = computed((): string => t('education.chat.resendConfirm'))
+const cancelText = computed((): string => t('education.preclass.cancel'))
+
+const askResend = (id: string): void => {
+  resendID.value = id
+}
+
+const cancelResend = (): void => {
+  resendID.value = ''
+}
+
+const confirmResend = (): void => {
+  const id: string = resendID.value
+  resendID.value = ''
+  chat.resend(id)
+}
+
+const closeAction = (): void => {
+  actionID.value = ''
+}
+
+const recordPress = (event: UniTouchEvent): void => {
+  pressX = event.touches[0].clientX
+  pressY = event.touches[0].clientY
+}
+
+const openAction = (id: string): void => {
+  const body = bodyRef.value
+  if (body == null) {
+    return
+  }
+  const menuWidth: number = 120
+  const menuHeight: number = 76
+  const gap: number = 6
+  const edge: number = 8
+  const box = body.getBoundingClientRect()
+  const maxLeft: number = box.width - menuWidth - edge
+  const maxTop: number = box.height - menuHeight - edge
+  let left: number = pressX - box.left + gap
+  if (left > maxLeft) {
+    left = pressX - box.left - menuWidth - gap
+  }
+  let top: number = pressY - box.top + gap
+  if (top > maxTop) {
+    top = pressY - box.top - menuHeight - gap
+  }
+  actionLeft.value = Math.max(edge, Math.min(left, maxLeft))
+  actionTop.value = Math.max(edge, Math.min(top, maxTop))
+  actionID.value = id
+}
+
+const copyAction = (): void => {
+  const text: string = rows.value.find((row: ChatRow): boolean => row.id == actionID.value)?.text ?? ''
+  closeAction()
+  if (text.length == 0) {
+    return
+  }
+  uni.setClipboardData({
+    data: text,
+    showToast: false,
+    success: (): void => {
+      showEduToast(t('education.chat.copied'))
+    }
+  })
+}
+
+const deleteAction = (): void => {
+  const id: string = actionID.value
+  closeAction()
+  chat.remove(id)
+}
 
 const scrollToEnd = (): void => {
   anchor.value = ''
@@ -111,6 +232,7 @@ const markScrollTouched = (): void => {
 }
 
 const updatePinnedOnScroll = (event: UniScrollEvent): void => {
+  closeAction()
   const detail = event.detail
   if (detail.scrollHeight <= 0 || !touched) {
     return
@@ -119,7 +241,7 @@ const updatePinnedOnScroll = (event: UniScrollEvent): void => {
   const viewport: number = measureHeight(scrollRef.value, fallback)
   pinned.value = isNearBottom(detail.scrollHeight, detail.scrollTop, viewport)
   if (pinned.value) {
-    unread.value = 0
+    unreadIDs.value = [] as string[]
   }
 }
 
@@ -130,16 +252,25 @@ watch((): number => chat.messages.value.length, (count: number): void => {
     return
   }
   const list = chat.messages.value
-  if (pinned.value || list[count - 1].isSelf) {
+  if (actionID.value == '' && (pinned.value || list[count - 1].isSelf)) {
     pinned.value = true
-    unread.value = 0
+    unreadIDs.value = [] as string[]
     scrollToEnd()
     return
   }
-  unread.value = unread.value + countUnreadMessages(list, count - added)
+  unreadIDs.value = unreadIDs.value.concat(collectUnreadIDs(list, count - added))
+})
+
+watch((): ChatMessage[] => chat.messages.value, (list: ChatMessage[]): void => {
+  if (unreadIDs.value.length == 0) {
+    return
+  }
+  const alive: string[] = list.map((item: ChatMessage): string => item.id)
+  unreadIDs.value = unreadIDs.value.filter((id: string): boolean => alive.includes(id))
 })
 
 watch((): number => keyboard.height.value, (): void => {
+  closeAction()
   if (!pinned.value) {
     return
   }
@@ -149,7 +280,7 @@ watch((): number => keyboard.height.value, (): void => {
 })
 
 const jumpToLatest = (): void => {
-  unread.value = 0
+  unreadIDs.value = [] as string[]
   pinned.value = true
   scrollToEnd()
 }

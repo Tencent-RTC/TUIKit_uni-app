@@ -1,0 +1,286 @@
+
+import {
+  MessageStatus,
+  MessageType,
+  type MessageInfo,
+  type MessageSegment,
+  type MessageBody,
+  type MessageSenderInfo
+} from "./types";
+import { emojiBaseUrl, getEmojiFileName } from "./emojiMap";
+import { isCallMessage, getCallAbstract } from '../../utils/callMessageUtils.uts'
+
+export type { MessageSegment } from "./types";
+
+export function getSenderName(message: MessageInfo): string {
+  const isGroup = message.groupID != null && message.groupID.length > 0;
+  if (!isGroup) {
+    return '';
+  }
+
+  if (message.isSelf) {
+    return '我';
+  }
+
+  const sender: MessageSenderInfo = message.from;
+  const friendRemark: string | null = sender.friendRemark;
+  if (friendRemark != null && friendRemark.length > 0) {
+    return friendRemark;
+  }
+  const nameCard: string | null = sender.nameCard;
+  if (nameCard != null && nameCard.length > 0) {
+    return nameCard;
+  }
+  const nickname: string | null = sender.nickname;
+  if (nickname != null && nickname.length > 0) {
+    return nickname;
+  }
+  return `${sender.userID}`;
+}
+
+function toCodePointArray(text: string): string[] {
+  const chars: string[] = [];
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const code = text.charCodeAt(i) ?? 0;
+    if (code >= 0xD800 && code <= 0xDBFF && i + 1 < len) {
+      chars.push(text.substring(i, i + 2));
+      i += 2;
+    } else {
+      chars.push(text.substring(i, i + 1));
+      i += 1;
+    }
+  }
+  return chars;
+}
+
+function codePointOf(s: string): number {
+  if (s.length == 0) {
+    return 0;
+  }
+  const c0 = s.charCodeAt(0) ?? 0;
+  if (s.length >= 2 && c0 >= 0xD800 && c0 <= 0xDBFF) {
+    const c1 = s.charCodeAt(1) ?? 0;
+    return (c0 - 0xD800) * 0x400 + (c1 - 0xDC00) + 0x10000;
+  }
+  return c0;
+}
+
+export function parseTextToSegments(text: string): MessageSegment[] {
+  const segments: MessageSegment[] = [];
+  const len = text.length;
+  let i = 0;
+  let lastIndex = 0;
+
+  while (i < len) {
+    const start = text.indexOf('[TUIEmoji_', i);
+    if (start == -1) {
+      break;
+    }
+    const end = text.indexOf(']', start);
+    if (end == -1) {
+      break;
+    }
+    const emojiKey = text.substring(start, end + 1);
+    const fileName = getEmojiFileName(emojiKey);
+    if (fileName != null) {
+      if (start > lastIndex) {
+        segments.push({
+          type: 'text',
+          content: text.substring(lastIndex, start),
+          src: '',
+        } as MessageSegment);
+      }
+      segments.push({
+        type: 'emoji',
+        content: '',
+        src: emojiBaseUrl + (fileName as string),
+      } as MessageSegment);
+      lastIndex = end + 1;
+      i = end + 1;
+    } else {
+      i = start + 1;
+    }
+  }
+
+  if (lastIndex < len) {
+    segments.push({
+      type: 'text',
+      content: text.substring(lastIndex),
+      src: '',
+    } as MessageSegment);
+  }
+
+  if (segments.length == 0) {
+    segments.push({
+      type: 'text',
+      content: text,
+      src: '',
+    } as MessageSegment);
+  }
+
+  return segments;
+}
+
+function safeTruncateText(text: string, n: number): string {
+  if (n <= 0) {
+    return '';
+  }
+  const chars = toCodePointArray(text);
+  if (chars.length <= n) {
+    return text;
+  }
+
+  let cut = n;
+  while (cut > 0) {
+    const prev = chars[cut - 1];
+    const next = cut < chars.length ? chars[cut] : '';
+    const cp = next.length > 0 ? codePointOf(next) : 0;
+    const prevCp = prev.length > 0 ? codePointOf(prev) : 0;
+    const nextIsCombiner = cp == 0x200D || cp == 0xFE0F || (cp >= 0x1F3FB && cp <= 0x1F3FF);
+    const prevIsZwj = prevCp == 0x200D;
+    if (nextIsCombiner || prevIsZwj) {
+      cut--;
+      continue;
+    }
+    break;
+  }
+
+  let result = '';
+  for (let k = 0; k < cut; k++) {
+    result += chars[k];
+  }
+  return result;
+}
+
+export function truncateSegments(segments: MessageSegment[], maxLength: number = 15): MessageSegment[] {
+  let totalLength = 0;
+  const result: MessageSegment[] = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+
+    if (segment.type == 'text') {
+      const chars = toCodePointArray(segment.content);
+      const textLength = chars.length;
+
+      if (totalLength + textLength <= maxLength) {
+        result.push(segment);
+        totalLength += textLength;
+      } else {
+        const remainingLength = maxLength - totalLength;
+        if (remainingLength > 0) {
+          result.push({
+            type: 'text',
+            content: safeTruncateText(segment.content, remainingLength) + '...',
+            src: '',
+          } as MessageSegment);
+        } else {
+          result.push({
+            type: 'text',
+            content: '...',
+            src: '',
+          } as MessageSegment);
+        }
+        return result;
+      }
+    } else if (segment.type == 'emoji') {
+      if (totalLength + 1 <= maxLength) {
+        result.push(segment);
+        totalLength += 1;
+      } else {
+        result.push({
+          type: 'text',
+          content: '...',
+          src: '',
+        } as MessageSegment);
+        return result;
+      }
+    }
+  }
+
+  return result;
+}
+
+function getMessageBody(message: MessageInfo): MessageBody | null {
+  return message.messagePayload;
+}
+
+function isGroupMessage(message: MessageInfo): boolean {
+  return message.groupID != null && message.groupID.length > 0;
+}
+
+export function getMessageAbstract(message: MessageInfo): string {
+  if (message.status === MessageStatus.REVOKED) {
+    const senderName = getSenderName(message)
+    if (senderName.length > 0) {
+      return `${senderName}: 撤回了一条消息`
+    }
+    return '撤回了一条消息'
+  }
+
+  if (message.status == MessageStatus.DELETED) {
+    return '[消息已删除]';
+  }
+
+  const messageBody = getMessageBody(message);
+  let messageContent = '';
+
+  switch (message.messageType) {
+    case MessageType.TEXT: {
+      const text = messageBody != null ? messageBody.text : null;
+      messageContent = (text != null && text.length > 0) ? (text as string) : '[文本消息]';
+      break;
+    }
+    case MessageType.IMAGE:
+      messageContent = '[图片]';
+      break;
+    case MessageType.VIDEO:
+      messageContent = '[视频]';
+      break;
+    case MessageType.AUDIO:
+      messageContent = '[语音]';
+      break;
+    case MessageType.FILE: {
+      const fileName = messageBody != null && messageBody.fileName != null ? (messageBody.fileName as string) : '';
+      messageContent = `[文件] ${fileName}`;
+      break;
+    }
+    case MessageType.FACE:
+      messageContent = '[表情]';
+      break;
+    case MessageType.CUSTOM: {
+      if (isCallMessage(message)) {
+        return getCallAbstract(message)
+      }
+      const custom = messageBody != null ? messageBody.customMessage : null;
+      const desc = custom != null ? custom.description : null;
+      messageContent = (desc != null && desc.length > 0) ? (desc as string) : '[自定义消息]';
+      break;
+    }
+    case MessageType.MERGED: {
+      const merged = messageBody != null ? messageBody.mergedMessage : null;
+      const title = merged != null && merged.title.length > 0 ? merged.title : '';
+      messageContent = `[聊天记录] ${title}`;
+      break;
+    }
+    case MessageType.TIPS:
+      messageContent = '[系统消息]';
+      break;
+    case MessageType.STREAM:
+      messageContent = '[流式消息]';
+      break;
+    default:
+      messageContent = '[未知消息]';
+  }
+
+  if (isGroupMessage(message)
+      && message.messageType !== MessageType.TIPS
+      && !isCallMessage(message)
+      ) {
+    const senderName = getSenderName(message);
+    return senderName.length > 0 ? `${senderName}: ${messageContent}` : messageContent;
+  }
+  return messageContent;
+}
