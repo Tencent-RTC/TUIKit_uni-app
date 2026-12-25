@@ -29,9 +29,6 @@ const LAYOUT_GRID: string = 'Grid'
 const GRID_GRADIENT_TOP: string = '#FF1D222A'
 const GRID_GRADIENT_BOTTOM: string = '#FF0E0F13'
 const GRID_TRANSITION_MS: number = 250
-const ZOOM_POP_MS: number = 180
-const ZOOM_POP_SCALE: number = 0.88
-const ZOOM_POP_ALPHA: number = 0.6
 const CELL_ENTER_SCALE: number = 0.5
 const FRAME_DELAY_MS: number = 16
 const CAPTION_TOP_TOLERANCE: number = 0.5
@@ -333,13 +330,14 @@ class CallGridController {
   }
 
   private applyParticipantOrder(orderedIds: string[]): void {
-    const currentIds = this.participants.map((controller: CallParticipantController): string =>
-      controller.getParticipantId())
-    if (sameIds(currentIds, orderedIds)) {
+    const currentIds = new Set<string>(this.participants.map((controller: CallParticipantController): string =>
+      controller.getParticipantId()))
+    const nextIds = new Set<string>(orderedIds)
+    if (currentIds.size === nextIds.size && orderedIds.every((id: string): boolean => currentIds.has(id))) {
       return
     }
     const departing = this.participants.filter((controller: CallParticipantController): boolean =>
-      !orderedIds.includes(controller.getParticipantId()))
+      !nextIds.has(controller.getParticipantId()))
     const reordered: CallParticipantController[] = []
     const created: CallParticipantController[] = []
     orderedIds.forEach((id: string): void => {
@@ -358,7 +356,7 @@ class CallGridController {
       this.animateOutAndRemove(controller)
     })
     this.syncHolderCells()
-    this.syncFocusIndex(false, this.focusedUserId)
+    this.syncFocusIndex()
     this.relayout(true)
     created.forEach((controller: CallParticipantController): void => {
       this.animateIn(controller)
@@ -398,35 +396,23 @@ class CallGridController {
       return
     }
     const count = this.participants.length
-    const previousFocused = this.focusedUserId
-    if (count >= 2 && count <= 4) {
-      if (index === 0) {
-        this.focusedUserId = previousFocused === id ? '' : id
-      } else {
-        this.firstSlotUserId = id
-        this.focusedUserId = id
-        const mover = this.participants.splice(index, 1)[0]
-        this.participants.unshift(mover)
-        this.syncHolderCells()
-      }
+    if (count >= 2 && count <= 4 && index !== 0) {
+      this.firstSlotUserId = id
+      this.focusedUserId = id
+      const mover = this.participants.splice(index, 1)[0]
+      this.participants.unshift(mover)
+      this.syncHolderCells()
     } else {
-      this.focusedUserId = previousFocused === id ? '' : id
+      this.focusedUserId = this.focusedUserId === id ? '' : id
     }
-    this.syncFocusIndex(true, previousFocused)
+    this.syncFocusIndex()
+    this.relayout(true)
   }
 
-  private syncFocusIndex(animated: boolean, previousFocused: string): void {
-    const focused = this.focusedUserId
+  private syncFocusIndex(): void {
     const targetIndex = this.participants.findIndex((controller: CallParticipantController): boolean =>
-      controller.getParticipantId() === focused)
-    const newIndex = targetIndex >= 0 ? targetIndex : GRID_DEFAULT_INDEX
-    this.showLargeViewIndex = newIndex
-    if (animated) {
-      this.relayout(true)
-    }
-    if (targetIndex >= 0 && previousFocused !== focused) {
-      this.playZoomPop(this.participants[targetIndex])
-    }
+      controller.getParticipantId() === this.focusedUserId)
+    this.showLargeViewIndex = targetIndex >= 0 ? targetIndex : GRID_DEFAULT_INDEX
   }
 
   private relayout(animated: boolean): void {
@@ -471,22 +457,6 @@ class CallGridController {
     }
     this.lastCaptionTop = top
     this.ctx.onCaptionTop(top)
-  }
-
-  private playZoomPop(controller: CallParticipantController): void {
-    setTimeout((): void => {
-      if (this.stopped || !this.participants.includes(controller)) {
-        return
-      }
-      controller.model.scale = ZOOM_POP_SCALE
-      controller.model.opacity = ZOOM_POP_ALPHA
-      setTimeout((): void => {
-        this.ctx.animate(ZOOM_POP_MS, Curve.EaseOut, (): void => {
-          controller.model.scale = 1
-          controller.model.opacity = 1
-        })
-      }, FRAME_DELAY_MS)
-    }, 0)
   }
 
   private animateIn(controller: CallParticipantController): void {

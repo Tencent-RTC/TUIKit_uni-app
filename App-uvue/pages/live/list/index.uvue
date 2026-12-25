@@ -1,27 +1,62 @@
 <template>
   <view class="home">
-    <view class="header">
+    <view v-show="!isFeedInRoom" class="header" :class="{ 'header-floating': isPreviewMode }">
       <view class="header-bar">
         <text class="header-title">{{ tt('liveList.title') }}</text>
+        <view class="mode-switch" :class="{ 'mode-switch-preview': isPreviewMode }">
+          <view
+            class="mode-item"
+            :class="{ 'mode-item-active': browseMode == 'grid', 'mode-item-active-preview': isPreviewMode && browseMode == 'grid' }"
+            @click="switchBrowseMode('grid')"
+          >
+            <text
+              class="mode-text"
+              :class="{ 'mode-text-active': browseMode == 'grid', 'mode-text-preview': isPreviewMode }"
+            >
+              {{ tt('liveList.modeGrid') }}
+            </text>
+          </view>
+          <view
+            class="mode-item"
+            :class="{ 'mode-item-active': browseMode == 'preview', 'mode-item-active-preview': isPreviewMode && browseMode == 'preview' }"
+            @click="switchBrowseMode('preview')"
+          >
+            <text
+              class="mode-text"
+              :class="{ 'mode-text-active': browseMode == 'preview', 'mode-text-preview': isPreviewMode }"
+            >
+              {{ tt('liveList.modePreview') }}
+            </text>
+          </view>
+        </view>
+        <view class="start-live-hit" @click="goAnchorPage">
+          <view class="start-live-btn" :class="{ 'start-live-btn-preview': isPreviewMode }">
+            <image class="start-live-icon" src="/static/images/live/live-ring.svg" mode="aspectFit" />
+            <text class="start-live-text">{{ tt('liveList.startLive') }}</text>
+          </view>
+        </view>
       </view>
     </view>
-    <LiveList ref="liveListRef" class="live-list" @liveTap="handleLiveTap" />
-    <view class="footer">
-      <view class="create-btn" @click="goAnchorPage">
-        <text class="create-text">{{ tt('liveList.startLive') }}</text>
-      </view>
-    </view>
+    <LiveList
+      ref="liveListRef"
+      class="live-list"
+      :class="{ 'live-list-preview': isPreviewMode }"
+      :mode="browseMode"
+      :streamActive="!feedSuspended"
+      @liveTap="handleLiveTap"
+      @feedRoomChange="handleFeedRoomChange"
+    />
     <Toast :duration="2000" />
     <!-- 直播间按原生 PagerView 的方式挂在列表页里：进场/离场只切显隐，
          不再 navigateTo / navigateBack，因此不会走页面级 destroy -->
     <view v-if="playerMounted" v-show="playerVisible" class="player-layer">
-      <Player :liveID="playerLiveID" :active="playerVisible" @exit="closePlayer" />
+      <Player :liveID="playerLiveID" :active="playerVisible" :autoJoin="true" @exit="closePlayer" />
     </view>
   </view>
 </template>
 
 <script setup lang="uts">
-import { ref } from 'vue'
+import { ref, computed } from 'vue'
 import { onShow, onBackPress } from '@dcloudio/uni-app'
 import { registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
 import { LiveInfoParam } from '@/uni_modules/tuikit-atomicx-uvue/types/live/liveList'
@@ -36,8 +71,24 @@ registerLocale(zhCN, en)
 // 按官方方式用 ComponentPublicInstance + $callMethod 调用 defineExpose 暴露的方法
 const liveListRef = ref<ComponentPublicInstance | null>(null)
 
+const BROWSE_MODE_STORAGE_KEY = 'live_list_browse_mode'
+
+const loadBrowseMode = (): string => {
+  try {
+    const saved = uni.getStorageSync(BROWSE_MODE_STORAGE_KEY)
+    if (saved != null && (saved as string) == 'preview') return 'preview'
+  } catch (e) {}
+  return 'grid'
+}
+
+const browseMode = ref<string>(loadBrowseMode())
+const isPreviewMode = computed<boolean>((): boolean => browseMode.value == 'preview')
+
 const playerMounted = ref<boolean>(false)
 const playerVisible = ref<boolean>(false)
+const feedSuspended = ref<boolean>(false)
+const feedInRoom = ref<boolean>(false)
+const isFeedInRoom = computed<boolean>((): boolean => isPreviewMode.value && feedInRoom.value)
 // 与原生 pageCache 的单实例版本：直播间切换时改这个值，Player 内部据此重置回预览态
 const playerLiveID = ref<string>('')
 
@@ -61,25 +112,45 @@ const handleLiveTap = (live: LiveInfoParam): void => {
   openPlayer(live.liveID)
 }
 
+const handleFeedRoomChange = (inRoom: boolean): void => {
+  feedInRoom.value = inRoom
+}
+
 const goAnchorPage = (): void => {
+  feedSuspended.value = true
   uni.navigateTo({
     url: '/pages/live/pusher/index',
   })
+}
+
+const switchBrowseMode = (mode: string): void => {
+  if (browseMode.value == mode) return
+  browseMode.value = mode
+  uni.setStorageSync(BROWSE_MODE_STORAGE_KEY, mode)
 }
 
 // 直播间不是独立页面，返回键由本页统一接管：开着就关直播间，没开才放行给系统。
 // 放在页面里而不是 Player 里，是因为 Player 不再是页面，页面级钩子必须在页面上注册
 onBackPress((option: OnBackPressOptions): boolean => {
   if (option.from != 'backbutton') return false
-  if (!playerVisible.value) return false
-  closePlayer()
-  return true
+  if (playerVisible.value) {
+    closePlayer()
+    return true
+  }
+  if (isFeedInRoom.value) {
+    const target = liveListRef.value
+    if (target != null) {
+      return target!.$callMethod('exitFeedRoom') as boolean
+    }
+  }
+  return false
 })
 
 // 进入直播列表页拉取一次，列表内再通过下拉刷新与上拉分页更新。
 // 直播间覆盖在本页之上，此时不刷新列表，退出直播间由 closePlayer 刷一次
 onShow(() => {
-  if (playerVisible.value) return
+  feedSuspended.value = false
+  if (playerVisible.value || isFeedInRoom.value) return
   const target = liveListRef.value
   if (target != null) {
     target!.$callMethod('handlePageShow')
@@ -110,18 +181,117 @@ onShow(() => {
   padding-top: var(--status-bar-height);
 }
 
+.header-floating {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 10;
+}
+
 .header-bar {
   flex-direction: row;
   align-items: center;
-  justify-content: center;
-  height: 88rpx;
+  height: 110rpx;
   position: relative;
 }
 
 .header-title {
-  font-size: 34rpx;
+  margin-left: 30rpx;
+  font-size: 46rpx;
   font-weight: 600;
   color: #ffffff;
+}
+
+.mode-switch {
+  flex-direction: row;
+  align-items: center;
+  margin-left: 50rpx;
+  padding: 6rpx;
+  border-radius: 22rpx;
+  background-color: #20232c;
+}
+
+.mode-switch-preview {
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.12);
+  background-color: rgba(0, 0, 0, 0.22);
+}
+
+.mode-item {
+  flex-direction: row;
+  align-items: center;
+  justify-content: center;
+  width: 120rpx;
+  height: 58rpx;
+  border-radius: 16rpx;
+}
+
+.mode-item + .mode-item {
+  margin-left: 4rpx;
+}
+
+.mode-item-active {
+  background-color: #424754;
+}
+
+.mode-item-active-preview {
+  background-color: rgba(255, 255, 255, 0.22);
+}
+
+.mode-text {
+  font-size: 26rpx;
+  font-weight: 500;
+  color: #a0a7b5;
+}
+
+.mode-text-preview {
+  color: #d6d3d0;
+}
+
+.mode-text-active {
+  font-weight: 600;
+  color: #f5f7fa;
+}
+
+.start-live-hit {
+  position: absolute;
+  right: 24rpx;
+  top: 14rpx;
+  width: 154rpx;
+  height: 82rpx;
+  align-items: center;
+  justify-content: center;
+}
+
+.start-live-btn {
+  flex-direction: row;
+  align-items: center;
+  width: 138rpx;
+  height: 70rpx;
+  padding-left: 20rpx;
+  border-radius: 20rpx;
+  border-width: 2rpx;
+  border-style: solid;
+  border-color: rgba(255, 255, 255, 0.1);
+  background-color: rgba(255, 255, 255, 0.05);
+}
+
+.start-live-btn-preview {
+  background-color: rgba(0, 0, 0, 0.2);
+}
+
+.start-live-icon {
+  width: 34rpx;
+  height: 34rpx;
+}
+
+.start-live-text {
+  margin-left: 12rpx;
+  font-size: 26rpx;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.9);
 }
 
 .live-list {
@@ -129,31 +299,7 @@ onShow(() => {
   margin-top: 16rpx;
 }
 
-.footer {
-  position: absolute;
-  bottom: 60rpx;
-  left: 0;
-  right: 0;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-}
-
-.create-btn {
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-  padding-top: 24rpx;
-  padding-bottom: 24rpx;
-  padding-left: 80rpx;
-  padding-right: 80rpx;
-  border-radius: 48rpx;
-  background-color: #1C66E5;
-}
-
-.create-text {
-  color: #FFFFFF;
-  font-size: 32rpx;
-  font-weight: 700;
+.live-list-preview {
+  margin-top: 0;
 }
 </style>

@@ -1,6 +1,6 @@
 <template>
   <GiftPlayer ref="playerRef" v-model="isPlaying" :bottomPx="playerBottomPx" />
-  <GiftButton v-if="isAudience" @tap="handleOpen" />
+  <GiftButton v-if="isAudience && showButton" @tap="handleOpen" />
   <GiftPicker v-if="isAudience" v-model="isOpen" @giftSent="showSelfGift" @advancedComboStart="startCombo" @heightChanged="handleGiftPickerHeight" />
   <GiftEntryBanner ref="bannerRef" :bottomRpx="bannerBottomRpx" :elevated="isOpen" :hidden="hiddenFlag" />
   <FloatingGiftCombo v-if="isAudience" ref="comboRef" @comboSend="showSelfGift" />
@@ -32,12 +32,14 @@ const props = withDefaults(
     hidden?: boolean
     paused?: boolean
     bottomRpx?: number
+    showButton?: boolean
   }>(),
   {
     role: 'audience',
     hidden: false,
     paused: false,
     bottomRpx: -1,
+    showButton: true,
   }
 )
 
@@ -65,7 +67,6 @@ const isPlaying: Ref<boolean> = ref<boolean>(false)
 const isOpen: Ref<boolean> = ref<boolean>(false)
 const giftPickerHeightRpx: Ref<number> = ref<number>(0)
 
-// 子组件不是 easycom，interface 无法作为 ref 类型（组件类未实现接口），统一用 ComponentPublicInstance + $callMethod
 const playerRef = ref<ComponentPublicInstance | null>(null)
 const bannerRef = ref<ComponentPublicInstance | null>(null)
 const comboRef = ref<ComponentPublicInstance | null>(null)
@@ -83,8 +84,6 @@ const handleGiftPickerHeight = (height: number): void => {
   giftPickerHeightRpx.value = height
 }
 
-// 主播端底栏是不透明背景（非 stage-active 时为 #0A0A0F），礼物动画锚在左下角会被它盖掉底部一截，
-// 屏幕越小占比越明显，所以抬到底栏之上。观众端底部是浮层按钮、无不透明背景条，保持贴底不变。
 const bottomBarTotalPx = getBottomBarHeightPx() + getSafeBottomPx()
 const playerBottomPx: ComputedRef<number> = computed<number>((): number => {
   return isAudience.value ? 0 : bottomBarTotalPx
@@ -126,6 +125,7 @@ const receive = (eventData: string): void => {
   const isOwnGift = isAudience.value && senderID.length > 0 && senderID == selfID
 
   const resourceURL = giftObj != null ? (giftObj!.getString('resourceURL') ?? '') : ''
+
   const giftName = giftObj != null ? (giftObj!.getString('name') ?? '') : ''
   const giftID = giftObj != null ? (giftObj!.getString('giftID') ?? '') : ''
   const iconURL = giftObj != null ? (giftObj!.getString('iconURL') ?? '') : ''
@@ -146,6 +146,7 @@ const receive = (eventData: string): void => {
     }
   }
 
+  if (props.paused) return
   const player = playerRef.value
   if (player != null) player!.$callMethod('playGift', resourceURL, giftName, giftID, false)
 }
@@ -178,7 +179,12 @@ onMounted(() => {
     if (id.length == 0) return
     setGiftLanguage({ liveID: id, language: resolveSdkLanguage(getSystemLanguage()) } as SetLanguageOptions)
   }, { immediate: true })
+  watch((): boolean => props.paused, (paused: boolean) => {
+    if (!paused) return
+    const player = playerRef.value
+    if (player != null) player!.$callMethod('reset')
+  })
 })
 
-defineExpose({ receive })
+defineExpose({ receive, open: handleOpen })
 </script>

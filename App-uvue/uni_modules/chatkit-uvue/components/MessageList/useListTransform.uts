@@ -1,0 +1,103 @@
+import { ref, watch, nextTick } from 'vue'
+
+export type UseListTransformOptions = {
+	getInputPanelHeight: () => number
+	getInputToolbarHeight: () => number
+	getLastMessageBottom: () => Promise<number>
+	getMessageCount: () => number
+	listRef: any
+	threshold?: number
+}
+
+type UseListTransformReturn = {
+	needSmartTransform: any
+	currentTranslateY: any
+	onPanelHeightChange: (isOpening: boolean) => Promise<void>
+	onNewMessage: () => Promise<void>
+	resetState: () => void
+}
+
+export function useListTransform(options: UseListTransformOptions): UseListTransformReturn {
+	const {
+		getInputPanelHeight,
+		getInputToolbarHeight,
+		getLastMessageBottom,
+		getMessageCount,
+		listRef,
+		threshold = 10
+	} = options
+
+	const needSmartTransform = ref<boolean>(false)
+	const currentTranslateY = ref<number>(0)
+
+	const calcTranslateY = (originalBottom: number): number => {
+		const systemInfo = uni.getSystemInfoSync()
+		const screenHeight: number = systemInfo.screenHeight
+		const panelHeight: number = getInputPanelHeight()
+		const toolbarHeight: number = getInputToolbarHeight()
+
+		const availableSpace: number = screenHeight - originalBottom - toolbarHeight
+
+		if (panelHeight > availableSpace) {
+			const needed: number = panelHeight - availableSpace
+			return needed > panelHeight ? panelHeight : needed
+		}
+		return 0
+	}
+
+	const restoreOriginalBottom = (currentBottom: number): number => {
+		return currentBottom + currentTranslateY.value
+	}
+
+	const applyTransform = (translateY: number): void => {
+		currentTranslateY.value = translateY
+	}
+
+	const resetState = (): void => {
+		needSmartTransform.value = false
+		currentTranslateY.value = 0
+		applyTransform(0)
+	}
+
+	const onPanelHeightChange = async (isOpening: boolean): Promise<void> => {
+		const panelHeight: number = getInputPanelHeight()
+
+		if (panelHeight == 0) {
+			resetState()
+			return
+		}
+
+		if (isOpening) {
+			needSmartTransform.value = getMessageCount() < threshold
+		}
+
+		if (needSmartTransform.value) {
+			const currentBottom: number = await getLastMessageBottom()
+			const originalBottom: number = restoreOriginalBottom(currentBottom)
+			const translateY: number = calcTranslateY(originalBottom)
+			applyTransform(translateY)
+		} else {
+			applyTransform(panelHeight)
+		}
+	}
+
+	const onNewMessage = async (): Promise<void> => {
+		if (!needSmartTransform.value) return
+		if (getInputPanelHeight() == 0) return
+
+		await new Promise<void>((resolve) => { setTimeout((): void => resolve(), 150) })
+
+		const currentBottom: number = await getLastMessageBottom()
+		const originalBottom: number = restoreOriginalBottom(currentBottom)
+		const translateY: number = calcTranslateY(originalBottom)
+		applyTransform(translateY)
+	}
+
+	return {
+		needSmartTransform,
+		currentTranslateY,
+		onPanelHeightChange,
+		onNewMessage,
+		resetState
+	}
+}

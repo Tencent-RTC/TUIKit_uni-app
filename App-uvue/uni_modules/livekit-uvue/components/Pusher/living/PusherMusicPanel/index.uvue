@@ -1,0 +1,391 @@
+<template>
+  <view>
+    <Drawer
+      v-model="isVisible"
+      :height="620"
+      :overlayOpacity="0.4"
+      bgImage="/uni_modules/livekit-uvue/static/drawer-bg.png"
+      :bgImageHeight="620"
+      padding="20rpx 36rpx 48rpx"
+      :useSafeBottom="true"
+    >
+      <view class="music-heading">
+        <text class="music-title">{{ tt('music.entry') }}</text>
+      </view>
+      <view class="music-list">
+        <view v-for="track in tracks" :key="track.url" class="music-item" @tap="onTrackTap(track)">
+          <view class="music-cover" :class="isCurrent(track) ? 'music-cover-on' : ''">
+            <image :key="imageKey('cover-' + track.url)" class="music-cover-icon" src="/uni_modules/livekit-uvue/static/icon/prepare-music.png" mode="aspectFit" />
+            <view v-if="isCurrent(track)" class="music-cover-mask">
+              <MusicPulse v-if="isPlaying(track)" />
+            </view>
+          </view>
+          <view class="music-info">
+            <text class="music-name" :class="isCurrent(track) ? 'music-name-on' : ''">{{ track.name }}</text>
+            <text class="music-duration">{{ isCurrent(track) ? (isPlaying(track) ? tt('music.playing') : tt('music.paused')) : track.duration }}</text>
+          </view>
+          <view v-if="isCurrent(track)" class="music-playback-icon">
+            <view v-if="isPlaying(track)" class="music-pause-shape">
+              <view class="music-pause-bar" />
+              <view class="music-pause-bar" />
+            </view>
+            <view v-else class="music-play-shape" />
+          </view>
+        </view>
+      </view>
+    </Drawer>
+  </view>
+</template>
+
+<script setup lang="uts">
+import { ref, computed, watch, onMounted, onUnmounted, Ref, ComputedRef, WritableComputedOptions } from 'vue'
+import { onAppShow, onAppHide } from '@dcloudio/uni-app'
+import { t, registerLocale, tt } from '@/uni_modules/tuikit-atomicx-uvue/i18n/index'
+import { invokeAtomicApi, subscribeAtomicEvent, unsubscribeAtomicEvent } from '@/uni_modules/tuikit-atomicx-uvue'
+import { useLiveListState } from '@/uni_modules/tuikit-atomicx-uvue/state/live/LiveListState'
+import { MusicPlayStatusValue } from '@/uni_modules/tuikit-atomicx-uvue/types/live/enumValues'
+import Drawer from '@/uni_modules/livekit-uvue/components/Common/Drawer/index.uvue'
+import MusicPulse from '@/uni_modules/livekit-uvue/components/Pusher/living/PusherMusicPanel/MusicPulse/index.uvue'
+import { usePusherPause } from '@/uni_modules/livekit-uvue/components/Pusher/living/pauseStore'
+import { useImageKey } from '@/uni_modules/livekit-uvue/utils/liveUtils'
+import { zhCN, en } from './locales/index'
+
+registerLocale(zhCN, en)
+
+const imageKey = useImageKey('pusher-music')
+
+type MusicTrack = {
+  id: number
+  name: string
+  url: string
+  duration: string
+}
+
+const props = withDefaults(
+  defineProps<{
+    modelValue?: boolean
+  }>(),
+  {
+    modelValue: false,
+  }
+)
+
+const emit = defineEmits<{
+  (e: 'update:modelValue', value: boolean): void
+  (e: 'overlayActiveChange', value: boolean): void
+}>()
+
+const liveListState = useLiveListState()
+const currentLive = liveListState.currentLive
+const liveID: ComputedRef<string> = computed<string>((): string => {
+  const live = currentLive.value
+  return live != null ? live!.liveID : ''
+})
+
+const tracks = computed<MusicTrack[]>((): MusicTrack[] => {
+  return [
+    {
+      id: 1,
+      name: t('music.happy'),
+      url: 'https://dldir1.qq.com/hudongzhibo/TUIKit/resource/music/PositiveHappyAdvertising.mp3',
+      duration: '05:45',
+    } as MusicTrack,
+    {
+      id: 2,
+      name: t('music.sad'),
+      url: 'https://dldir1.qq.com/hudongzhibo/TUIKit/resource/music/SadCinematicPiano.mp3',
+      duration: '06:06',
+    } as MusicTrack,
+    {
+      id: 3,
+      name: t('music.wonderWorld'),
+      url: 'https://dldir1.qq.com/hudongzhibo/TUIKit/resource/music/WonderWorld.mp3',
+      duration: '02:05',
+    } as MusicTrack,
+  ]
+})
+
+const API_START_PLAY = 'MusicModule.startPlay'
+const API_PAUSE_PLAY = 'MusicModule.pausePlay'
+const API_RESUME_PLAY = 'MusicModule.resumePlay'
+const API_STOP_PLAY = 'MusicModule.stopPlay'
+const API_SET_PITCH = 'MusicModule.setPitch'
+const CH_MUSIC_STATE = 'MusicModule.stateChanged'
+
+const playURL: Ref<string> = ref<string>('')
+const playStatus: Ref<number> = ref<number>(MusicPlayStatusValue.IDLE)
+
+let subscriptionID = ''
+let isActive = false
+let isSuspended = false
+let resumeURL = ''
+let isAppActive = true
+
+const logApiError = (api: string, code: number, message: string): void => {
+  if (code == 0) return
+  console.error('[PusherMusicPanel] ' + api + ' failed, code=' + code.toString() + ', message=' + message)
+}
+
+const doStartPlay = (id: number, path: string): void => {
+  const params = JSON.stringify({ id: id, path: path, loopCount: 0 })
+  playURL.value = path
+  playStatus.value = MusicPlayStatusValue.PLAYING
+  invokeAtomicApi(API_START_PLAY, params, liveID.value, (code: number, message: string, _data: string) => {
+    logApiError(API_START_PLAY, code, message)
+    if (code != 0 && playURL.value == path) {
+      playURL.value = ''
+      playStatus.value = MusicPlayStatusValue.IDLE
+    }
+  })
+}
+const doPausePlay = (): void => {
+  const previousStatus = playStatus.value
+  playStatus.value = MusicPlayStatusValue.PAUSED
+  invokeAtomicApi(API_PAUSE_PLAY, '{}', liveID.value, (code: number, message: string, _data: string) => {
+    logApiError(API_PAUSE_PLAY, code, message)
+    if (code != 0) playStatus.value = previousStatus
+  })
+}
+const doResumePlay = (): void => {
+  const previousStatus = playStatus.value
+  playStatus.value = MusicPlayStatusValue.PLAYING
+  invokeAtomicApi(API_RESUME_PLAY, '{}', liveID.value, (code: number, message: string, _data: string) => {
+    logApiError(API_RESUME_PLAY, code, message)
+    if (code != 0) playStatus.value = previousStatus
+  })
+}
+const doStopPlay = (): void => {
+  invokeAtomicApi(API_STOP_PLAY, '{}', liveID.value, (code: number, message: string, _data: string) => {
+    logApiError(API_STOP_PLAY, code, message)
+  })
+}
+const doSetPitch = (pitch: number): void => {
+  invokeAtomicApi(API_SET_PITCH, JSON.stringify({ pitch: pitch }), liveID.value, (code: number, message: string, _data: string) => {
+    logApiError(API_SET_PITCH, code, message)
+  })
+}
+
+const applyState = (payload: UTSJSONObject): void => {
+  const url = payload.getString('playURL')
+  if (url != null) playURL.value = url!
+  const status = payload.getNumber('playStatus')
+  if (status != null) playStatus.value = status!
+  if (isSuspended && playStatus.value == MusicPlayStatusValue.PLAYING) {
+    doPausePlay()
+  }
+}
+
+const activate = (): void => {
+  if (isActive) return
+  isActive = true
+  subscriptionID = subscribeAtomicEvent(CH_MUSIC_STATE, (id: string, jsonData: string) => {
+    if (id != liveID.value) return
+    let payload: UTSJSONObject | null = null
+    try {
+      payload = JSON.parse<UTSJSONObject>(jsonData)
+    } catch (e) {
+      payload = null
+    }
+    if (payload != null) applyState(payload!)
+  })
+}
+
+const deactivate = (): void => {
+  isSuspended = false
+  resumeURL = ''
+  if (!isActive) return
+  isActive = false
+  if (subscriptionID.length > 0) {
+    unsubscribeAtomicEvent(subscriptionID)
+    subscriptionID = ''
+  }
+  doStopPlay()
+  playURL.value = ''
+  playStatus.value = MusicPlayStatusValue.IDLE
+}
+
+const { isPaused } = usePusherPause()
+
+const updateSuspension = (): void => {
+  const suspended = isPaused.value || !isAppActive
+  if (isSuspended == suspended) return
+  isSuspended = suspended
+  if (!isActive) return
+  if (suspended) {
+    resumeURL = (playStatus.value == MusicPlayStatusValue.PLAYING || playStatus.value == MusicPlayStatusValue.LOADING) ? playURL.value : ''
+    if (resumeURL.length > 0) doPausePlay()
+    return
+  }
+  const shouldResume = resumeURL.length > 0 && resumeURL == playURL.value && playStatus.value == MusicPlayStatusValue.PAUSED
+  resumeURL = ''
+  if (shouldResume) doResumePlay()
+}
+
+watch(isPaused, () => { updateSuspension() })
+onAppHide(() => {
+  isAppActive = false
+  updateSuspension()
+})
+onAppShow((_res) => {
+  isAppActive = true
+  updateSuspension()
+})
+
+const isCurrent = (track: MusicTrack): boolean => {
+  return playURL.value == track.url && playStatus.value != MusicPlayStatusValue.IDLE
+}
+
+const isPlaying = (track: MusicTrack): boolean => {
+  return playURL.value == track.url
+    && (playStatus.value == MusicPlayStatusValue.PLAYING || playStatus.value == MusicPlayStatusValue.LOADING)
+}
+
+const onTrackTap = (track: MusicTrack): void => {
+  if (isSuspended) return
+  const currentURL = playURL.value
+  if (currentURL == track.url && playStatus.value != MusicPlayStatusValue.IDLE) {
+    if (playStatus.value == MusicPlayStatusValue.PLAYING || playStatus.value == MusicPlayStatusValue.LOADING) {
+      doPausePlay()
+    } else if (playStatus.value == MusicPlayStatusValue.PAUSED) {
+      doResumePlay()
+    }
+    return
+  }
+  if (currentURL.length > 0) {
+    doStopPlay()
+  }
+  doSetPitch(0)
+  doStartPlay(track.id, track.url)
+}
+
+const isVisible = computed<boolean>({
+  get: (): boolean => props.modelValue,
+  set: (visible: boolean) => {
+    emit('update:modelValue', visible)
+  },
+} as WritableComputedOptions<boolean>)
+watch(isVisible, (visible: boolean) => {
+  emit('overlayActiveChange', visible)
+})
+
+onMounted(() => { activate() })
+onUnmounted(() => { deactivate() })
+</script>
+
+<style>
+.music-heading {
+  flex-direction: column;
+  align-items: center;
+  margin-top: -12rpx;
+  margin-bottom: 8rpx;
+}
+
+.music-title {
+  color: rgba(255, 255, 255, 0.94);
+  font-size: 30rpx;
+  font-weight: 600;
+  letter-spacing: 0.6rpx;
+}
+
+.music-list {
+  width: 678rpx;
+  flex-direction: column;
+}
+
+.music-item {
+  flex-direction: row;
+  align-items: center;
+  height: 140rpx;
+}
+
+.music-cover {
+  position: relative;
+  width: 100rpx;
+  height: 100rpx;
+  border-radius: 18rpx;
+  background-color: rgba(255, 255, 255, 0.06);
+  justify-content: center;
+  align-items: center;
+  margin-right: 24rpx;
+  overflow: hidden;
+}
+
+.music-cover-on {
+  background-color: rgba(74, 158, 255, 0.22);
+}
+
+.music-cover-icon {
+  width: 36rpx;
+  height: 42rpx;
+}
+
+.music-cover-mask {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  border-radius: 18rpx;
+  background-color: rgba(5, 7, 12, 0.56);
+  justify-content: center;
+  align-items: center;
+}
+
+.music-info {
+  flex: 1;
+  flex-direction: column;
+}
+
+.music-name {
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 26rpx;
+  font-weight: 500;
+}
+
+.music-name-on {
+  color: #4A9EFF;
+}
+
+.music-duration {
+  margin-top: 10rpx;
+  color: rgba(255, 255, 255, 0.5);
+  font-size: 22rpx;
+}
+
+.music-playback-icon {
+  width: 56rpx;
+  height: 56rpx;
+  justify-content: center;
+  align-items: center;
+}
+
+.music-pause-shape {
+  flex-direction: row;
+  justify-content: center;
+  align-items: center;
+}
+
+.music-pause-bar {
+  width: 8rpx;
+  height: 32rpx;
+  border-radius: 3rpx;
+  background-color: rgba(255, 255, 255, 0.92);
+  margin-left: 4rpx;
+  margin-right: 4rpx;
+}
+
+.music-play-shape {
+  width: 0;
+  height: 0;
+  margin-left: 6rpx;
+  border-top-width: 16rpx;
+  border-top-style: solid;
+  border-top-color: transparent;
+  border-bottom-width: 16rpx;
+  border-bottom-style: solid;
+  border-bottom-color: transparent;
+  border-left-width: 26rpx;
+  border-left-style: solid;
+  border-left-color: rgba(255, 255, 255, 0.92);
+}
+</style>

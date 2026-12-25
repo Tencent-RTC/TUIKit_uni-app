@@ -1,0 +1,148 @@
+import { emojiUrlMap, emojiBaseUrl, emojiNameMap } from "../constants/emoji";
+
+let _emojiNameToKeyMap: Map<string, string> = new Map<string, string>();
+const getEmojiNameToKeyMap = (): Map<string, string> => {
+  if (_emojiNameToKeyMap.size > 0) return _emojiNameToKeyMap;
+  emojiNameMap.forEach((name: string, key: string) => {
+    _emojiNameToKeyMap.set(name, key);
+  });
+  return _emojiNameToKeyMap;
+};
+
+export const transformEmojiKeyToName = (text: string): string => {
+  if (text.length == 0) return '';
+  return text.replace(new RegExp('\\[TUIEmoji_[^\\]]+\\]', 'g'), (match: string, _offset: number, _fullString: string): string => {
+    const name = emojiNameMap.get(match);
+    return name != null ? name : match;
+  });
+};
+
+export const transformEmojiNameToKey = (text: string): string => {
+  if (text.length == 0) return '';
+  const nameToKey = getEmojiNameToKeyMap();
+  return text.replace(new RegExp('\\[[^\\[\\]]+\\]', 'g'), (match: string, _offset: number, _fullString: string): string => {
+    const key = nameToKey.get(match);
+    return key != null ? key : match;
+  });
+}
+
+export type RichTextAttrs = {
+  src: string;
+  style: string;
+}
+
+export type RichTextNode = {
+  name?: string,
+  attrs?: RichTextAttrs,
+  children?: RichTextNode[],
+  type?: string,
+  text?: string,
+}
+
+export const parseEmojiToNodes = (text: string, emojiSize: string = '36rpx'): RichTextNode[] => {
+  const nodes: RichTextNode[] = [];
+  const emojiRegex = /\[TUIEmoji_[^\]]+\]/g;
+  let lastIndex: number = 0;
+
+  let match: RegExpExecArray | null = emojiRegex.exec(text)
+  while (match != null) {
+    const m: RegExpExecArray = match
+    if (m.index > lastIndex) {
+      nodes.push({
+        type: 'text',
+        text: text.substring(lastIndex, m.index)
+      });
+    }
+
+    const emojiKey: string = m[0] as string;
+    const emojiFileName: string | null = emojiUrlMap.get(emojiKey) ?? null;
+    if (emojiFileName != null) {
+      const attrs: RichTextAttrs = {
+        src: emojiBaseUrl + emojiFileName,
+        style: `display: inline-block; width: ${emojiSize}; height: ${emojiSize};`
+      }
+      nodes.push({
+        name: 'img',
+        attrs: attrs
+      });
+    } else {
+      nodes.push({
+        type: 'text',
+        text: emojiKey
+      });
+    }
+
+    lastIndex = emojiRegex.lastIndex;
+    match = emojiRegex.exec(text)
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push({
+      type: 'text',
+      text: text.substring(lastIndex)
+    });
+  }
+
+  return nodes;
+}
+
+export const hasEmoji = (text: string): boolean => {
+  const emojiRegex = /\[TUIEmoji_[^\]]+\]/;
+  return emojiRegex.test(text);
+}
+
+export type TextSegment = {
+  type: 'char',
+  text: string,
+}
+export type EmojiSegment = {
+  type: 'emoji',
+  src: string,
+  key: string,
+}
+export type TextOrEmojiSegment = TextSegment | EmojiSegment
+
+export const parseTextToSegments = (text: string): TextOrEmojiSegment[] => {
+  const segments: TextOrEmojiSegment[] = [];
+  if (text.length == 0) return segments;
+
+  const emojiRegex = /\[TUIEmoji_[^\]]+\]/g;
+  let lastIndex: number = 0;
+
+  const pushChars = (plain: string): void => {
+    if (plain.length == 0) return;
+    const chars = Array.from(plain);
+    for (let i = 0; i < chars.length; i++) {
+      segments.push({ type: 'char', text: chars[i] });
+    }
+  };
+
+  let match: RegExpExecArray | null = emojiRegex.exec(text)
+  while (match != null) {
+    const m: RegExpExecArray = match
+    if (m.index > lastIndex) {
+      pushChars(text.substring(lastIndex, m.index));
+    }
+
+    const emojiKey: string = m[0] as string;
+    const emojiFileName: string | null = emojiUrlMap.get(emojiKey) ?? null;
+    if (emojiFileName != null) {
+      segments.push({
+        type: 'emoji',
+        src: emojiBaseUrl + emojiFileName,
+        key: emojiKey
+      });
+    } else {
+      pushChars(emojiKey);
+    }
+
+    lastIndex = emojiRegex.lastIndex;
+    match = emojiRegex.exec(text)
+  }
+
+  if (lastIndex < text.length) {
+    pushChars(text.substring(lastIndex));
+  }
+
+  return segments;
+};

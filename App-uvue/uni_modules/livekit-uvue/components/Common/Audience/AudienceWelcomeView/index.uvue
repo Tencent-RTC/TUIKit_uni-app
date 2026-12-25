@@ -63,11 +63,8 @@ const ENTER_DELAY_MS = 16
 const QUEUE_MAX = 10
 const QUEUE_TRIM_KEEP = 2
 
-// 位置校准：首次布局完成后才能量到有效位置，bottom 模式下滑入前等待的时间（实测 100ms 时已可量取）
 const CALIBRATE_DELAY_MS = 100
-// 校准偏移的合理上限（px），超出视为量取异常，不采纳
 const MAX_FRAME_SHIFT_PX = 160
-// 误差小于该值视为已对齐，不再修正，避免亚像素抖动
 const CALIBRATE_TOLERANCE_PX = 1
 
 const defaultTopRpx = toRpx(getBarrageRect().top) - WELCOME_GAP_RPX
@@ -77,8 +74,6 @@ const currentWelcome: Ref<AudienceWelcomeUser | null> = ref<AudienceWelcomeUser 
 const tx: Ref<string> = ref<string>('-750rpx')
 const durationMs: Ref<number> = ref<number>(0)
 const timingFn: Ref<string> = ref<string>('ease-out')
-// banner 实测底边与 bottom 公式推算值的差（px，正值 = 需要再上移）。
-// 实测同为 fixed + bottom，banner 比弹幕列表低约 37px，原因未查明，所以每次显示前量取并补偿
 const frameShiftPx: Ref<number> = ref<number>(0)
 
 let welcomeQueue: AudienceWelcomeUser[] = [] as AudienceWelcomeUser[]
@@ -97,7 +92,6 @@ const clearTimers = (): void => {
 
 const hasWelcome = computed<boolean>((): boolean => currentWelcome.value != null)
 const layerRef = ref<UniElement | null>(null)
-// [BANNER-DIAG] 临时诊断，定位完成后删除
 watch(hasWelcome, (shown: boolean) => {
   if (!shown) return
   setTimeout(() => {
@@ -111,13 +105,11 @@ const welcomeName = computed<string>((): string => {
   const c = currentWelcome.value
   return c != null ? c!.userName : ''
 })
-// 等级 0 也展示 basic 徽章（与 iOS 模版 LevelBadgeView 一致），负值归零避免显示异常数字
 const welcomeLevel = computed<number>((): number => {
   const c = currentWelcome.value
   return toPositiveLevel(c != null ? c!.level : 0)
 })
 
-// 弹幕列表是 fixed + bottom 锚定。banner 用同一个 bottom 基准摆在其顶边上方
 const baseBottomPx = (): number => {
   return getBarrageTopEdgeFromBottomPx(props.bottomPx) + uni.rpx2px(WELCOME_GAP_RPX - WELCOME_HEIGHT_RPX)
 }
@@ -130,8 +122,6 @@ const layerStyle = computed<string>((): string => {
   return 'top: ' + defaultTopRpx.toString() + 'rpx; ' + visibility
 })
 
-// 量取 layer 的真实底边，与「不含补偿」的公式目标位置比较，差值就是需要补偿的总量。
-// 目标固定、补偿量 = 当前补偿 + 剩余误差，所以重复执行会收敛到同一个值，不会越补越多
 const calibrateFrameShift = (): void => {
   if (props.bottomPx <= 0) return
   const el = layerRef.value
@@ -189,7 +179,6 @@ function processNext(): void {
   durationMs.value = 0
   nextTick(() => {
     addTimer(() => {
-      // 此时 banner 内容还在屏幕左侧之外，layer 上移不会被看到
       calibrateFrameShift()
       durationMs.value = ENTER_MS
       timingFn.value = 'ease-out'
@@ -291,7 +280,7 @@ onUnmounted(() => {
 
 <style>
 .audience-welcome-layer {
-  position: fixed;
+  position: absolute;
   left: 24rpx;
   width: 702rpx;
   height: 56rpx;
