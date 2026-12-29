@@ -20,6 +20,7 @@ public class TCLiveGiftPlayerView: UIView {
     }
 
     private func setupPlayerView() {
+        TCEffectPlayerKitRegisterServices()
         backgroundColor = .clear
         isUserInteractionEnabled = false
         addSubview(giftPlayer.view)
@@ -107,6 +108,7 @@ public protocol TCLiveGiftPlayerViewDelegate: AnyObject {
 }
 
 public func tcLiveGiftConfigureLicense(_ url: String, _ key: String) {
+    TCEffectPlayerKitRegisterServices()
     TCGiftPlayer.configureLicense(url: url, key: key)
 }
 

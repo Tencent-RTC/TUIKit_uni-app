@@ -5,7 +5,7 @@
 | 平台 | 底层 SDK | 来源 |
 |---|---|---|
 | Android | `io.trtc.uikit.giftplayer.GiftPlayer` | 本仓库 `android/live/tcgiftplayer` |
-| iOS | `TCGiftPlayerKit.TCGiftPlayer` | `utssdk/app-ios/Frameworks/TCGiftPlayerKit.xcframework`（从本仓库 `ios/live/TCGiftPlayerKit/Binaries/` 拷入），CocoaPods 只保留 `TUICore` |
+| iOS | `TCGiftPlayerKit.TCGiftPlayer` | `utssdk/app-ios/Frameworks/` 下 vendor `TCGiftPlayerKit.xcframework`（从本仓库 `ios/live/TCGiftPlayerKit/Binaries/` 拷入）与 `libtcpag.xcframework` / `YTCommonXMagic.xcframework`（动态库）；`utssdk/app-ios/Libs/` 下 vendor `TCEffectPlayerKit` / `TCEffectPlayer` / `TCMediaX`（纯静态 `.a`，MP4 后端）；CocoaPods 依赖 `TUICore` |
 | HarmonyOS | 占位实现 | 当前版本不支持，`startPlay` 直接回调 `@failed` |
 
 ## 对外 API
@@ -42,7 +42,7 @@ configureLicense(licenseUrl, licenseKey)
 ```
 
 - Android: 经 `TUICore` 调 `TUIEffectPlayerService/setLicense`，透传到 `TCMediaXBase.setLicense`。**Android 侧 MP4 走 `TCEffectPlayer`，同样必须配置 license，否则播放返回 `-10009`，客户端重试 30 秒后判失败、SVGA 不受影响**。`url` 或 `key` 为空视为未配置，只打印日志。
-- iOS: 透传 `TCGiftPlayer.configureLicense`。**当前 iOS 侧未接 `TCEffectPlayerKit`，MP4 路径直接失败，该调用对 iOS 等价空操作；SVGA 仍可正常播放。**
+- iOS: 先调用 `TCEffectPlayerKitRegisterServices()` 完成 TUICore 注册，再透传 `TCGiftPlayer.configureLicense`（最终落到 `TCMediaXBase.setLicenceURL:key:`）。**必须传入有效的 TCMediaX license，否则 MP4 播放返回 `-10009`，客户端在 30 秒窗口内每秒重试后判失败；SVGA 不受影响。**
 - Harmony: 空操作
 
 应用启动时调用一次即可（SDK 内部静态），与具体组件实例无关。两端 license 都是腾讯特效（TCMediaX）授权，与 TRTC 的 SDKAppID/UserSig 无关，不能复用 TRTC 的 license。
@@ -51,26 +51,32 @@ configureLicense(licenseUrl, licenseKey)
 
 ## iOS 集成要求
 
-当前走 vendored xcframework，不再通过 CocoaPods 拉取 `TCGiftPlayerKit` / `TCEffectPlayerKit`：
+走 vendored 二进制，不再通过 CocoaPods 拉取 `TCGiftPlayerKit` / `TCEffectPlayerKit`。按二进制形态分两个目录存放，**不能混放**：HBuilderX 云打包对 `Frameworks/` 目录下纯静态归档形态的 xcframework 存在已知缺陷——链接阶段不会把它们加入链接输入，导致符号 `Undefined`；只有真正的动态库（dylib）放在 `Frameworks/` 才会被正确链接，纯静态库必须按 `.a + 头文件` 规范放 `Libs/`（详见 [uts for iOS 文档](https://doc.dcloud.net.cn/uni-app-x/plugin/uts-for-ios.html) 3.4.2 节）。
 
-- `utssdk/app-ios/Frameworks/TCGiftPlayerKit.xcframework`：从本仓库 `ios/live/TCGiftPlayerKit/Binaries/TCGiftPlayerKit.xcframework` 拷入，HBuilderX 云打包在 `config.json.frameworks` 中声明后自动链接
-- `config.json.dependencies-pods` 仅保留 `TUICore`（CocoaPods trunk，`TCGiftPlayerKit.xcframework` 的硬依赖）
+动态库（`utssdk/app-ios/Frameworks/`，**由云打包自动添加到插件工程，不在 `config.json` 声明**）：
+
+- `TCGiftPlayerKit.xcframework`：从本仓库 `ios/live/TCGiftPlayerKit/Binaries/TCGiftPlayerKit.xcframework` 拷入
+- `libtcpag.xcframework` / `YTCommonXMagic.xcframework`：腾讯官方手动集成方式下载后放入（版本 3.3.256 / 1.3.1），隐私合规 bundle 放在 `utssdk/app-ios/Resources/`
+
+纯静态库（`utssdk/app-ios/Libs/`，每个库单独建文件夹，`.a` + 平铺头文件，**不在 `config.json` 声明，OC 库使用时也无需 `import`**）：
+
+- `Libs/TCEffectPlayerKit/libTCEffectPlayerKit.a`：由 `ios/TCEffectPlayerKit` 的 `TUIEffectPlayerExtension` / `TUIEffectPlayerService` 源码编译打包，提供 MP4（VAP）播放后端；主头文件 `TCEffectPlayerKit.h` 由原 umbrella header 改名而来
+- `Libs/TCEffectPlayer/libTCEffectPlayer.a`、`Libs/TCMediaX/libTCMediaX.a`：腾讯官方手动集成方式下载后放入；原头文件里框架风格的 `#import <TCEffectPlayer/xxx.h>` / `#import <TCMediaX/xxx.h>` 已改写为同目录相对 `#import "xxx.h"`，适配 `Libs/` 平铺目录要求
+
+以上二进制均已**剔除模拟器 slice**（`ios-arm64_x86_64-simulator` 目录及 `Info.plist` 中对应条目），仅保留真机 slice 以压缩云打包体积；本地用模拟器调试需另行补回。
+
+`config.json` 中：`dependencies-pods` 仅保留 `TUICore`（trunk）；`frameworks` **只声明系统库**——三个 podspec 明确要求的 `Security`、`AVFoundation`、`libz`、`libresolv`、`libstdc++`、`libc++`。按[制作 UTS 插件文档](https://doc.dcloud.net.cn/uni-app-x/native/use/iosuts.html)，`frameworks` 字段语义是"插件依赖的系统库，在主工程中搜索并添加该列表中的系统依赖库"，而 `Frameworks/` 目录是"插件依赖的三方库(framework/xcframework)，将目录下的依赖库添加到插件工程中"；[uts for iOS 文档](https://doc.dcloud.net.cn/uni-app-x/plugin/uts-for-ios.html) 3.4.1 也写明"云端打包时会将此目录中所有的依赖库添加到工程中"。因此**不要把本地 `.xcframework` 名称写进 `frameworks` 字段**，否则会被当作系统库重复生成链接引用，导致 `unimoduleTcGiftplayerUvue` 的 `Ld` 阶段失败（本地 buildFramework 流程还表现为 CocoaPods `no parent for object libtcpag.xcframework` 一致性错误）。
+
+### TUICore 注册与 license
+
+`TCGiftPlayerKit` 二进制不依赖 `TCEffectPlayerKit`，MP4 后端靠 `TUICore.getService("TUIEffectPlayerService")` + `getExtensionList("TCEffectAnimView")` 运行时发现。`TCEffectPlayerKit` 原本靠 OC `+load` 自动注册，需要 App 目标 `Other Linker Flags` 含 `-ObjC`；UTS 插件 `config.json` 不暴露该配置项，因此改由 `TCLiveGiftPlayerView.swift` 在视图初始化和 `tcLiveGiftConfigureLicense` 中显式调用 `TCEffectPlayerKitRegisterServices()`（内部 `dispatch_once`，重复调用安全，同时产生链接期符号引用避免静态库对象被裁掉）。该函数由 `Libs/TCEffectPlayerKit`（纯 OC 静态库）提供，Swift 侧无需 `import` 即可直接调用。
+
+App 启动时调用一次 `configureLicense(licenseUrl, licenseKey)`：两端 license 都是腾讯特效（TCMediaX）授权，与 TRTC 的 SDKAppID/UserSig 无关。
 
 ### 当前能力范围（iOS）
 
-- **SVGA 礼物可播放**：由 `TCGiftPlayerKit` 内置的 `SVGAPlayerView` 后端完成，不依赖任何外部播放器 SDK
-- **MP4（VAP）礼物在 iOS 端一律失败**：`TCGiftMP4Backend` 启动时先用 `TUICore.getService("TUIEffectPlayerService")` 查扩展点，未接 `TCEffectPlayerKit` 时查不到，构造直接返回 `nil`，上层通过 `@failed` 回调抛出：
-  `MP4 playback backend is unavailable. Check TCEffectPlayerKit integration and service registration.`
-- 对应地：`configureLicense` 在 iOS 端是空操作（没有 `TCEffectPlayerKit` 去接收 license）。Android 的 MP4 + license 行为不受此影响
-
-### 需要补 iOS MP4 时
-
-重新引入 `TCEffectPlayerKit/Default` 及其依赖链（`TCMediaX`、`TCEffectPlayer`、`YTCommonXMagic`）即可，`TCGiftPlayerKit` 的运行时服务发现机制会自动切回 MP4 后端。引入路径两选一：
-
-- 通过可用的 HTTPS podspec 把这 4 个 Pod 加回 `dependencies-pods`（需要托管在可达地址，GitHub `Tencent-RTC/TCEffectPlayerKit/releases/latest/download/...podspec` 当前返回 404）
-- 把 `TCEffectPlayerKit` 也 vendor 成 xcframework 放入 `Frameworks/`，并在 App 启动期手工把 `TUIEffectPlayerService` / `TCEffectAnimView` 注册到 `TUICore`
-
-补回 MP4 后，App 目标 `Other Linker Flags` 仍需要包含 `$(inherited) -ObjC`（Debug 和 Release 均需），否则 `TCEffectPlayerKit` 的 TUICore `+load` 注册无法完成。
+- SVGA 由 `TCGiftPlayerKit` 内置的 `SVGAPlayerView` 后端完成，不需要 license
+- MP4（VAP）走 `TCGiftMP4Backend` → `TUIEffectPlayerService` → `TCEffectAnimView`；素材须为 VAP 格式透明 MP4（右侧 alpha、`AspectFill`），URL 扩展名按 `.mp4` 分流
 
 ## Android 集成要求
 
